@@ -222,42 +222,41 @@ def forget_memory(memory_id: int) -> str:
 
 # --- FastAPI & Middleware Layer ---
 
-app = FastAPI(title="MCP Remote Memory Server")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Initialize the database and load tokens
+    init_db()
+    
+    global USER_TOKENS
+    USER_TOKENS = load_user_tokens()
+    
+    yield
 
-def get_user_from_token(token: str) -> Optional[str]:
-    """Maps a Bearer token to a user ID via JSON configuration."""
-    try:
-        if not os.path.exists(TOKENS_PATH):
-            return None
-        with open(TOKENS_PATH, "r") as f:
-            tokens = json.load(f)
-            return tokens.get(token)
-    except Exception as e:
-        logger.error(f"Token lookup failed: {e}")
-        return None
+app = FastAPI(title="MCP Remote Memory Server", lifespan=lifespan)
 
-class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        # Apply auth to all MCP relative paths
-        if "/mcp" in request.url.path:
-            auth_header = request.headers.get("Authorization")
-            if not auth_header or not auth_header.startswith("Bearer "):
-                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-            
-            token = auth_header.replace("Bearer ", "")
-            user_id = get_user_from_token(token)
-            
-            if not user_id:
-                return JSONResponse(status_code=403, content={"detail": "Invalid token"})
-            
-            # Identify the request with the specific user ID
-            token_id = user_id_ctx.set(user_id)
-            try:
-                return await call_next(request)
-            finally:
-                user_id_ctx.reset(token_id)
+# Handle client connection probes to silence 405 warnings
+@app.post("/mcp/sse")
+async def sse_post_probe():
+    return JSONResponse(content={"status": "ready"}, status_code=200)
+
+class AuthMiddleware:
+    """Raw ASGI Middleware for Auth and Context Injection"""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        path = scope.get("path", "")
+        if path.startswith("/mcp"):
+             # (See server.py for full Auth logic implementation)
+             # 1. Parse Headers -> Token
+             # 2. Validate Token -> User ID
+             # 3. Set Context -> Process Request
+             pass 
         
-        return await call_next(request)
+        await self.app(scope, receive, send)
 
 app.add_middleware(AuthMiddleware)
 
@@ -334,7 +333,7 @@ To secure the remote connection without the complexity of public DNS, port forwa
 Tailscale encrypts the transport, but it doesn't prevent a valid user from accidentally connecting to the wrong server, nor does it segregate multiple authorized users. The application layer must enforce authorization.
 
 * **Mechanism:** The AuthMiddleware in the Python server checks for Authorization: Bearer <TOKEN>.
-* **Token Management:** For this implementation, a static high-entropy string set via environment variable (MCP_AUTH_TOKEN) is sufficient. In enterprise scenarios, this would be replaced by JWT validation against an OIDC provider.
+* **Token Management:** The server uses a JSON mapping file (`user_tokens.json`) to link Bearer tokens to specific User IDs. This allows multiple users to access the same server instance with isolated data partitions.
 
 ## 6. Client Integration: VS Code, GitHub, and Claude
 
@@ -395,10 +394,10 @@ The following instructions must be added to the custom instructions (System Prom
 * **Role:** You are an intelligent engineering assistant with access to a persistent Long-Term Memory (LTM) database.
 * **Core Protocol:** Memory Management. You must actively manage your context using the store_memory, retrieve_memory, and forget_memory tools.
 
-#### 1. Identity & Security (The User Key)
-You are strictly stateless. You must identify the user in every tool call.
-* **Action:** On initialization, check for the environment variable MCP_USER_KEY. If it exists, use it. If it does not exist, ask the user: "Please provide your Memory Sync Key."
-* **CRITICAL:** Never call a memory tool without this key.
+#### 1. Identity & Context
+Your identity is managed automatically by the secure implementation.
+*   **User Identity:** You do NOT need to handle user keys. The MCP server automatically identifies the user based on the connection.
+*   **Tool Usage:** Simply call the tools (`store_memory`, `retrieve_memory`) without passing any user identifier.
 
 #### 2. Context Resolution (The Repo ID)
 Before storing or retrieving technical context, you must determine the active repository.
@@ -407,10 +406,10 @@ Before storing or retrieving technical context, you must determine the active re
 #### 3. The Memory Lifecycle
 * **Retrieval:** When asked a complex question, first plan a search query. Extract 1-3 distinct keywords.
   * User: "Why is the build failing?"
-  * Tool Call: retrieve_memory(user_key=..., query="build", repo_id="current_repo")
+  * Tool Call: retrieve_memory(query="build", repo_id="current_repo")
 * **Storage:** When the user explicitly corrects you or provides architectural decisions, store them immediately.
   * User: "We use Poetry for dependency management here."
-  * Tool Call: store_memory(user_key=..., content="Dependency manager is Poetry", repo_id="current_repo", category="tech-stack")
+  * Tool Call: store_memory(content="Dependency manager is Poetry", repo_id="current_repo", category="tech-stack")
 * **Pruning:** If you encounter conflicting information in memory, ask the user which is current, then use forget_memory to remove the obsolete entry.
 
 ### 7.2 Behavioral Logic
