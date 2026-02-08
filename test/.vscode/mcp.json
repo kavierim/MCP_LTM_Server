@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "ltm-memory": {
+      "type": "sse",
+      "url": "http://127.0.0.1:8000/mcp/sse",
+      "headers": {
+        "Authorization": "Bearer your_secure_token_here"
+      }
+    }
+  }
+}
