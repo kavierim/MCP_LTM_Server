@@ -1,205 +1,400 @@
-import os
-import json
-import sqlite3
-import uvicorn
-import logging
-import contextvars
-from contextlib import asynccontextmanager
-from typing import Optional, Dict
-from fastapi import FastAPI, Request, HTTPException, Depends
-from fastapi.responses import JSONResponse
-from mcp.server.fastmcp import FastMCP
-from mcp.server.sse import SseServerTransport
-from starlette.middleware.base import BaseHTTPMiddleware
-from dotenv import load_dotenv
+from __future__ import annotations
 
-# Load environment variables
+import contextvars
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from typing import List, Optional, Tuple
+
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from mcp.server.mcpserver import MCPServer
+
+from config import AgentProfile, BundleConfig, ConfigError, ConfigManager, ServerConfig
+from okf_store import (
+    OKF_VERSION,
+    RECOMMENDED_TYPES,
+    OKFError,
+    OKFStore,
+)
+
 load_dotenv()
 
-# Configure Structured Logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
 logger = logging.getLogger("mcp-ltm-server")
 
-# Configuration
-DB_PATH = os.getenv("LTM_DB_PATH", "ltm_store.db")
-USER_TOKENS_FILE = os.getenv("MCP_TOKENS_PATH", "user_tokens.json")
+CONFIG_PATH = os.getenv("OKF_CONFIG_PATH", "config.yaml")
+config_manager = ConfigManager(CONFIG_PATH)
 
-# Context Variable for Request User
-# This stores the authenticated user's ID for the duration of the request context
-user_id_ctx = contextvars.ContextVar("user_id_ctx")
+# Request-scoped authenticated agent & config snapshot.
+_agent_ctx: contextvars.ContextVar[Optional[AgentProfile]] = contextvars.ContextVar(
+    "okf_agent_ctx", default=None
+)
+_config_ctx: contextvars.ContextVar[Optional[ServerConfig]] = contextvars.ContextVar(
+    "okf_config_ctx", default=None
+)
 
-# --- Authentication & Config Loading ---
-def load_user_tokens() -> Dict[str, str]:
-    """
-    Loads the token-to-user mapping from a JSON file.
-    Returns an empty dictionary if the file is missing or contains invalid JSON.
-    """
-    if not os.path.exists(USER_TOKENS_FILE):
-        logger.warning(f"Configuration file {USER_TOKENS_FILE} not found. Authentication will fail.")
-        return {}
-    
-    try:
-        with open(USER_TOKENS_FILE, "r") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                logger.error(f"Invalid format in {USER_TOKENS_FILE}: expected a JSON object.")
-                return {}
-            # Format: {"BearerToken123": "user_alice", "BearerToken456": "user_bob"}
-            return data
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse {USER_TOKENS_FILE}: {e}")
-        return {}
-    except Exception as e:
-        logger.error(f"Unexpected error loading user tokens: {e}")
-        return {}
 
-# Initial load
-USER_TOKENS = load_user_tokens()
+def _get_ctx() -> Tuple[AgentProfile, ServerConfig]:
+    agent = _agent_ctx.get()
+    cfg = _config_ctx.get()
+    if agent is None or cfg is None:
+        raise OKFError("Authentication context missing.")
+    return agent, cfg
 
-# --- Database Layer ---
-def init_db():
-    """Initializes the SQLite storage with WAL mode for concurrency."""
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        # Enable Write-Ahead Logging (WAL) for better concurrency
-        conn.execute("PRAGMA journal_mode=WAL;")
-        cursor = conn.cursor()
-        
-        # Schema Definition
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS memories (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_key TEXT NOT NULL,
-                repo_id TEXT DEFAULT 'global',
-                category TEXT DEFAULT 'general',
-                content TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                last_accessed DATETIME DEFAULT CURRENT_TIMESTAMP,
-                access_count INTEGER DEFAULT 0
+
+def _resolve_bundle(
+    bundle: Optional[str],
+    *,
+    require_write: bool = False,
+) -> Tuple[AgentProfile, BundleConfig, OKFStore]:
+    agent, cfg = _get_ctx()
+    target = (bundle or "").strip()
+    if not target:
+        if agent.default_bundle:
+            target = agent.default_bundle
+        elif not require_write and len(agent.bundles) == 1:
+            target = next(iter(agent.bundles))
+        else:
+            allowed = ", ".join(
+                f"{name} ({mode})" for name, mode in sorted(agent.bundles.items())
             )
-        """)
-        
-        # Indices for Performance
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_repo ON memories(user_key, repo_id);")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_content_search ON memories(content);")
-        
-        conn.commit()
-        conn.close()
-        logger.info(f"Database initialized at {DB_PATH}")
-    except Exception as e:
-        logger.error(f"Database initialization failed: {e}")
-        raise
-
-# --- MCP Logic Container ---
-mcp = FastMCP("Remote-LTM-Memory")
-
-@mcp.tool()
-def store_memory(content: str, repo_id: str = "global", category: str = "general") -> str:
-    """
-    Stores a persistent memory snippet.
-    
-    Args:
-        content: The information to remember.
-        repo_id: Context identifier (e.g., 'github.com/org/repo'). Use 'global' for cross-project facts.
-        category: Optional classification (e.g., 'preference', 'tech-stack', 'todo').
-    """
-    user_key = user_id_ctx.get(None)
-    if not user_key:
-        return "Error: No user context found."
-
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "INSERT INTO memories (user_key, repo_id, category, content) VALUES (?,?,?,?)",
-                (user_key, repo_id, category, content)
+            raise OKFError(
+                f"Specify 'bundle'. Available bundles for this agent: {allowed or 'none'}."
             )
-            return "Memory stored successfully"
-    except Exception as e:
-        logger.error(f"Store error: {e}")
-        return f"Error storing memory: {str(e)}"
+
+    access = agent.access_for(target)
+    if access is None:
+        raise OKFError(f"Bundle '{target}' not found or access denied.")
+    if require_write and access != "rw":
+        raise OKFError(
+            f"Write denied: agent '{agent.name}' has read-only ('ro') access to bundle '{target}'."
+        )
+
+    bundle_cfg = cfg.bundles[target]
+    return agent, bundle_cfg, OKFStore(bundle_cfg, max_file_bytes=cfg.max_file_bytes)
+
+
+def _json(payload: object) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+# --- MCP Tools ---
+
+mcp = MCPServer(
+    "OKF-Memory",
+    instructions=(
+        "Single-user multi-bundle Open Knowledge Format (OKF v0.3) memory server. "
+        "Start by calling okf_bundles to see which bundles are accessible ('ro' or 'rw'), "
+        "use okf_browse or okf_search to locate existing notes, prefer relative Markdown links, "
+        "and use okf_move / okf_delete(mode='archive') / okf_audit to keep bundles organized."
+    ),
+)
+
 
 @mcp.tool()
-def retrieve_memory(query: str, repo_id: Optional[str] = None) -> str:
-    """
-    Retrieves memories using SQL LIKE pattern matching.
-    
-    Args:
-        query: Keyword to search for (e.g., 'auth' matches '%auth%').
-        repo_id: If provided, filters by specific repo OR global. If None, searches all user scope.
-    """
-    user_key = user_id_ctx.get(None)
-    if not user_key:
-        return "Error: No user context found."
-
+def okf_bundles() -> str:
+    """List OKF bundles accessible to this agent with purpose and access mode ('ro' or 'rw')."""
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            
-            search_pattern = f"%{query}%"
-            
-            sql = "SELECT id, repo_id, category, content FROM memories WHERE user_key = ? AND content LIKE ?"
-            params = [user_key, search_pattern]
-            
-            if repo_id:
-                sql += " AND (repo_id = ? OR repo_id = 'global')"
-                params.append(repo_id)
-            
-            sql += " ORDER BY created_at DESC LIMIT 20"
-            
-            cursor.execute(sql, tuple(params))
-            rows = cursor.fetchall()
-            
-            if not rows:
-                return "No relevant memories found."
-            
-            return "\n".join([f"[{row['id']}][{row['repo_id']}] {row['content']}" for row in rows])
-    except Exception as e:
-        logger.error(f"Retrieval error: {e}")
-        return f"Error retrieving memory: {str(e)}"
+        agent, cfg = _get_ctx()
+        items = [
+            {
+                "name": name,
+                "access": mode,
+                "default": name == agent.default_bundle,
+                "description": cfg.bundles[name].description,
+            }
+            for name, mode in sorted(agent.bundles.items())
+        ]
+        return _json({"agent": agent.name, "okf_version": OKF_VERSION, "bundles": items})
+    except OKFError as exc:
+        return f"Error: {exc}"
+
 
 @mcp.tool()
-def forget_memory(memory_id: int) -> str:
-    """Deletes a specific memory by ID."""
-    user_key = user_id_ctx.get(None)
-    if not user_key:
-        return "Error: No user context found."
-
+def okf_browse(bundle: Optional[str] = None, scope: str = "") -> str:
+    """
+    Read a bundle's index.md (root or subdirectory scope) and list folders/documents.
+    Use this first to understand the structure of an OKF bundle before searching or writing.
+    """
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM memories WHERE id = ? AND user_key = ?", (memory_id, user_key))
-            if cursor.rowcount > 0:
-                return "Memory deleted."
-            return "Memory not found or access denied."
-    except Exception as e:
-        return f"Error deleting memory: {str(e)}"
+        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        return _json(store.browse(scope))
+    except OKFError as exc:
+        return f"Error: {exc}"
 
-# --- FastAPI & Middleware Layer ---
+
+@mcp.tool()
+def okf_search(
+    query: str,
+    bundle: Optional[str] = None,
+    scope: str = "",
+    doc_type: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    include_archived: bool = False,
+    limit: int = 15,
+) -> str:
+    """
+    Search OKF documents across title, tags, description, path, and body.
+    If 'bundle' is omitted, searches all bundles accessible to this agent.
+    """
+    try:
+        agent, cfg = _get_ctx()
+        clamped_limit = max(1, min(int(limit), 50))
+        if bundle and bundle.strip():
+            _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+            results = store.search(
+                query,
+                scope=scope,
+                doc_type=doc_type,
+                tags=tags,
+                include_archived=include_archived,
+                limit=clamped_limit,
+            )
+            return _json({"query": query, "count": len(results), "results": results})
+
+        all_hits = []
+        for bname in sorted(agent.bundles):
+            store = OKFStore(cfg.bundles[bname], max_file_bytes=cfg.max_file_bytes)
+            all_hits.extend(
+                store.search(
+                    query,
+                    scope=scope,
+                    doc_type=doc_type,
+                    tags=tags,
+                    include_archived=include_archived,
+                    limit=clamped_limit,
+                )
+            )
+        all_hits.sort(key=lambda item: (item["score"], item["updated_at"]), reverse=True)
+        trimmed = all_hits[:clamped_limit]
+        return _json({"query": query, "count": len(trimmed), "results": trimmed})
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_read(bundle: str, path: str) -> str:
+    """Read a full OKF document (YAML frontmatter, Markdown body, and relative links)."""
+    try:
+        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        return _json(store.read(path))
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_write(
+    title: str,
+    content: str,
+    bundle: Optional[str] = None,
+    doc_type: str = "note",
+    scope: str = "",
+    description: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    links: Optional[List[str]] = None,
+    resource: Optional[str] = None,
+    slug: Optional[str] = None,
+    overwrite: bool = False,
+) -> str:
+    """
+    Create a new OKF Markdown document (requires 'rw' access).
+    Recommended doc_type values: concept, decision, preference, howto, reference, note, todo.
+    Links should be bundle-relative paths (e.g., 'global/uv.md'); they are stored as file-relative Markdown links.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        result = store.write(
+            agent.name,
+            title=title,
+            content=content,
+            doc_type=doc_type,
+            scope=scope,
+            description=description,
+            tags=tags,
+            links=links,
+            resource=resource,
+            slug=slug,
+            overwrite=overwrite,
+        )
+        return _json(result)
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_update(
+    path: str,
+    bundle: Optional[str] = None,
+    content: Optional[str] = None,
+    mode: str = "replace",
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    doc_type: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    links: Optional[List[str]] = None,
+    resource: Optional[str] = None,
+) -> str:
+    """
+    Update an existing OKF document (requires 'rw' access).
+    mode='replace' replaces body; mode='append' inserts content before ## Related.
+    Passing None preserves existing metadata/links; passing a list (even []) replaces them.
+    Unknown frontmatter keys are preserved untouched.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        result = store.update(
+            agent.name,
+            rel_path=path,
+            content=content,
+            mode=mode,
+            title=title,
+            description=description,
+            doc_type=doc_type,
+            tags=tags,
+            links=links,
+            resource=resource,
+        )
+        return _json(result)
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_move(
+    from_path: str,
+    to_path: str,
+    bundle: Optional[str] = None,
+    prune_empty: bool = True,
+) -> str:
+    """
+    Move or rename a document inside an 'rw' bundle.
+    Automatically rewrites both incoming and outgoing relative Markdown links (skipping code blocks),
+    updates index.md files, logs the move, and optionally prunes empty directories.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        result = store.move(
+            agent.name,
+            from_path=from_path,
+            to_path=to_path,
+            prune_empty=prune_empty,
+        )
+        return _json(result)
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_delete(
+    path: str,
+    bundle: Optional[str] = None,
+    mode: str = "archive",
+    reason: Optional[str] = None,
+    replace_links_with: Optional[str] = None,
+    prune_empty: bool = True,
+) -> str:
+    """
+    Archive (default, safe) or permanently delete a document in an 'rw' bundle.
+    When archiving, the file is moved under '_archive/' with status='archived'.
+    Optionally rewrite all incoming relative links to point to 'replace_links_with' (useful when merging notes).
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        result = store.delete(
+            agent.name,
+            rel_path=path,
+            mode=mode,
+            reason=reason,
+            replace_links_with=replace_links_with,
+            prune_empty=prune_empty,
+        )
+        return _json(result)
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_log(bundle: Optional[str] = None, limit: int = 20) -> str:
+    """Read the most recent entries from a bundle's log.md."""
+    try:
+        _agent, bcfg, store = _resolve_bundle(bundle, require_write=False)
+        entries = store.read_log(limit=limit)
+        return _json({"bundle": bcfg.name, "count": len(entries), "entries": entries})
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_audit(bundle: Optional[str] = None, older_than_days: Optional[int] = None) -> str:
+    """
+    Inspect a bundle for maintenance opportunities: broken relative links, orphan notes,
+    missing/invalid frontmatter, duplicate titles, empty folders, and stale documents.
+    """
+    try:
+        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        return _json(store.audit(older_than_days=older_than_days))
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool()
+def okf_reindex(
+    bundle: Optional[str] = None,
+    dry_run: bool = True,
+    add_markers: bool = False,
+    prune_empty: bool = True,
+) -> str:
+    """
+    Rebuild auto-managed index.md blocks and optionally prune empty subdirectories in an 'rw' bundle.
+    Defaults to dry_run=True to preview changes safely. Existing manual index.md files without
+    auto-index markers are skipped unless add_markers=True.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        return _json(
+            store.reindex(
+                agent.name,
+                dry_run=dry_run,
+                add_markers=add_markers,
+                prune_empty=prune_empty,
+            )
+        )
+    except OKFError as exc:
+        return f"Error: {exc}"
+
+
+# --- FastAPI & Auth Middleware ---
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Handles server startup and shutdown logic."""
-    logger.info("Starting up MCP LTM Server...")
-    # Initialize the database
-    init_db()
-    
-    # Pre-load tokens to ensure configuration is valid
-    global USER_TOKENS
-    USER_TOKENS = load_user_tokens()
-    
+    logger.info("Starting OKF MCP Memory Server (config: %s)...", CONFIG_PATH)
+    try:
+        cfg = config_manager.get(force_reload=True)
+        logger.info(
+            "Ready: %d bundle(s), %d active agent(s), recommended types: %s",
+            len(cfg.bundles),
+            len(cfg.agents),
+            ", ".join(RECOMMENDED_TYPES),
+        )
+    except ConfigError as exc:
+        logger.error("Initial config load failed: %s", exc)
     yield
-    logger.info("Shutting down MCP LTM Server...")
+    logger.info("Shutting down OKF MCP Memory Server...")
 
-app = FastAPI(title="MCP Remote Memory Server", lifespan=lifespan)
+
+app = FastAPI(title="OKF Remote Memory Server", lifespan=lifespan)
+
 
 class AuthMiddleware:
-    """
-    ASI Middleware that enforces Bearer Token Authentication and sets the user context.
-    We use a raw ASGI middleware instead of BaseHTTPMiddleware to avoid issues with
-    streaming responses (SSE) when clients disconnect gracefully.
-    """
+    """Raw ASGI middleware enforcing Bearer Token auth and per-agent bundle ACL context."""
+
     def __init__(self, app):
         self.app = app
 
@@ -209,13 +404,11 @@ class AuthMiddleware:
             return
 
         path = scope.get("path", "")
-        # Apply auth to all MCP relative paths
         if path.startswith("/mcp"):
-            headers = dict(scope.get("headers", []))
+            headers = {k.lower(): v for k, v in scope.get("headers", [])}
             auth_header = headers.get(b"authorization")
-            
             if not auth_header:
-                await self._send_json(send, 401, {"detail": "Missing or invalid Bearer token"})
+                await self._send_json(send, 401, {"detail": "Missing Bearer token"})
                 return
 
             try:
@@ -225,59 +418,68 @@ class AuthMiddleware:
                 return
 
             if not auth_str.lower().startswith("bearer "):
-                 await self._send_json(send, 401, {"detail": "Invalid token format"})
-                 return
-            
-            try:
-                token = auth_str.split(" ", 1)[1]
-            except IndexError:
+                await self._send_json(send, 401, {"detail": "Invalid Authorization scheme"})
+                return
+
+            token = auth_str.split(" ", 1)[1].strip()
+            if not token:
                 await self._send_json(send, 401, {"detail": "Token missing"})
                 return
 
-            # Refresh tokens on every request to allow live updates
-            global USER_TOKENS
-            USER_TOKENS = load_user_tokens()
+            try:
+                cfg = config_manager.get()
+            except ConfigError as exc:
+                logger.error("Configuration error: %s", exc)
+                await self._send_json(send, 503, {"detail": "Server configuration error"})
+                return
 
-            if token not in USER_TOKENS:
-                logger.warning(f"Invalid token")
+            agent = cfg.authenticate(token)
+            if agent is None:
+                logger.warning("Rejected invalid Bearer token.")
                 await self._send_json(send, 403, {"detail": "Invalid credentials"})
                 return
-            
-            # Set context variable for this request
-            token_owner = USER_TOKENS[token]
-            token_ctx = user_id_ctx.set(token_owner)
-            
+
+            agent_tok = _agent_ctx.set(agent)
+            cfg_tok = _config_ctx.set(cfg)
             try:
                 await self.app(scope, receive, send)
             finally:
-                user_id_ctx.reset(token_ctx)
+                _agent_ctx.reset(agent_tok)
+                _config_ctx.reset(cfg_tok)
         else:
             await self.app(scope, receive, send)
 
     async def _send_json(self, send, status: int, content: dict):
         body = json.dumps(content).encode("utf-8")
-        await send({
-            "type": "http.response.start",
-            "status": status,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-            ],
-        })
-        await send({
-            "type": "http.response.body",
-            "body": body,
-        })
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
 
 app.add_middleware(AuthMiddleware)
 
-# Mount the MCP SSE application
 sse = mcp.sse_app()
 app.mount("/mcp", sse)
 
+
 @app.get("/health")
 def health_check():
-    return {"status": "online", "transport": "sse", "database": "sqlite-wal"}
+    return {
+        "status": "online",
+        "transport": "sse",
+        "storage": "okf",
+        "okf_version": OKF_VERSION,
+    }
+
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    cfg = config_manager.get()
+    uvicorn.run(app, host=cfg.host, port=cfg.port)

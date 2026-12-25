@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+# Ensure project root is importable
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from config import BundleConfig, ConfigError, load_config
+from okf_store import (
+    AUTO_END,
+    AUTO_START,
+    OKFConflictError,
+    OKFError,
+    OKFNotFoundError,
+    OKFSecurityError,
+    OKFStore,
+    normalize_rel_path,
+    rewrite_markdown_links,
+    slugify,
+)
+
+
+class TestConfig(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_cfg(self, text: str) -> Path:
+        p = self.base / "config.yaml"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_valid_config_and_env_tokens(self) -> None:
+        cfg_path = self._write_cfg(
+            """
+bundles:
+  standards:
+    path: "./b1"
+    description: "Rules"
+  proj:
+    path: "./b2"
+agents:
+  agent-a:
+    token: "${TOK_A}"
+    default_bundle: "proj"
+    bundles:
+      standards: "ro"
+      proj: "rw"
+  agent-b:
+    token: "${MISSING_TOK}"
+    bundles:
+      standards: "ro"
+"""
+        )
+        with mock.patch.dict(os.environ, {"TOK_A": "secret-a"}, clear=False):
+            os.environ.pop("MISSING_TOK", None)
+            cfg = load_config(cfg_path)
+        self.assertIn("agent-a", cfg.agents)
+        # Missing env var must skip agent safely rather than allowing empty/literal token
+        self.assertNotIn("agent-b", cfg.agents)
+        self.assertIsNone(cfg.authenticate(""))
+        self.assertIsNone(cfg.authenticate("${MISSING_TOK}"))
+        auth = cfg.authenticate("secret-a")
+        self.assertIsNotNone(auth)
+        self.assertEqual(auth.name, "agent-a")
+        self.assertFalse(auth.can_write("standards"))
+        self.assertTrue(auth.can_write("proj"))
+
+    def test_rejects_overlapping_bundles(self) -> None:
+        cfg_path = self._write_cfg(
+            """
+bundles:
+  parent:
+    path: "./vault"
+  child:
+    path: "./vault/standards"
+agents: {}
+"""
+        )
+        with self.assertRaises(ConfigError):
+            load_config(cfg_path)
+
+    def test_rejects_duplicate_tokens(self) -> None:
+        cfg_path = self._write_cfg(
+            """
+bundles:
+  b1:
+    path: "./b1"
+agents:
+  a1:
+    token: "${T1}"
+    bundles:
+      b1: "ro"
+  a2:
+    token: "${T2}"
+    bundles:
+      b1: "rw"
+"""
+        )
+        with mock.patch.dict(os.environ, {"T1": "same", "T2": "same"}, clear=False):
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+    def test_rejects_invalid_access_and_unknown_bundle(self) -> None:
+        cfg_path = self._write_cfg(
+            """
+bundles:
+  b1:
+    path: "./b1"
+agents:
+  a1:
+    token: "tok"
+    bundles:
+      b1: "admin"
+"""
+        )
+        with self.assertRaises(ConfigError):
+            load_config(cfg_path)
+
+        cfg_path2 = self._write_cfg(
+            """
+bundles:
+  b1:
+    path: "./b1"
+agents:
+  a1:
+    token: "tok"
+    bundles:
+      ghost: "ro"
+"""
+        )
+        with self.assertRaises(ConfigError):
+            load_config(cfg_path2)
+
+
+class TestOKFStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "bundle"
+        self.store = OKFStore(BundleConfig(name="test", path=self.root, description="Test bundle"))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_write_read_browse_search_and_log(self) -> None:
+        res1 = self.store.write(
+            "agent-a",
+            title="Use uv",
+            content="Always use `uv` for Python virtual environments.",
+            doc_type="preference",
+            scope="global",
+            tags=["python", "tooling"],
+            description="Python package manager choice",
+        )
+        self.assertEqual(res1["path"], "global/use-uv.md")
+
+        res2 = self.store.write(
+            "agent-a",
+            title="Verilator 5",
+            content="Primary RTL simulator.",
+            doc_type="decision",
+            scope="repos/colibri-sv",
+            tags=["rtl"],
+            links=["global/use-uv.md"],
+        )
+        self.assertEqual(res2["path"], "repos/colibri-sv/verilator-5.md")
+
+        # Duplicate write without overwrite must fail
+        with self.assertRaises(OKFConflictError):
+            self.store.write("agent-a", title="Verilator 5", content="Dup", scope="repos/colibri-sv")
+
+        doc = self.store.read("repos/colibri-sv/verilator-5.md")
+        self.assertIn("[Use uv](../../global/use-uv.md)", doc["body"])
+        self.assertEqual(doc["links"][0]["target"], "global/use-uv.md")
+
+        root_browse = self.store.browse("")
+        self.assertIn("global", root_browse["folders"])
+        self.assertIn("repos", root_browse["folders"])
+        self.assertIn(AUTO_START, root_browse["index"])
+
+        hits = self.store.search("verilator", doc_type="decision", tags=["rtl"])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["path"], "repos/colibri-sv/verilator-5.md")
+
+        log_entries = self.store.read_log(limit=5)
+        self.assertEqual(len(log_entries), 2)
+        self.assertIn("[agent-a] WRITE repos/colibri-sv/verilator-5.md", log_entries[0])
+
+    def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
+        self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
+        self.store.write(
+            "agent-a",
+            title="Custom Doc",
+            content="Line 1.",
+            scope="docs",
+            tags=["a", "b"],
+            links=["global/base-note.md"],
+        )
+        p = self.root / "docs/custom-doc.md"
+        txt = p.read_text(encoding="utf-8")
+        p.write_text(txt.replace("type: note", "type: reference\ncustom_field: keep-me"), encoding="utf-8")
+
+        self.store.update(
+            "agent-b",
+            rel_path="docs/custom-doc.md",
+            content="Line 2.",
+            mode="append",
+            tags=None,  # preserve existing tags
+        )
+        updated = self.store.read("docs/custom-doc.md")
+        self.assertEqual(updated["frontmatter"]["custom_field"], "keep-me")
+        self.assertEqual(updated["frontmatter"]["tags"], ["a", "b"])
+        self.assertLess(updated["body"].index("Line 2."), updated["body"].index("## Related"))
+
+        # Explicit empty tags list clears tags
+        self.store.update("agent-b", rel_path="docs/custom-doc.md", tags=[])
+        updated2 = self.store.read("docs/custom-doc.md")
+        self.assertNotIn("tags", updated2["frontmatter"])
+
+    def test_move_rewrites_incoming_and_outgoing_links_skips_code(self) -> None:
+        self.store.write("agent-a", title="Target", content="Shared target.", scope="shared")
+        self.store.write(
+            "agent-a",
+            title="Mover",
+            content=(
+                "See [Target](../shared/target.md#sec \"Title\").\n\n"
+                "Inline code `[Not a link](../shared/target.md)`.\n\n"
+                "```markdown\n[Code block link](../shared/target.md)\n```\n"
+            ),
+            scope="old",
+        )
+        self.store.write(
+            "agent-a",
+            title="Referrer",
+            content="Check [Mover](../old/mover.md#top).",
+            scope="ref",
+        )
+
+        res = self.store.move("agent-a", from_path="old/mover.md", to_path="deep/sub/renamed.md")
+        self.assertEqual(res["outgoing_links_rewritten"], 1)
+        self.assertEqual(res["incoming_files_updated"], ["ref/referrer.md"])
+        self.assertIn("old", res["pruned_dirs"])
+        self.assertFalse((self.root / "old").exists())
+
+        moved_body = self.store.read("deep/sub/renamed.md")["body"]
+        self.assertIn('[Target](../../shared/target.md#sec "Title")', moved_body)
+        # Code spans & fenced blocks MUST stay untouched
+        self.assertIn("`[Not a link](../shared/target.md)`", moved_body)
+        self.assertIn("[Code block link](../shared/target.md)", moved_body)
+
+        ref_body = self.store.read("ref/referrer.md")["body"]
+        self.assertIn("[Mover](../deep/sub/renamed.md#top)", ref_body)
+
+    def test_archive_with_link_redirect_and_audit(self) -> None:
+        self.store.write("agent-a", title="New Doc", content="Canonical.", scope="global")
+        self.store.write("agent-a", title="Old Doc", content="Legacy.", scope="old")
+        self.store.write("agent-a", title="Caller", content="See [Old](../old/old-doc.md).", scope="app")
+
+        res = self.store.delete(
+            "agent-a",
+            rel_path="old/old-doc.md",
+            mode="archive",
+            reason="Merged into New Doc",
+            replace_links_with="global/new-doc.md",
+        )
+        self.assertEqual(res["archived_to"], "_archive/old/old-doc.md")
+        self.assertEqual(res["incoming_files_updated"], ["app/caller.md"])
+        caller = self.store.read("app/caller.md")
+        self.assertIn("[Old](../global/new-doc.md)", caller["body"])
+
+        # Archived docs excluded by default, visible with include_archived=True
+        self.assertEqual(len(self.store.search("Legacy")), 0)
+        self.assertEqual(len(self.store.search("Legacy", include_archived=True)), 1)
+
+        # Create broken link, orphan, duplicate title, bad YAML, and empty dir for audit
+        (self.root / "empty-dir").mkdir()
+        self.store.write("agent-a", title="New Doc", content="Duplicate title.", scope="other")
+        (self.root / "broken.md").write_text("---\ntitle: [unclosed\n---\n\nSee [Ghost](nope.md).\n", encoding="utf-8")
+
+        report = self.store.audit()
+        self.assertTrue(any(b["target"] == "nope.md" for b in report["broken_links"]))
+        self.assertTrue(any(i["path"] == "broken.md" for i in report["frontmatter_issues"]))
+        self.assertTrue(any(d["normalized_title"] == "new-doc" for d in report["duplicate_titles"]))
+        self.assertIn("empty-dir", report["empty_dirs"])
+        self.assertIn("broken.md", report["orphans"])
+
+    def test_manual_index_preserved_and_reindex_dry_run(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        manual_idx = self.root / "index.md"
+        manual_idx.write_text("# Hand-Written Index\n\nDo not touch!\n", encoding="utf-8")
+        (self.root / "a.md").write_text("---\ntype: note\ntitle: Alpha\n---\n\nHi.\n", encoding="utf-8")
+        (self.root / "empty").mkdir()
+
+        preview = self.store.reindex("agent-a", dry_run=True)
+        self.assertTrue(preview["dry_run"])
+        self.assertIn("empty", preview["pruned_dirs"])
+        self.assertTrue((self.root / "empty").exists())
+        self.assertEqual(manual_idx.read_text(encoding="utf-8"), "# Hand-Written Index\n\nDo not touch!\n")
+
+        self.store.reindex("agent-a", dry_run=False, add_markers=False, prune_empty=True)
+        self.assertFalse((self.root / "empty").exists())
+        self.assertEqual(manual_idx.read_text(encoding="utf-8"), "# Hand-Written Index\n\nDo not touch!\n")
+
+        self.store.reindex("agent-a", dry_run=False, add_markers=True, prune_empty=True)
+        txt = manual_idx.read_text(encoding="utf-8")
+        self.assertIn("Do not touch!", txt)
+        self.assertIn(AUTO_START, txt)
+        self.assertIn(AUTO_END, txt)
+        self.assertIn("[Alpha](a.md)", txt)
+
+    def test_security_and_windows_guards(self) -> None:
+        with self.assertRaises(OKFSecurityError):
+            normalize_rel_path("../secret.md")
+        with self.assertRaises(OKFSecurityError):
+            normalize_rel_path("C:/Windows/System32/cmd.exe")
+        with self.assertRaises(OKFSecurityError):
+            normalize_rel_path(".obsidian/app.json")
+        with self.assertRaises(OKFSecurityError):
+            normalize_rel_path("docs/CON.md")
+        self.assertEqual(slugify("nul"), "nul-note")
+
+        with self.assertRaises(OKFSecurityError):
+            self.store.write("agent-a", title="Bad", content="x", scope="_archive")
+        with self.assertRaises(OKFSecurityError):
+            self.store.delete("agent-a", rel_path="index.md")
+        with self.assertRaises(OKFSecurityError):
+            self.store.delete("agent-a", rel_path="log.md")
+
+
+class TestServerACLIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.cfg_path = self.base / "config.yaml"
+        self.cfg_path.write_text(
+            """
+bundles:
+  standards:
+    path: "./b_standards"
+    description: "Read-only rules"
+  proj:
+    path: "./b_proj"
+    description: "Project A memory"
+  personal:
+    path: "./b_personal"
+    description: "Personal notes"
+agents:
+  agent-a:
+    token: "${TEST_TOK_A}"
+    default_bundle: "proj"
+    bundles:
+      standards: "ro"
+      proj: "rw"
+  agent-b:
+    token: "${TEST_TOK_B}"
+    bundles:
+      standards: "ro"
+      personal: "rw"
+""",
+            encoding="utf-8",
+        )
+        # Seed standards bundle
+        std_dir = self.base / "b_standards"
+        std_dir.mkdir()
+        (std_dir / "coding.md").write_text(
+            "---\ntype: preference\ntitle: Coding Style\n---\n\nPrefer crisp functions.\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_mcp_tools_enforce_bundle_acls_and_http_auth(self) -> None:
+        import importlib
+        from fastapi.testclient import TestClient
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            # Test HTTP /health and /mcp auth boundary
+            client = TestClient(server.app)
+            health = client.get("/health")
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.json()["storage"], "okf")
+            self.assertEqual(client.get("/mcp/sse").status_code, 401)
+            self.assertEqual(
+                client.get("/mcp/sse", headers={"Authorization": "Bearer wrong"}).status_code,
+                403,
+            )
+
+            # Test Agent A context
+            cfg = server.config_manager.get(force_reload=True)
+            t_agent = server._agent_ctx.set(cfg.agents["agent-a"])
+            t_cfg = server._config_ctx.set(cfg)
+            try:
+                bundles = json.loads(server.okf_bundles())
+                names = [b["name"] for b in bundles["bundles"]]
+                self.assertEqual(names, ["proj", "standards"])
+                self.assertNotIn("personal", names)
+
+                # Agent A cannot write to ro bundle or read ungranted bundle
+                self.assertTrue(
+                    server.okf_write(bundle="standards", title="Hack", content="No").startswith("Error:")
+                )
+                self.assertTrue(
+                    server.okf_browse(bundle="personal").startswith("Error:")
+                )
+
+                # Agent A writes to proj and searches across all its accessible bundles
+                written = json.loads(server.okf_write(title="Proj Note", content="Crisp notes."))
+                self.assertEqual(written["bundle"], "proj")
+                search_all = json.loads(server.okf_search(query="crisp"))
+                found_bundles = {r["bundle"] for r in search_all["results"]}
+                self.assertEqual(found_bundles, {"proj", "standards"})
+
+                # reindex defaults to dry_run=True and works on rw bundle only
+                self.assertTrue(
+                    server.okf_reindex(bundle="standards").startswith("Error:")
+                )
+                rx = json.loads(server.okf_reindex(bundle="proj"))
+                self.assertTrue(rx["dry_run"])
+            finally:
+                server._agent_ctx.reset(t_agent)
+                server._config_ctx.reset(t_cfg)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1497 @@
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import tempfile
+import threading
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote, unquote
+
+import yaml
+
+from config import BundleConfig
+
+OKF_VERSION = "0.3"
+ARCHIVE_DIR = "_archive"
+AUTO_START = "<!-- okf:auto-index:start -->"
+AUTO_END = "<!-- okf:auto-index:end -->"
+RELATED_HEADING = "## Related"
+RESERVED_FILENAMES = frozenset({"index.md", "log.md"})
+WINDOWS_RESERVED_STEMS = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+RECOMMENDED_TYPES = (
+    "concept",
+    "decision",
+    "preference",
+    "howto",
+    "reference",
+    "note",
+    "todo",
+)
+
+_INVALID_SEGMENT_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+_MD_LINK_RE = re.compile(
+    r"(?<!\!)\[(?P<text>(?:\\.|[^\]\\])*)\]\((?P<dest>[^)\r\n]+)\)"
+)
+_DEST_SPLIT_RE = re.compile(r'^\s*(<[^>]+>|[^\s]+)(.*)$')
+_FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
+
+
+class OKFError(Exception):
+    """Domain error for OKF bundle operations."""
+
+
+class OKFNotFoundError(OKFError):
+    """Raised when a document or scope does not exist."""
+
+
+class OKFConflictError(OKFError):
+    """Raised when a write or move would collide with an existing document."""
+
+
+class OKFSecurityError(OKFError):
+    """Raised on path traversal, symlink escape, or reserved-path misuse."""
+
+
+_BUNDLE_LOCKS_GUARD = threading.Lock()
+_BUNDLE_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def get_bundle_lock(bundle: BundleConfig) -> threading.Lock:
+    """Return a re-usable lock keyed by normalized resolved directory path."""
+    key = bundle.normalized_root
+    with _BUNDLE_LOCKS_GUARD:
+        lock = _BUNDLE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _BUNDLE_LOCKS[key] = lock
+        return lock
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            dt = datetime.strptime(text[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def slugify(text: str, max_len: int = 80) -> str:
+    """Produce a safe, readable, Windows-compatible kebab-case slug."""
+    normalized = unicodedata.normalize("NFKD", text or "")
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", ascii_text).strip("-").lower()
+    slug = re.sub(r"-{2,}", "-", slug)[:max_len].strip("-. ")
+    if not slug:
+        slug = "note"
+    if slug in WINDOWS_RESERVED_STEMS:
+        slug = f"{slug}-note"
+    return slug
+
+
+def normalize_type(doc_type: str) -> str:
+    t = slugify(doc_type or "note", max_len=40)
+    return t or "note"
+
+
+def normalize_tags(tags: Optional[Sequence[str]]) -> List[str]:
+    if not tags:
+        return []
+    out: List[str] = []
+    seen = set()
+    for raw in tags:
+        tag = str(raw).strip().lstrip("#")
+        if not tag:
+            continue
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(tag)
+    return out
+
+
+def normalize_rel_path(rel_path: str, *, allow_empty: bool = False, expect_md: bool = False) -> str:
+    """Validate and normalize a bundle-relative POSIX path."""
+    raw = (rel_path or "").strip().replace("\\", "/")
+    if not raw:
+        if allow_empty:
+            return ""
+        raise OKFSecurityError("Path must not be empty.")
+    if raw.startswith("/") or re.match(r"^[a-zA-Z]:", raw):
+        raise OKFSecurityError(f"Absolute paths are not allowed: '{rel_path}'.")
+
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts:
+        if allow_empty:
+            return ""
+        raise OKFSecurityError(f"Invalid path: '{rel_path}'.")
+
+    for part in parts:
+        if part == ".." or part.startswith("."):
+            raise OKFSecurityError(f"Forbidden path segment '{part}' in '{rel_path}'.")
+        if _INVALID_SEGMENT_CHARS.search(part) or part.endswith((".", " ")):
+            raise OKFSecurityError(f"Invalid characters in path segment '{part}'.")
+        stem = part.rsplit(".", 1)[0].lower()
+        if stem in WINDOWS_RESERVED_STEMS:
+            raise OKFSecurityError(f"Windows reserved name '{part}' is not allowed.")
+
+    normalized = "/".join(parts)
+    if expect_md and not normalized.lower().endswith(".md"):
+        normalized = f"{normalized}.md"
+    return normalized
+
+
+def _is_archived_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    return norm == ARCHIVE_DIR or norm.startswith(f"{ARCHIVE_DIR}/")
+
+
+def _is_reserved_doc_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/").lower()
+    if norm == ARCHIVE_DIR or norm.startswith(f"{ARCHIVE_DIR}/"):
+        return True
+    name = posixpath.basename(norm)
+    return name in RESERVED_FILENAMES
+
+
+def _assert_inside_root(root: Path, candidate: Path) -> Path:
+    resolved_root = root.resolve()
+    resolved_cand = candidate.resolve()
+    norm_root = os.path.normcase(str(resolved_root))
+    norm_cand = os.path.normcase(str(resolved_cand))
+    if norm_cand != norm_root and not norm_cand.startswith(norm_root + os.sep):
+        raise OKFSecurityError(f"Path escapes bundle root: {candidate}")
+    # Also ensure no path component inside root is a symlink escaping root.
+    rel = os.path.relpath(norm_cand, norm_root)
+    if rel == "..":
+        raise OKFSecurityError(f"Path escapes bundle root: {candidate}")
+    return resolved_cand
+
+
+def _resolve_existing_ci_collision(target_dir: Path, filename: str) -> Optional[Path]:
+    """Check case-insensitive filename collision inside target_dir."""
+    if not target_dir.is_dir():
+        return None
+    wanted = filename.lower()
+    for entry in target_dir.iterdir():
+        if entry.name.lower() == wanted:
+            return entry
+    return None
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 LF text atomically into path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lf_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    fd, tmp_name = tempfile.mkstemp(prefix=".okf-tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(lf_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@dataclass
+class ParsedDoc:
+    frontmatter: Dict[str, Any]
+    body: str
+    fm_error: Optional[str] = None
+    had_frontmatter: bool = False
+
+
+def parse_document(raw_text: str) -> ParsedDoc:
+    """Split YAML frontmatter and Markdown body safely."""
+    match = _FRONTMATTER_RE.match(raw_text)
+    if not match:
+        return ParsedDoc(frontmatter={}, body=raw_text, fm_error=None, had_frontmatter=False)
+    fm_text = match.group(1)
+    body = raw_text[match.end():]
+    try:
+        data = yaml.safe_load(fm_text)
+    except yaml.YAMLError as exc:
+        return ParsedDoc(
+            frontmatter={},
+            body=body,
+            fm_error=f"Invalid YAML frontmatter: {exc}",
+            had_frontmatter=True,
+        )
+    if data is None:
+        return ParsedDoc(frontmatter={}, body=body, fm_error=None, had_frontmatter=True)
+    if not isinstance(data, dict):
+        return ParsedDoc(
+            frontmatter={},
+            body=body,
+            fm_error="Frontmatter must be a YAML mapping.",
+            had_frontmatter=True,
+        )
+    return ParsedDoc(frontmatter=data, body=body, fm_error=None, had_frontmatter=True)
+
+
+def dump_document(frontmatter: Dict[str, Any], body: str) -> str:
+    """Serialize YAML frontmatter and Markdown body cleanly (UTF-8, LF)."""
+    fm_yaml = yaml.safe_dump(
+        frontmatter,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    ).strip()
+    clean_body = body.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n")
+    if clean_body and not clean_body.endswith("\n"):
+        clean_body += "\n"
+    if not clean_body:
+        return f"---\n{fm_yaml}\n---\n"
+    return f"---\n{fm_yaml}\n---\n\n{clean_body}"
+
+
+def _extract_title(frontmatter: Dict[str, Any], body: str, rel_path: str) -> str:
+    if isinstance(frontmatter.get("title"), str) and frontmatter["title"].strip():
+        return frontmatter["title"].strip()
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            return stripped[2:].strip()
+    stem = posixpath.basename(rel_path).rsplit(".", 1)[0]
+    return stem.replace("-", " ").replace("_", " ").strip() or rel_path
+
+
+def _relative_link(from_rel_path: str, to_rel_path: str) -> str:
+    """Compute a POSIX relative link path from one bundle file to another."""
+    from_dir = posixpath.dirname(from_rel_path) or "."
+    rel = posixpath.relpath(to_rel_path, start=from_dir)
+    parts = [quote(p, safe="-._~()") for p in rel.split("/")]
+    return "/".join(parts)
+
+
+def _split_link_destination(dest: str) -> Tuple[str, str, str, str]:
+    """Return (target_path, fragment, suffix_after_url, wrapper) for a Markdown link destination."""
+    m = _DEST_SPLIT_RE.match(dest)
+    if not m:
+        return dest, "", "", ""
+    raw_url = m.group(1)
+    suffix = m.group(2)
+    wrapper = ""
+    if raw_url.startswith("<") and raw_url.endswith(">"):
+        wrapper = "<>"
+        raw_url = raw_url[1:-1]
+    if "#" in raw_url:
+        base, frag = raw_url.split("#", 1)
+        return base, "#" + frag, suffix, wrapper
+    return raw_url, "", suffix, wrapper
+
+
+def _is_external_link(url: str) -> bool:
+    lower = url.lower()
+    return (
+        not url
+        or url.startswith("#")
+        or lower.startswith(("http://", "https://", "mailto:", "ftp://", "data:", "tel:"))
+    )
+
+
+def _resolve_md_link(from_rel_path: str, raw_target: str) -> Optional[str]:
+    """Resolve a relative Markdown link target to a bundle-relative POSIX path, or None if external/outside."""
+    if _is_external_link(raw_target):
+        return None
+    decoded = unquote(raw_target).replace("\\", "/")
+    if decoded.startswith("/") or re.match(r"^[a-zA-Z]:", decoded):
+        return None
+    from_dir = posixpath.dirname(from_rel_path) or "."
+    joined = posixpath.normpath(posixpath.join(from_dir, decoded))
+    if joined == ".." or joined.startswith("../"):
+        return None
+    if joined == ".":
+        return None
+    return joined
+
+
+def _iter_non_code_segments(line: str) -> List[Tuple[bool, str]]:
+    """Split a Markdown line into (is_code, text) chunks skipping inline backtick spans."""
+    segments: List[Tuple[bool, str]] = []
+    i = 0
+    n = len(line)
+    buf_start = 0
+    while i < n:
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            tick_len = j - i
+            close_pat = "`" * tick_len
+            close_idx = line.find(close_pat, j)
+            while close_idx != -1:
+                after = close_idx + tick_len
+                if after < n and line[after] == "`":
+                    close_idx = line.find(close_pat, after + 1)
+                    continue
+                break
+            if close_idx != -1:
+                if i > buf_start:
+                    segments.append((False, line[buf_start:i]))
+                segments.append((True, line[i : close_idx + tick_len]))
+                i = close_idx + tick_len
+                buf_start = i
+                continue
+            i = j
+            continue
+        i += 1
+    if buf_start < n:
+        segments.append((False, line[buf_start:]))
+    return segments
+
+
+def iter_markdown_links(text: str) -> List[Tuple[str, str]]:
+    """Return list of (link_text, raw_target_without_fragment) skipping fenced and inline code."""
+    results: List[Tuple[str, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(2)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+                continue
+        if in_fence:
+            continue
+        for is_code, chunk in _iter_non_code_segments(line):
+            if is_code:
+                continue
+            for m in _MD_LINK_RE.finditer(chunk):
+                base, _frag, _suffix, _wrapper = _split_link_destination(m.group("dest"))
+                if base and not _is_external_link(base):
+                    results.append((m.group("text"), base))
+    return results
+
+
+def rewrite_markdown_links(
+    text: str,
+    old_doc_rel: str,
+    new_doc_rel: str,
+    target_map: Dict[str, str],
+) -> Tuple[str, int]:
+    """
+    Rewrite relative Markdown links safely (skipping fenced & inline code blocks).
+    Handles both incoming links (via target_map[old_target] = new_target) and
+    outgoing links when the containing document itself moves (old_doc_rel != new_doc_rel).
+    Returns (updated_text, rewrite_count).
+    """
+    norm_map = {k.lower(): v for k, v in target_map.items()}
+    count = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    out_lines: List[str] = []
+
+    for line in text.splitlines(keepends=True):
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(2)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out_lines.append(line)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+                out_lines.append(line)
+                continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        new_chunks: List[str] = []
+        for is_code, chunk in _iter_non_code_segments(line):
+            if is_code:
+                new_chunks.append(chunk)
+                continue
+
+            def _repl(m: re.Match[str]) -> str:
+                nonlocal count
+                link_text = m.group("text")
+                dest = m.group("dest")
+                base, frag, suffix, wrapper = _split_link_destination(dest)
+                resolved = _resolve_md_link(old_doc_rel, base)
+                if resolved is None:
+                    return m.group(0)
+                mapped_target = norm_map.get(resolved.lower(), resolved)
+                target_changed = mapped_target.lower() != resolved.lower()
+                doc_moved = old_doc_rel.lower() != new_doc_rel.lower()
+                if not target_changed and not doc_moved:
+                    return m.group(0)
+                new_rel = _relative_link(new_doc_rel, mapped_target)
+                if new_rel == base and not target_changed:
+                    return m.group(0)
+                count += 1
+                formatted_url = f"<{new_rel}{frag}>" if wrapper else f"{new_rel}{frag}"
+                return f"[{link_text}]({formatted_url}{suffix})"
+
+            new_chunks.append(_MD_LINK_RE.sub(_repl, chunk))
+        out_lines.append("".join(new_chunks))
+
+    return "".join(out_lines), count
+
+
+def _upsert_related_section(body: str, link_entries: Sequence[Tuple[str, str]]) -> str:
+    """Replace or append a clean ## Related section containing relative Markdown links."""
+    section_re = re.compile(r"(?ms)^## Related[ \t]*\n.*?(?=^## |\Z)")
+    stripped = section_re.sub("", body).rstrip()
+    if not link_entries:
+        return (stripped + "\n") if stripped else ""
+
+    lines = [RELATED_HEADING, ""]
+    for title, rel_url in link_entries:
+        lines.append(f"- [{title}]({rel_url})")
+    block = "\n".join(lines) + "\n"
+    if not stripped:
+        return block
+    return f"{stripped}\n\n{block}"
+
+
+class OKFStore:
+    """Filesystem-backed Open Knowledge Format (v0.3) engine."""
+
+    def __init__(self, bundle: BundleConfig, max_file_bytes: int = 512 * 1024):
+        self.bundle = bundle
+        self.root = bundle.path.resolve()
+        self.max_file_bytes = max_file_bytes
+
+    def _safe_abs(self, rel_path: str) -> Path:
+        candidate = self.root / rel_path
+        return _assert_inside_root(self.root, candidate)
+
+    def _read_text_limited(self, path: Path) -> str:
+        size = path.stat().st_size
+        if size > self.max_file_bytes:
+            raise OKFError(
+                f"File exceeds size limit ({size} > {self.max_file_bytes} bytes): {path.name}"
+            )
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    def _check_write_size(self, text: str) -> None:
+        size = len(text.encode("utf-8"))
+        if size > self.max_file_bytes:
+            raise OKFError(f"Content exceeds size limit ({size} > {self.max_file_bytes} bytes).")
+
+    def _iter_docs(self, *, include_archived: bool = False) -> List[Tuple[str, Path]]:
+        """Walk all active (non-hidden, non-index, non-log) Markdown documents."""
+        if not self.root.is_dir():
+            return []
+        docs: List[Tuple[str, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            # Prune hidden directories (.git, .obsidian, .trash) and optionally _archive.
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".")
+                and (include_archived or d != ARCHIVE_DIR)
+            )
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith(".") or not fname.lower().endswith(".md"):
+                    continue
+                if fname.lower() in RESERVED_FILENAMES:
+                    continue
+                full = cur / fname
+                try:
+                    _assert_inside_root(self.root, full)
+                except OKFSecurityError:
+                    continue
+                rel = full.relative_to(self.root).as_posix()
+                docs.append((rel, full))
+        docs.sort(key=lambda pair: pair[0].lower())
+        return docs
+
+    def _build_link_entries(
+        self, from_rel: str, link_paths: Sequence[str]
+    ) -> List[Tuple[str, str]]:
+        entries: List[Tuple[str, str]] = []
+        seen = set()
+        for raw_target in link_paths:
+            norm_target = normalize_rel_path(raw_target, expect_md=True)
+            if norm_target.lower() in seen:
+                continue
+            seen.add(norm_target.lower())
+            abs_target = self._safe_abs(norm_target)
+            title = posixpath.basename(norm_target).rsplit(".", 1)[0]
+            if abs_target.is_file():
+                try:
+                    parsed = parse_document(self._read_text_limited(abs_target))
+                    title = _extract_title(parsed.frontmatter, parsed.body, norm_target)
+                except OKFError:
+                    pass
+            rel_url = _relative_link(from_rel, norm_target)
+            entries.append((title, rel_url))
+        return entries
+
+    def _append_log(self, agent_name: str, action: str, summary: str) -> None:
+        log_path = self._safe_abs("log.md")
+        ts = _utc_now_iso()
+        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip() + "\n"
+        if log_path.is_file():
+            existing = self._read_text_limited(log_path)
+            if existing and not existing.endswith("\n"):
+                existing += "\n"
+            _atomic_write_text(log_path, existing + entry)
+        else:
+            header = (
+                "---\n"
+                f'okf_version: "{OKF_VERSION}"\n'
+                f"title: {self.bundle.name} Change Log\n"
+                "---\n\n"
+                "# Change Log\n\n"
+            )
+            _atomic_write_text(log_path, header + entry)
+
+    def _render_dir_index_block(self, scope_rel: str) -> str:
+        """Render the auto-managed index block for a given scope ('' = bundle root)."""
+        scope_dir = self.root if not scope_rel else self._safe_abs(scope_rel)
+        if not scope_dir.is_dir():
+            return f"{AUTO_START}\n_Empty scope._\n{AUTO_END}"
+
+        subdirs: List[str] = []
+        files: List[Tuple[str, str, str]] = []  # (title, link_href, meta)
+
+        for entry in sorted(scope_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.name.startswith("."):
+                continue
+            try:
+                _assert_inside_root(self.root, entry)
+            except OKFSecurityError:
+                continue
+            if entry.is_dir():
+                if entry.name == ARCHIVE_DIR:
+                    continue
+                # Include directory only if it contains at least one non-reserved .md file.
+                has_md = any(
+                    not p.name.startswith(".")
+                    and p.name.lower().endswith(".md")
+                    and p.name.lower() not in RESERVED_FILENAMES
+                    for p in entry.rglob("*.md")
+                    if ARCHIVE_DIR not in p.relative_to(self.root).parts[:-1]
+                    and not any(part.startswith(".") for part in p.relative_to(self.root).parts)
+                )
+                if has_md:
+                    subdirs.append(entry.name)
+            elif entry.is_file() and entry.name.lower().endswith(".md"):
+                if entry.name.lower() in RESERVED_FILENAMES:
+                    continue
+                rel = entry.relative_to(self.root).as_posix()
+                try:
+                    parsed = parse_document(self._read_text_limited(entry))
+                    title = _extract_title(parsed.frontmatter, parsed.body, rel)
+                    doc_type = str(parsed.frontmatter.get("type", "note")).strip()
+                    desc = str(parsed.frontmatter.get("description", "")).strip()
+                except OKFError:
+                    title = entry.stem
+                    doc_type = "note"
+                    desc = ""
+                meta = f" (`{doc_type}`)" if doc_type else ""
+                if desc:
+                    meta += f" — {desc}"
+                files.append((title, quote(entry.name, safe="-._~()"), meta))
+
+        lines: List[str] = [AUTO_START]
+        if subdirs:
+            lines.append("## Folders")
+            lines.append("")
+            for d in subdirs:
+                lines.append(f"- [{d}/]({quote(d, safe='-._~()')}/index.md)")
+            lines.append("")
+        if files:
+            lines.append("## Documents")
+            lines.append("")
+            for title, href, meta in files:
+                lines.append(f"- [{title}]({href}){meta}")
+        elif not subdirs:
+            lines.append("_No documents yet._")
+        lines.append(AUTO_END)
+        return "\n".join(lines).rstrip()
+
+    def _update_index_for_scope(self, scope_rel: str, *, allow_add_markers: bool = False) -> Tuple[bool, str]:
+        """
+        Update index.md for a single scope.
+        If index.md exists WITHOUT auto-index markers, leave it untouched unless allow_add_markers=True.
+        Returns (changed, action_status).
+        """
+        idx_rel = "index.md" if not scope_rel else f"{scope_rel}/index.md"
+        idx_path = self._safe_abs(idx_rel)
+        new_block = self._render_dir_index_block(scope_rel)
+
+        if idx_path.is_file():
+            existing = self._read_text_limited(idx_path)
+            if AUTO_START in existing and AUTO_END in existing:
+                pattern = re.compile(
+                    re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END),
+                    re.DOTALL,
+                )
+                updated = pattern.sub(lambda _: new_block, existing, count=1)
+                if updated != existing:
+                    _atomic_write_text(idx_path, updated)
+                    return True, "updated"
+                return False, "unchanged"
+            if not allow_add_markers:
+                return False, "skipped_manual_index"
+            sep = "\n\n" if existing.endswith("\n") else "\n\n"
+            updated = existing.rstrip() + sep + new_block + "\n"
+            _atomic_write_text(idx_path, updated)
+            return True, "markers_appended"
+
+        title = self.bundle.name if not scope_rel else posixpath.basename(scope_rel)
+        fm: Dict[str, Any] = {}
+        if not scope_rel:
+            fm["okf_version"] = OKF_VERSION
+            fm["title"] = title
+            if self.bundle.description:
+                fm["description"] = self.bundle.description
+        else:
+            fm["type"] = "index"
+            fm["title"] = title
+        body = f"# {title}\n\n{new_block}\n"
+        _atomic_write_text(idx_path, dump_document(fm, body))
+        return True, "created"
+
+    def _update_scope_chain_indexes(self, scope_rel: str) -> None:
+        """Update index.md for scope_rel and all parent scopes up to root."""
+        cur = scope_rel.strip("/")
+        while True:
+            scope_dir = self.root if not cur else self._safe_abs(cur)
+            if not cur or scope_dir.is_dir():
+                self._update_index_for_scope(cur, allow_add_markers=False)
+            if not cur:
+                break
+            cur = posixpath.dirname(cur)
+
+    def _prune_empty_dirs(self, start_dir: Path) -> List[str]:
+        """Remove empty subdirectories between start_dir and bundle root (never root, hidden, or _archive)."""
+        removed: List[str] = []
+        norm_root = os.path.normcase(str(self.root.resolve()))
+        cur = start_dir.resolve()
+        while os.path.normcase(str(cur)) != norm_root:
+            if not cur.is_dir():
+                cur = cur.parent
+                continue
+            rel = cur.relative_to(self.root).as_posix()
+            if rel.startswith(".") or _is_archived_path(rel):
+                break
+            entries = list(cur.iterdir())
+            # If only an auto-generated index.md remains, check if it has no documents/folders.
+            if not entries:
+                cur.rmdir()
+                removed.append(rel)
+                cur = cur.parent
+                continue
+            if len(entries) == 1 and entries[0].name.lower() == "index.md":
+                try:
+                    txt = entries[0].read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    break
+                if AUTO_START in txt and "_No documents yet._" in txt:
+                    entries[0].unlink()
+                    cur.rmdir()
+                    removed.append(rel)
+                    cur = cur.parent
+                    continue
+            break
+        return removed
+
+    # --- Public Read Operations ---
+
+    def browse(self, scope: str = "") -> Dict[str, Any]:
+        norm_scope = normalize_rel_path(scope, allow_empty=True)
+        if _is_archived_path(norm_scope):
+            raise OKFSecurityError("Use okf_search(include_archived=True) to inspect _archive.")
+        target_dir = self.root if not norm_scope else self._safe_abs(norm_scope)
+        if not target_dir.is_dir():
+            if not norm_scope:
+                return {
+                    "bundle": self.bundle.name,
+                    "scope": "",
+                    "exists": False,
+                    "index": "_Bundle directory does not exist yet (will be created on first write)._",
+                    "folders": [],
+                    "documents": [],
+                }
+            raise OKFNotFoundError(f"Scope '{norm_scope}' not found in bundle '{self.bundle.name}'.")
+
+        idx_path = target_dir / "index.md"
+        index_text = self._read_text_limited(idx_path) if idx_path.is_file() else None
+
+        folders: List[str] = []
+        documents: List[Dict[str, str]] = []
+        for entry in sorted(target_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.name.startswith(".") or entry.name == ARCHIVE_DIR:
+                continue
+            try:
+                _assert_inside_root(self.root, entry)
+            except OKFSecurityError:
+                continue
+            if entry.is_dir():
+                folders.append(entry.name)
+            elif entry.is_file() and entry.name.lower().endswith(".md") and entry.name.lower() not in RESERVED_FILENAMES:
+                rel = entry.relative_to(self.root).as_posix()
+                try:
+                    parsed = parse_document(self._read_text_limited(entry))
+                    title = _extract_title(parsed.frontmatter, parsed.body, rel)
+                    doc_type = str(parsed.frontmatter.get("type", "note"))
+                    desc = str(parsed.frontmatter.get("description", ""))
+                except OKFError:
+                    title, doc_type, desc = entry.stem, "note", ""
+                documents.append({"path": rel, "type": doc_type, "title": title, "description": desc})
+
+        return {
+            "bundle": self.bundle.name,
+            "scope": norm_scope,
+            "exists": True,
+            "has_index": index_text is not None,
+            "index": index_text if index_text is not None else "",
+            "folders": folders,
+            "documents": documents,
+        }
+
+    def read(self, rel_path: str) -> Dict[str, Any]:
+        norm_path = normalize_rel_path(rel_path)
+        abs_path = self._safe_abs(norm_path)
+        if not abs_path.is_file():
+            raise OKFNotFoundError(f"Document '{norm_path}' not found in bundle '{self.bundle.name}'.")
+        raw = self._read_text_limited(abs_path)
+        parsed = parse_document(raw)
+        links = [
+            {"text": txt, "target": _resolve_md_link(norm_path, raw_t) or raw_t}
+            for txt, raw_t in iter_markdown_links(parsed.body)
+        ]
+        return {
+            "bundle": self.bundle.name,
+            "path": norm_path,
+            "title": _extract_title(parsed.frontmatter, parsed.body, norm_path),
+            "frontmatter": parsed.frontmatter,
+            "frontmatter_error": parsed.fm_error,
+            "body": parsed.body,
+            "links": links,
+        }
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope: str = "",
+        doc_type: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        include_archived: bool = False,
+        limit: int = 15,
+    ) -> List[Dict[str, Any]]:
+        norm_scope = normalize_rel_path(scope, allow_empty=True)
+        q = (query or "").strip().lower()
+        q_tokens = [tok for tok in q.split() if tok]
+        wanted_type = normalize_type(doc_type) if doc_type else None
+        wanted_tags = {t.lower() for t in normalize_tags(tags)}
+        clamped_limit = max(1, min(int(limit), 50))
+
+        hits: List[Tuple[int, str, Dict[str, Any]]] = []
+        for rel, full in self._iter_docs(include_archived=include_archived):
+            if norm_scope and not (rel == norm_scope or rel.startswith(norm_scope + "/")):
+                continue
+            try:
+                parsed = parse_document(self._read_text_limited(full))
+            except OKFError:
+                continue
+
+            fm = parsed.frontmatter
+            title = _extract_title(fm, parsed.body, rel)
+            dtype = str(fm.get("type", "note")).strip()
+            desc = str(fm.get("description", "")).strip()
+            doc_tags_raw = fm.get("tags") if isinstance(fm.get("tags"), list) else []
+            doc_tags = [str(t) for t in doc_tags_raw]
+            doc_tags_lower = {t.lower() for t in doc_tags}
+
+            if wanted_type and dtype.lower() != wanted_type:
+                continue
+            if wanted_tags and not wanted_tags.issubset(doc_tags_lower):
+                continue
+
+            score = 0
+            if q_tokens:
+                title_l = title.lower()
+                desc_l = desc.lower()
+                rel_l = rel.lower()
+                body_l = parsed.body.lower()
+                tags_l = " ".join(doc_tags).lower()
+                for tok in q_tokens:
+                    tok_score = 0
+                    if tok in title_l:
+                        tok_score += 8
+                    if tok in tags_l:
+                        tok_score += 6
+                    if tok in desc_l:
+                        tok_score += 4
+                    if tok in rel_l:
+                        tok_score += 3
+                    if tok in body_l:
+                        tok_score += 2
+                    if tok_score == 0:
+                        score = 0
+                        break
+                    score += tok_score
+                if score == 0:
+                    continue
+            else:
+                score = 1
+
+            snippet = _make_snippet(parsed.body, q_tokens)
+            updated_at = str(fm.get("updated_at") or fm.get("created_at") or "")
+            hits.append(
+                (
+                    score,
+                    updated_at,
+                    {
+                        "bundle": self.bundle.name,
+                        "path": rel,
+                        "type": dtype,
+                        "title": title,
+                        "description": desc,
+                        "tags": doc_tags,
+                        "updated_at": updated_at,
+                        "archived": _is_archived_path(rel),
+                        "snippet": snippet,
+                        "score": score,
+                    },
+                )
+            )
+
+        hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in hits[:clamped_limit]]
+
+    def read_log(self, limit: int = 20) -> List[str]:
+        clamped = max(1, min(int(limit), 100))
+        log_path = self._safe_abs("log.md")
+        if not log_path.is_file():
+            return []
+        raw = self._read_text_limited(log_path)
+        entries = [line.strip() for line in raw.splitlines() if line.strip().startswith("- ")]
+        return list(reversed(entries[-clamped:]))
+
+    def audit(self, older_than_days: Optional[int] = None) -> Dict[str, Any]:
+        docs = self._iter_docs(include_archived=False)
+        existing_lower = {rel.lower(): rel for rel, _ in docs}
+        # Include index.md and log.md as valid link targets
+        if self.root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != ARCHIVE_DIR]
+                for fname in filenames:
+                    if fname.lower() in RESERVED_FILENAMES:
+                        rel = (Path(dirpath) / fname).relative_to(self.root).as_posix()
+                        existing_lower[rel.lower()] = rel
+
+        broken_links: List[Dict[str, str]] = []
+        incoming: Dict[str, int] = {rel.lower(): 0 for rel, _ in docs}
+        frontmatter_issues: List[Dict[str, str]] = []
+        title_map: Dict[str, List[str]] = {}
+        stale_docs: List[Dict[str, str]] = []
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=int(older_than_days))
+            if older_than_days is not None and older_than_days >= 0
+            else None
+        )
+
+        # Also count links originating from index.md files (excluding reserved docs themselves)
+        if self.root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != ARCHIVE_DIR]
+                for fname in filenames:
+                    if fname.lower() != "index.md":
+                        continue
+                    idx_full = Path(dirpath) / fname
+                    idx_rel = idx_full.relative_to(self.root).as_posix()
+                    try:
+                        txt = self._read_text_limited(idx_full)
+                    except OKFError:
+                        continue
+                    for _lt, raw_t in iter_markdown_links(txt):
+                        res = _resolve_md_link(idx_rel, raw_t)
+                        if res and res.lower() in incoming:
+                            incoming[res.lower()] += 1
+                        elif res and res.lower() not in existing_lower:
+                            broken_links.append({"source": idx_rel, "target": res})
+
+        for rel, full in docs:
+            try:
+                parsed = parse_document(self._read_text_limited(full))
+            except OKFError as exc:
+                frontmatter_issues.append({"path": rel, "issue": str(exc)})
+                continue
+
+            if parsed.fm_error:
+                frontmatter_issues.append({"path": rel, "issue": parsed.fm_error})
+            else:
+                missing: List[str] = []
+                if not parsed.frontmatter.get("title"):
+                    missing.append("title")
+                if not parsed.frontmatter.get("type"):
+                    missing.append("type")
+                if missing:
+                    frontmatter_issues.append(
+                        {"path": rel, "issue": f"Missing frontmatter field(s): {', '.join(missing)}"}
+                    )
+
+            title = _extract_title(parsed.frontmatter, parsed.body, rel)
+            norm_t = slugify(title)
+            title_map.setdefault(norm_t, []).append(rel)
+
+            if cutoff is not None:
+                ts = _parse_iso_dt(
+                    parsed.frontmatter.get("updated_at") or parsed.frontmatter.get("created_at")
+                )
+                if ts is not None and ts < cutoff:
+                    stale_docs.append({"path": rel, "updated_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ")})
+
+            for _lt, raw_t in iter_markdown_links(parsed.body):
+                res = _resolve_md_link(rel, raw_t)
+                if res is None:
+                    continue
+                if res.lower() in existing_lower:
+                    if res.lower() in incoming:
+                        incoming[res.lower()] += 1
+                else:
+                    broken_links.append({"source": rel, "target": res})
+
+        orphans = [rel for rel, _ in docs if incoming.get(rel.lower(), 0) == 0]
+        duplicates = [
+            {"normalized_title": k, "paths": v} for k, v in sorted(title_map.items()) if len(v) > 1
+        ]
+
+        empty_dirs: List[str] = []
+        if self.root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != ARCHIVE_DIR]
+                cur = Path(dirpath)
+                if os.path.normcase(str(cur.resolve())) == os.path.normcase(str(self.root.resolve())):
+                    continue
+                if not dirnames and not filenames:
+                    empty_dirs.append(cur.relative_to(self.root).as_posix())
+
+        return {
+            "bundle": self.bundle.name,
+            "document_count": len(docs),
+            "broken_links": broken_links,
+            "orphans": orphans,
+            "frontmatter_issues": frontmatter_issues,
+            "duplicate_titles": duplicates,
+            "empty_dirs": sorted(empty_dirs),
+            "stale_documents": stale_docs,
+        }
+
+    # --- Public Write & Maintenance Operations ---
+
+    def write(
+        self,
+        agent_name: str,
+        *,
+        title: str,
+        content: str,
+        doc_type: str = "note",
+        scope: str = "",
+        description: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        links: Optional[Sequence[str]] = None,
+        resource: Optional[str] = None,
+        slug: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        clean_title = (title or "").strip()
+        if not clean_title:
+            raise OKFError("Title must not be empty.")
+        norm_scope = normalize_rel_path(scope, allow_empty=True)
+        if _is_archived_path(norm_scope):
+            raise OKFSecurityError("Cannot write directly into _archive/.")
+
+        file_stem = slugify(slug if slug else clean_title)
+        filename = f"{file_stem}.md"
+        if filename.lower() in RESERVED_FILENAMES:
+            filename = f"{file_stem}-note.md"
+        rel_path = filename if not norm_scope else f"{norm_scope}/{filename}"
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            abs_path = self._safe_abs(rel_path)
+            existing = _resolve_existing_ci_collision(abs_path.parent, filename)
+            if existing is not None and not overwrite:
+                existing_rel = existing.relative_to(self.root).as_posix()
+                raise OKFConflictError(
+                    f"Document already exists at '{existing_rel}'. Use okf_update to modify it, pass overwrite=True, or specify a different slug."
+                )
+
+            now = _utc_now_iso()
+            created_at = now
+            if existing is not None and existing.is_file():
+                old_parsed = parse_document(self._read_text_limited(existing))
+                if old_parsed.frontmatter.get("created_at"):
+                    created_at = str(old_parsed.frontmatter["created_at"])
+
+            fm: Dict[str, Any] = {
+                "type": normalize_type(doc_type),
+                "title": clean_title,
+            }
+            if description:
+                fm["description"] = description.strip()
+            norm_tags = normalize_tags(tags)
+            if norm_tags:
+                fm["tags"] = norm_tags
+            if resource:
+                fm["resource"] = resource.strip()
+            fm["created_at"] = created_at
+            fm["updated_at"] = now
+
+            body = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+            if not body.lstrip().startswith("# "):
+                body = f"# {clean_title}\n\n{body.lstrip()}"
+            if links is not None:
+                link_entries = self._build_link_entries(rel_path, links)
+                body = _upsert_related_section(body, link_entries)
+
+            rendered = dump_document(fm, body)
+            self._check_write_size(rendered)
+            _atomic_write_text(abs_path, rendered)
+            self._update_scope_chain_indexes(norm_scope)
+            action = "OVERWRITE" if existing is not None else "WRITE"
+            self._append_log(agent_name, action, f"{rel_path} — {clean_title}")
+
+            return {
+                "bundle": self.bundle.name,
+                "path": rel_path,
+                "action": action.lower(),
+                "title": clean_title,
+                "type": fm["type"],
+            }
+
+    def update(
+        self,
+        agent_name: str,
+        *,
+        rel_path: str,
+        content: Optional[str] = None,
+        mode: str = "replace",
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        doc_type: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        links: Optional[Sequence[str]] = None,
+        resource: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if mode not in ("replace", "append"):
+            raise OKFError("Invalid mode: expected 'replace' or 'append'.")
+        norm_path = normalize_rel_path(rel_path)
+        if _is_reserved_doc_path(norm_path):
+            raise OKFSecurityError(f"Reserved path cannot be modified via okf_update: '{norm_path}'.")
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            abs_path = self._safe_abs(norm_path)
+            if not abs_path.is_file():
+                raise OKFNotFoundError(f"Document '{norm_path}' not found in bundle '{self.bundle.name}'.")
+
+            parsed = parse_document(self._read_text_limited(abs_path))
+            if parsed.fm_error:
+                raise OKFError(f"Cannot update '{norm_path}': {parsed.fm_error}")
+
+            fm = dict(parsed.frontmatter)
+            new_title = title.strip() if title is not None else _extract_title(fm, parsed.body, norm_path)
+            if title is not None:
+                fm["title"] = new_title
+            elif "title" not in fm:
+                fm["title"] = new_title
+            if doc_type is not None:
+                fm["type"] = normalize_type(doc_type)
+            elif "type" not in fm:
+                fm["type"] = "note"
+            if description is not None:
+                if description.strip():
+                    fm["description"] = description.strip()
+                else:
+                    fm.pop("description", None)
+            if tags is not None:
+                norm_tags = normalize_tags(tags)
+                if norm_tags:
+                    fm["tags"] = norm_tags
+                else:
+                    fm.pop("tags", None)
+            if resource is not None:
+                if resource.strip():
+                    fm["resource"] = resource.strip()
+                else:
+                    fm.pop("resource", None)
+
+            now = _utc_now_iso()
+            fm.setdefault("created_at", now)
+            fm["updated_at"] = now
+
+            body = parsed.body.replace("\r\n", "\n").replace("\r", "\n")
+            if content is not None:
+                new_chunk = content.replace("\r\n", "\n").replace("\r", "\n")
+                if mode == "replace":
+                    body = new_chunk
+                    if not body.lstrip().startswith("# "):
+                        body = f"# {new_title}\n\n{body.lstrip()}"
+                else:
+                    # Insert appended content before ## Related if one exists.
+                    rel_re = re.compile(r"(?ms)^## Related[ \t]*\n.*?(?=^## |\Z)")
+                    rel_match = rel_re.search(body)
+                    if rel_match:
+                        before = body[: rel_match.start()].rstrip()
+                        after = body[rel_match.start():]
+                        body = f"{before}\n\n{new_chunk.strip()}\n\n{after}"
+                    else:
+                        body = f"{body.rstrip()}\n\n{new_chunk.strip()}\n"
+
+            if links is not None:
+                link_entries = self._build_link_entries(norm_path, links)
+                body = _upsert_related_section(body, link_entries)
+
+            rendered = dump_document(fm, body)
+            self._check_write_size(rendered)
+            _atomic_write_text(abs_path, rendered)
+            scope_rel = posixpath.dirname(norm_path)
+            self._update_scope_chain_indexes(scope_rel)
+            self._append_log(agent_name, "UPDATE", f"{norm_path} ({mode})")
+
+            return {
+                "bundle": self.bundle.name,
+                "path": norm_path,
+                "title": new_title,
+                "mode": mode,
+            }
+
+    def move(
+        self,
+        agent_name: str,
+        *,
+        from_path: str,
+        to_path: str,
+        prune_empty: bool = True,
+    ) -> Dict[str, Any]:
+        src_rel = normalize_rel_path(from_path)
+        dst_rel = normalize_rel_path(to_path, expect_md=True)
+        if _is_reserved_doc_path(src_rel):
+            raise OKFSecurityError(f"Reserved path cannot be moved: '{src_rel}'.")
+        if _is_reserved_doc_path(dst_rel):
+            raise OKFSecurityError(f"Cannot move document to reserved path: '{dst_rel}'.")
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            src_abs = self._safe_abs(src_rel)
+            dst_abs = self._safe_abs(dst_rel)
+            if not src_abs.is_file():
+                raise OKFNotFoundError(f"Document '{src_rel}' not found in bundle '{self.bundle.name}'.")
+            if src_rel.lower() == dst_rel.lower():
+                raise OKFError("Source and destination paths are identical.")
+
+            collision = _resolve_existing_ci_collision(dst_abs.parent, dst_abs.name)
+            if collision is not None:
+                raise OKFConflictError(
+                    f"Destination already exists: '{collision.relative_to(self.root).as_posix()}'."
+                )
+
+            # Precompute ALL file rewrites in memory before mutating disk.
+            src_text = self._read_text_limited(src_abs)
+            new_src_text, out_rewrites = rewrite_markdown_links(
+                src_text, src_rel, dst_rel, {src_rel: dst_rel}
+            )
+            parsed = parse_document(new_src_text)
+            if not parsed.fm_error:
+                fm = dict(parsed.frontmatter)
+                fm["updated_at"] = _utc_now_iso()
+                new_src_text = dump_document(fm, parsed.body)
+            self._check_write_size(new_src_text)
+
+            pending_updates: List[Tuple[Path, str, str]] = []
+            for other_rel, other_abs in self._iter_docs(include_archived=False):
+                if other_rel.lower() == src_rel.lower():
+                    continue
+                other_text = self._read_text_limited(other_abs)
+                updated, cnt = rewrite_markdown_links(
+                    other_text, other_rel, other_rel, {src_rel: dst_rel}
+                )
+                if cnt > 0:
+                    self._check_write_size(updated)
+                    pending_updates.append((other_abs, other_rel, updated))
+
+            # Commit writes atomically.
+            _atomic_write_text(dst_abs, new_src_text)
+            src_abs.unlink()
+            updated_files: List[str] = []
+            for path_obj, rel_str, text_val in pending_updates:
+                _atomic_write_text(path_obj, text_val)
+                updated_files.append(rel_str)
+
+            pruned_dirs: List[str] = []
+            old_scope = posixpath.dirname(src_rel)
+            if prune_empty:
+                self._update_scope_chain_indexes(old_scope)
+                pruned_dirs = self._prune_empty_dirs(src_abs.parent)
+
+            self._update_scope_chain_indexes(old_scope)
+            self._update_scope_chain_indexes(posixpath.dirname(dst_rel))
+            self._append_log(agent_name, "MOVE", f"{src_rel} -> {dst_rel}")
+
+            return {
+                "bundle": self.bundle.name,
+                "from_path": src_rel,
+                "to_path": dst_rel,
+                "outgoing_links_rewritten": out_rewrites,
+                "incoming_files_updated": updated_files,
+                "pruned_dirs": pruned_dirs,
+            }
+
+    def delete(
+        self,
+        agent_name: str,
+        *,
+        rel_path: str,
+        mode: str = "archive",
+        reason: Optional[str] = None,
+        replace_links_with: Optional[str] = None,
+        prune_empty: bool = True,
+    ) -> Dict[str, Any]:
+        if mode not in ("archive", "delete"):
+            raise OKFError("Invalid mode: expected 'archive' or 'delete'.")
+        norm_path = normalize_rel_path(rel_path)
+        if _is_reserved_doc_path(norm_path):
+            raise OKFSecurityError(f"Reserved path cannot be deleted/archived: '{norm_path}'.")
+
+        redirect_rel: Optional[str] = None
+        if replace_links_with:
+            redirect_rel = normalize_rel_path(replace_links_with, expect_md=True)
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            abs_path = self._safe_abs(norm_path)
+            if not abs_path.is_file():
+                raise OKFNotFoundError(f"Document '{norm_path}' not found in bundle '{self.bundle.name}'.")
+
+            if redirect_rel is not None:
+                if redirect_rel.lower() == norm_path.lower():
+                    raise OKFError("replace_links_with cannot point to the document being removed.")
+                redirect_abs = self._safe_abs(redirect_rel)
+                if not redirect_abs.is_file():
+                    raise OKFNotFoundError(
+                        f"replace_links_with target '{redirect_rel}' does not exist."
+                    )
+
+            # Precompute link rewrites before deleting/archiving.
+            pending_updates: List[Tuple[Path, str, str]] = []
+            if redirect_rel is not None:
+                for other_rel, other_abs in self._iter_docs(include_archived=False):
+                    if other_rel.lower() == norm_path.lower():
+                        continue
+                    other_text = self._read_text_limited(other_abs)
+                    updated, cnt = rewrite_markdown_links(
+                        other_text, other_rel, other_rel, {norm_path: redirect_rel}
+                    )
+                    if cnt > 0:
+                        self._check_write_size(updated)
+                        pending_updates.append((other_abs, other_rel, updated))
+
+            archived_to: Optional[str] = None
+            if mode == "archive":
+                raw = self._read_text_limited(abs_path)
+                parsed = parse_document(raw)
+                archive_rel = f"{ARCHIVE_DIR}/{norm_path}"
+                archive_abs = self._safe_abs(archive_rel)
+                if archive_abs.exists():
+                    ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    stem, ext = posixpath.splitext(norm_path)
+                    archive_rel = f"{ARCHIVE_DIR}/{stem}-{ts_suffix}{ext}"
+                    archive_abs = self._safe_abs(archive_rel)
+                if not parsed.fm_error:
+                    fm = dict(parsed.frontmatter)
+                    fm["status"] = "archived"
+                    fm["archived_at"] = _utc_now_iso()
+                    if reason:
+                        fm["archived_reason"] = reason.strip()
+                    if redirect_rel:
+                        fm["replaced_by"] = redirect_rel
+                    archived_text = dump_document(fm, parsed.body)
+                else:
+                    archived_text = raw
+                _atomic_write_text(archive_abs, archived_text)
+                abs_path.unlink()
+                archived_to = archive_rel
+            else:
+                abs_path.unlink()
+
+            updated_files: List[str] = []
+            for path_obj, rel_str, text_val in pending_updates:
+                _atomic_write_text(path_obj, text_val)
+                updated_files.append(rel_str)
+
+            pruned_dirs: List[str] = []
+            old_scope = posixpath.dirname(norm_path)
+            if prune_empty:
+                self._update_scope_chain_indexes(old_scope)
+                pruned_dirs = self._prune_empty_dirs(abs_path.parent)
+
+            self._update_scope_chain_indexes(old_scope)
+            action = "ARCHIVE" if mode == "archive" else "DELETE"
+            detail = norm_path
+            if archived_to:
+                detail += f" -> {archived_to}"
+            if reason:
+                detail += f" — {reason.strip()}"
+            self._append_log(agent_name, action, detail)
+
+            return {
+                "bundle": self.bundle.name,
+                "path": norm_path,
+                "mode": mode,
+                "archived_to": archived_to,
+                "links_redirected_to": redirect_rel,
+                "incoming_files_updated": updated_files,
+                "pruned_dirs": pruned_dirs,
+            }
+
+    def reindex(
+        self,
+        agent_name: str,
+        *,
+        dry_run: bool = True,
+        add_markers: bool = False,
+        prune_empty: bool = True,
+    ) -> Dict[str, Any]:
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            if not self.root.is_dir():
+                return {
+                    "bundle": self.bundle.name,
+                    "dry_run": dry_run,
+                    "exists": False,
+                    "actions": [],
+                    "pruned_dirs": [],
+                }
+
+            scopes: set[str] = {""}
+            for rel, _full in self._iter_docs(include_archived=False):
+                cur = posixpath.dirname(rel)
+                while True:
+                    scopes.add(cur)
+                    if not cur:
+                        break
+                    cur = posixpath.dirname(cur)
+
+            actions: List[Dict[str, str]] = []
+            pruned_dirs: List[str] = []
+
+            if dry_run:
+                for sc in sorted(scopes):
+                    idx_rel = "index.md" if not sc else f"{sc}/index.md"
+                    idx_path = self._safe_abs(idx_rel)
+                    if not idx_path.is_file():
+                        actions.append({"path": idx_rel, "status": "would_create"})
+                    else:
+                        txt = self._read_text_limited(idx_path)
+                        if AUTO_START in txt and AUTO_END in txt:
+                            new_block = self._render_dir_index_block(sc)
+                            pat = re.compile(re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END), re.DOTALL)
+                            if pat.sub(lambda _: new_block, txt, count=1) != txt:
+                                actions.append({"path": idx_rel, "status": "would_update"})
+                            else:
+                                actions.append({"path": idx_rel, "status": "unchanged"})
+                        elif add_markers:
+                            actions.append({"path": idx_rel, "status": "would_append_markers"})
+                        else:
+                            actions.append({"path": idx_rel, "status": "would_skip_manual_index"})
+                if prune_empty:
+                    for dirpath, dirnames, filenames in os.walk(self.root):
+                        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != ARCHIVE_DIR]
+                        cur = Path(dirpath)
+                        if os.path.normcase(str(cur.resolve())) == os.path.normcase(str(self.root.resolve())):
+                            continue
+                        if not dirnames and not filenames:
+                            pruned_dirs.append(cur.relative_to(self.root).as_posix())
+            else:
+                if prune_empty:
+                    for dirpath, dirnames, filenames in os.walk(self.root, topdown=False):
+                        cur = Path(dirpath)
+                        if os.path.normcase(str(cur.resolve())) == os.path.normcase(str(self.root.resolve())):
+                            continue
+                        rel = cur.relative_to(self.root).as_posix()
+                        if any(part.startswith(".") for part in cur.relative_to(self.root).parts) or _is_archived_path(rel):
+                            continue
+                        if not any(cur.iterdir()):
+                            cur.rmdir()
+                            pruned_dirs.append(rel)
+
+                for sc in sorted(scopes):
+                    if sc and not self._safe_abs(sc).is_dir():
+                        continue
+                    idx_rel = "index.md" if not sc else f"{sc}/index.md"
+                    _changed, status = self._update_index_for_scope(sc, allow_add_markers=add_markers)
+                    actions.append({"path": idx_rel, "status": status})
+
+                self._append_log(
+                    agent_name,
+                    "REINDEX",
+                    f"{sum(1 for a in actions if a['status'] in ('created','updated','markers_appended'))} index(es) updated, {len(pruned_dirs)} dir(s) pruned",
+                )
+
+            return {
+                "bundle": self.bundle.name,
+                "dry_run": dry_run,
+                "actions": actions,
+                "pruned_dirs": sorted(pruned_dirs),
+            }
+
+
+def _make_snippet(body: str, tokens: Sequence[str], max_len: int = 200) -> str:
+    clean = re.sub(r"\s+", " ", body).strip()
+    if not clean:
+        return ""
+    if not tokens:
+        return clean[:max_len] + ("…" if len(clean) > max_len else "")
+    lower = clean.lower()
+    idx = min((lower.find(t) for t in tokens if t in lower), default=0)
+    start = max(0, idx - 50)
+    end = min(len(clean), start + max_len)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(clean) else ""
+    return f"{prefix}{clean[start:end].strip()}{suffix}"

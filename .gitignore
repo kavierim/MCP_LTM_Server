@@ -1,6 +1,15 @@
 # Python
 __pycache__/
+.venv/
+.pytest_cache/
+
+# Local data & secrets
 *.db*
 .env
+config.yaml
+user_tokens.json
+vault/
+
+# Editor state
 ./.vscode/
 ./.copilot/

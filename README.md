@@ -1,150 +1,96 @@
-# Networked Long-Term Memory (LTM) Server for LLMs (MCP)
+# MCP OKF Memory Server
 
-A high-performance, persistent memory solution for AI agents, implemented via the **Model Context Protocol (MCP)**. Enhance your LLM's context with cross-session networked memory.
+A single-user, multi-bundle **Model Context Protocol (MCP)** memory server backed by plain **Open Knowledge Format (OKF v0.3)** Markdown directories.
 
-## Overview: Persistent Context for AI Agents
+Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md`, `log.md`, and **relative Markdown links**—immediately readable and editable in **Obsidian**, **VS Code / Cursor**, **Git**, or any other AI tool.
 
-The **MCP LTM Server** provides a stateful, networked context management system for Large Language Models. By decoupling intelligence from capabilities, it allows AI agents (like GitHub Copilot and Claude) to maintain continuity across multiple chat sessions and distributed development environments. 
+## Key Features
 
-Unlike local-only MCP servers, this implementation uses **Server-Sent Events (SSE)** over HTTP, providing a centralized "memory core" accessible from any machine on your network.
+- **Multiple Named OKF Bundles:** Point each bundle to any directory on disk (e.g., inside an Obsidian vault or a repository `docs/` folder).
+- **Per-Agent `ro` / `rw` Access Control:** Each agent connects with its own Bearer token and sees only the bundles granted to it—with explicit read-only (`ro`) or read-write (`rw`) permissions.
+- **Relative Markdown Links Everywhere:** No `[[wikilinks]]`, no absolute disk paths. Links are POSIX-relative (`../global/note.md`) so code editors, GitHub, and Obsidian graph view all work seamlessly.
+- **Safe Reorganization & Cleanup:** `okf_move` rewrites both incoming and outgoing relative links (skipping code blocks), `okf_delete` archives safely under `_archive/` by default (with optional `replace_links_with` for merging), and `okf_audit` reports broken links, orphans, duplicates, missing frontmatter, empty directories, and stale docs.
+- **Zero Database Runtime:** Pure filesystem storage with atomic writes (`temp` + `os.replace`) and per-directory locking keyed by normalized resolved path.
+- **Security Hardening:** Rejects overlapping/nested bundle roots, blocks path traversal and symlink escapes, uses constant-time token comparison (`hmac.compare_digest`), and rejects unresolved `${ENV_VAR}` or duplicate tokens.
 
-### System Architecture & Data Flow
+## Bundle Layout
 
-```mermaid
-graph TD
-    subgraph "AI Clients"
-        VS[VS Code + Copilot]
-        Claude[Claude Desktop]
-    end
-
-    subgraph "LTM Memory Server (127.0.0.1:8000)"
-        SSE["SSE Endpoint: /mcp/sse"]
-        DB[(SQLite Persistent Store)]
-    end
-
-    VS -->|Direct SSE + Auth Headers| SSE
-    Claude -->|mcp-remote bridge| SSE
-    SSE --> DB
+```text
+<bundle-root>/
+├── index.md              # OKF root index (okf_version: "0.3")
+├── log.md                # Append-only change log with [agent-name]
+├── _archive/             # Safely archived notes (excluded from default search/audit)
+├── decisions/
+│   ├── index.md
+│   └── verilator-5.md
+└── note.md
 ```
 
-## Core Features of MCP Long-Term Memory
+Managed sections in `index.md` sit between `<!-- okf:auto-index:start -->` and `<!-- okf:auto-index:end -->`, so human-written intro prose outside those markers is always preserved. Existing hand-curated `index.md` files without markers are left untouched unless `okf_reindex(add_markers=True, dry_run=False)` is explicitly called.
 
-- **Persistent AI Context:** Bridges the "amnesia" gap in LLM interactions by storing historical data in an ACID-compliant SQLite backend.
-- **Networked SSE Transport:** Implements **Server-Sent Events (SSE)**, enabling remote connections and centralized memory management.
-- **Secure Multi-Tenancy:** Uses a partitioned architecture with `user_key` and `repo_id` to safely isolate data for different users and projects.
-- **Autonomous Memory Lifecycle:** Designed for AI agents to independently store, retrieve, and delete memories via tool calls.
-- **Industrial-Grade Security:** Supports Bearer Token authentication and is compatible with zero-trust networks like Tailscale.
+Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 
-## Built with Modern AI Infrastructure
+## MCP Tools (11)
 
-- **Python 3.10+**: Core programming language.
-- **FastAPI**: High-performance asynchronous web framework for the SSE interface.
-- **Uvicorn**: Lightning-fast ASGI server.
-- **MCP Python SDK**: Native implementation of the Model Context Protocol.
-- **SQLite (WAL Mode)**: Reliable, portable persistence with high concurrency support.
+| Tool | Access | Purpose |
+| :--- | :---: | :--- |
+| `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
+| `okf_browse` | `ro` | Read `index.md` and list folders/documents for a bundle scope |
+| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted) |
+| `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
+| `okf_log` | `ro` | Read the latest entries from `log.md` |
+| `okf_audit` | `ro` | Report broken links, orphans, frontmatter issues, duplicate titles, empty dirs, stale docs |
+| `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` |
+| `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys) |
+| `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs |
+| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; optional `replace_links_with` for merging |
+| `okf_reindex` | `rw` | Rebuild auto-index blocks and prune empty dirs (`dry_run=True` by default) |
 
-## How to Install and Setup the MCP Server
+Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`.
 
-### Prerequisites
+## Setup
 
-Ensure you have Python installed. It is recommended to use a virtual environment.
-
-### Installation
-
-1. Install `uv` if you haven't already:
-   ```bash
-   pip install uv
-   ```
-
-2. Create and activate a virtual environment:
+1. Create a virtual environment and install dependencies:
    ```powershell
    uv venv
    .\.venv\Scripts\Activate.ps1
-   ```
-
-3. Install dependencies from `requirements.txt`:
-   ```bash
    uv pip install -r requirements.txt
    ```
 
-### Configuration
+2. Copy `.env.example` → `.env` and `config.example.yaml` → `config.yaml`.
 
-1. **User Identity Mapping**: Create a file named `user_tokens.json` in the root directory. This file maps secure tokens to specific user identities, allowing the server to partition data automatically.
+3. Define strong random tokens in `.env` and configure your bundle paths & per-agent `ro`/`rw` grants in `config.yaml`. Changes to `config.yaml` hot-reload automatically on the next request.
 
+4. Start the server:
+   ```bash
+   uv run uvicorn server:app --host 0.0.0.0 --port 8000
+   ```
+
+5. Connect your MCP client (e.g., VS Code `.vscode/mcp.json`):
    ```json
    {
-     "your_secure_token_here": "your_user_id"
+     "servers": {
+       "okf-memory": {
+         "type": "sse",
+         "url": "http://127.0.0.1:8000/mcp/sse",
+         "headers": {
+           "Authorization": "Bearer YOUR_AGENT_TOKEN"
+         }
+       }
+     }
    }
    ```
 
-2. **Environment Variables**: Create a `.env` file in the root directory to configure the database and token paths:
+For Claude Desktop, use `npx -y mcp-remote --server-url http://<SERVER-IP>:8000/mcp/sse --header "Authorization: Bearer <TOKEN>"`.
 
-   ```env
-   LTM_DB_PATH=ltm_store.db
-   MCP_TOKENS_PATH=user_tokens.json
-   ```
+## Testing
 
-### Running the Server
-
-Start the server using `uv run`:
-
-```bash
-uv run uvicorn server:app --host 0.0.0.0 --port 8000
+```powershell
+uv run python -m unittest discover -s test -v
 ```
 
-## Connecting to GitHub Copilot and Claude Desktop
+## Notes
 
-### GitHub Copilot Chat (VS Code)
-
-To integrate this LTM server with **VS Code**'s GitHub Copilot Chat, modify your `.vscode/mcp.json` file.
-
-#### Recommended: Native SSE Connection
-VS Code supports direct SSE connections with custom authorization headers:
-
-```json
-{
-  "servers": {
-    "ltm-memory": {
-      "type": "sse",
-      "url": "http://127.0.0.1:8000/mcp/sse",
-      "headers": {
-        "Authorization": "Bearer your_secure_token_here"
-      }
-    }
-  }
-}
-```
-
-### Claude Desktop Integration
-
-For **Claude Desktop**, edit your `claude_desktop_config.json`. Since Claude currently lacks native SSE header support, use the `mcp-remote` bridge:
-
-```json
-{
-  "mcpServers": {
-    "remote-ltm": {
-      "command": "npx",
-      "args": [
-        "-y", 
-        "mcp-remote", 
-        "--server-url", "http://<SERVER-IP>:8000/mcp/sse", 
-        "--header", "Authorization: Bearer <TOKEN>"
-      ]
-    }
-  }
-}
-```
-
-*Note: For remote SSE connections, use the appropriate MCP client configuration for SSE endpoints.*
-
-## Project Structure
-
-- [server.py](server.py): Main FastAPI application and MCP logic.
-- [docs/spec.md](docs/spec.md): Detailed architectural blueprint and technical specifications.
-- [docs/](docs/): Additional documentation and resources.
-
-For more in-depth technical details on the architecture, security model, and persistence strategy, refer to the [Technical Specification](docs/spec.md).
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details (or specify otherwise).
+- **Rollback / Backup:** Keep your OKF bundle directories in Git for full version history and easy diffs/rollbacks.
+- **Legacy SQLite:** The previous SQLite-backed implementation has been replaced; existing `ltm_store.db` and `user_tokens.json` files are ignored by Git and unused by the OKF server.
+- **License:** MIT (see [LICENSE](LICENSE)).

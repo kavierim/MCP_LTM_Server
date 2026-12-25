@@ -1,0 +1,41 @@
+# Copy to config.yaml and adjust bundle paths and agent permissions.
+# Actual secret tokens belong in .env (referenced via ${ENV_VAR}).
+
+server:
+  host: "0.0.0.0"
+  port: 8000
+  max_file_bytes: 524288  # 512 KB per document
+
+# Named OKF v0.3 bundles. Paths may be absolute (e.g. inside an Obsidian vault)
+# or relative to this config file. Overlapping/nested bundle roots are rejected.
+bundles:
+  standards:
+    path: "./vault/standards"
+    description: "General engineering conventions and user preferences"
+  project-a:
+    path: "./vault/project-a"
+    description: "Architecture decisions and notes for Project A"
+  research:
+    path: "./vault/research"
+    description: "Shared research notes and references"
+  personal:
+    path: "./vault/personal"
+    description: "Personal notes and logs"
+
+# Per-agent Bearer token profiles with explicit read-only ('ro') or read-write ('rw') access.
+agents:
+  agent-a:
+    token: "${OKF_TOKEN_AGENT_A}"
+    default_bundle: "project-a"
+    bundles:
+      standards: "ro"
+      project-a: "rw"
+      research: "rw"
+
+  agent-b:
+    token: "${OKF_TOKEN_AGENT_B}"
+    default_bundle: "research"
+    bundles:
+      standards: "ro"
+      research: "rw"
+      personal: "rw"
