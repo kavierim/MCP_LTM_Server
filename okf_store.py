@@ -42,7 +42,19 @@ RECOMMENDED_TYPES = (
     "todo",
 )
 
+# Search tuning. Exact-substring weights are unchanged from the original
+# implementation; fuzzy (inflection / typo) hits use clearly lower weights and
+# always rank below documents that matched every token exactly.
+SEARCH_LIMIT_MAX = 50
+EXACT_FIELD_WEIGHTS = {"title": 8, "tags": 6, "desc": 4, "rel": 3, "body": 2}
+FUZZY_FIELD_WEIGHTS = {"title": 4, "tags": 3, "desc": 2, "rel": 1, "body": 1}
+FUZZY_PREFIX_LEN = 6  # shared word prefix used as a lightweight stem
+FUZZY_MIN_PREFIX_TOKEN_LEN = 5  # shorter tokens only match by exact substring
+FUZZY_MIN_EDIT_TOKEN_LEN = 7  # edit distance allowed only for tokens > 6 chars
+FUZZY_MAX_EDIT_DISTANCE = 2
+
 _INVALID_SEGMENT_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_SEARCH_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _MD_LINK_RE = re.compile(
     r"(?<!\!)\[(?P<text>(?:\\.|[^\]\\])*)\]\((?P<dest>[^)\r\n]+)\)"
@@ -948,7 +960,7 @@ class OKFStore:
             "links": links,
         }
 
-    def search(
+    def search_all(
         self,
         query: str,
         *,
@@ -956,23 +968,34 @@ class OKFStore:
         doc_type: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
         include_archived: bool = False,
-        limit: int = 15,
+        fuzzy: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Search documents; every hit carries a non-empty ``updated_at``.
+        """Return every ranked hit for ``query`` (no limit/offset slicing).
 
-        ``updated_at`` is taken from frontmatter (``updated_at``, then ``created_at``)
-        and falls back to the file's modification time (UTC ISO-8601) when the
-        frontmatter has neither, so recency sorting is always deterministic.
+        Every hit carries a non-empty ``updated_at``: it is taken from
+        frontmatter (``updated_at``, then ``created_at``) and falls back to the
+        file's modification time (UTC ISO-8601) when the frontmatter has
+        neither, so recency sorting is always deterministic.
         ``updated_at_source`` is ``"frontmatter"`` or ``"mtime"`` accordingly.
+
+        Matching is per query token: exact lowercase substring hits use the
+        original field weights (title 8, tags 6, description 4, path 3, body 2).
+        A token without any exact hit may still match when ``fuzzy`` is true via
+        a lightweight Finnish stem/prefix rule (some word starts with the first
+        6 characters of a token of >= 5 chars) or a typo rule (edit distance
+        <= 2 to a word, tokens of >= 7 chars); those hits get clearly lower
+        weights (title 4, tags 3, description 2, path 1, body 1). Token exactness
+        is sticky: a token contributes either its exact or its fuzzy score, never
+        both, so exact-only documents keep exactly their old scores and always
+        rank above documents that needed a fuzzy hit (see the ``match`` field).
         """
         norm_scope = normalize_rel_path(scope, allow_empty=True)
         q = (query or "").strip().lower()
         q_tokens = [tok for tok in q.split() if tok]
         wanted_type = normalize_type(doc_type) if doc_type else None
         wanted_tags = {t.lower() for t in normalize_tags(tags)}
-        clamped_limit = max(1, min(int(limit), 50))
 
-        hits: List[Tuple[int, str, Dict[str, Any]]] = []
+        hits: List[Dict[str, Any]] = []
         for rel, full in self._iter_docs(include_archived=include_archived):
             if norm_scope and not (rel == norm_scope or rel.startswith(norm_scope + "/")):
                 continue
@@ -995,24 +1018,32 @@ class OKFStore:
                 continue
 
             score = 0
+            used_fuzzy = False
             if q_tokens:
-                title_l = title.lower()
-                desc_l = desc.lower()
-                rel_l = rel.lower()
-                body_l = parsed.body.lower()
-                tags_l = " ".join(doc_tags).lower()
+                fields = {
+                    "title": title.lower(),
+                    "tags": " ".join(doc_tags).lower(),
+                    "desc": desc.lower(),
+                    "rel": rel.lower(),
+                    "body": parsed.body.lower(),
+                }
+                fuzzy_fields: Optional[Dict[str, Dict[str, Sequence[str]]]] = None
                 for tok in q_tokens:
                     tok_score = 0
-                    if tok in title_l:
-                        tok_score += 8
-                    if tok in tags_l:
-                        tok_score += 6
-                    if tok in desc_l:
-                        tok_score += 4
-                    if tok in rel_l:
-                        tok_score += 3
-                    if tok in body_l:
-                        tok_score += 2
+                    for name, text in fields.items():
+                        if tok in text:
+                            tok_score += EXACT_FIELD_WEIGHTS[name]
+                    if tok_score == 0 and fuzzy:
+                        if fuzzy_fields is None:
+                            fuzzy_fields = {
+                                name: _index_words_by_first_char(text)
+                                for name, text in fields.items()
+                            }
+                        for name, words_by_first in fuzzy_fields.items():
+                            if _fuzzy_token_match(tok, words_by_first):
+                                tok_score += FUZZY_FIELD_WEIGHTS[name]
+                        if tok_score > 0:
+                            used_fuzzy = True
                     if tok_score == 0:
                         score = 0
                         break
@@ -1035,27 +1066,77 @@ class OKFStore:
                     continue
                 updated_at_source = "mtime"
             hits.append(
-                (
-                    score,
-                    updated_at,
-                    {
-                        "bundle": self.bundle.name,
-                        "path": rel,
-                        "type": dtype,
-                        "title": title,
-                        "description": desc,
-                        "tags": doc_tags,
-                        "updated_at": updated_at,
-                        "updated_at_source": updated_at_source,
-                        "archived": _is_archived_path(rel),
-                        "snippet": snippet,
-                        "score": score,
-                    },
-                )
+                {
+                    "bundle": self.bundle.name,
+                    "path": rel,
+                    "type": dtype,
+                    "title": title,
+                    "description": desc,
+                    "tags": doc_tags,
+                    "updated_at": updated_at,
+                    "updated_at_source": updated_at_source,
+                    "archived": _is_archived_path(rel),
+                    "snippet": snippet,
+                    "score": score,
+                    "match": "fuzzy" if used_fuzzy else "exact",
+                }
             )
 
-        hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [item[2] for item in hits[:clamped_limit]]
+        hits.sort(key=_search_hit_sort_key, reverse=True)
+        return hits
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope: str = "",
+        doc_type: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        include_archived: bool = False,
+        limit: int = 15,
+        offset: int = 0,
+        fuzzy: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Search documents and return one page of ranked hits.
+
+        ``limit`` is clamped to 1..50 (unchanged) and ``offset`` skips that many
+        top-ranked hits so results past 50 can be reached. See ``search_all`` for
+        the matching rules (``fuzzy`` toggles prefix/edit-distance matching).
+        """
+        hits = self.search_all(
+            query,
+            scope=scope,
+            doc_type=doc_type,
+            tags=tags,
+            include_archived=include_archived,
+            fuzzy=fuzzy,
+        )
+        start = max(0, int(offset))
+        clamped_limit = max(1, min(int(limit), SEARCH_LIMIT_MAX))
+        return hits[start : start + clamped_limit]
+
+    def search_page(
+        self,
+        query: str,
+        *,
+        scope: str = "",
+        doc_type: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        include_archived: bool = False,
+        limit: int = 15,
+        offset: int = 0,
+        fuzzy: bool = True,
+    ) -> Dict[str, Any]:
+        """Like ``search`` but returns a page dict with pagination metadata."""
+        hits = self.search_all(
+            query,
+            scope=scope,
+            doc_type=doc_type,
+            tags=tags,
+            include_archived=include_archived,
+            fuzzy=fuzzy,
+        )
+        return paginate_search_hits(hits, limit=limit, offset=offset)
 
     def read_log(self, limit: int = 20) -> List[str]:
         """Return log entries newest first, across bullet styles and date headings."""
@@ -1919,6 +2000,105 @@ class OKFStore:
             }
 
 
+def _search_hit_sort_key(hit: Dict[str, Any]) -> Tuple[int, int, str]:
+    """Rank hits: exact-only documents first, then score, then update time."""
+    return (
+        1 if hit.get("match") == "exact" else 0,
+        int(hit.get("score", 0)),
+        str(hit.get("updated_at", "")),
+    )
+
+
+def paginate_search_hits(
+    hits: Sequence[Dict[str, Any]],
+    *,
+    limit: int = 15,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """Slice an already-ranked hit list into a page plus pagination metadata.
+
+    ``limit`` is clamped to 1..50 (as before) and ``offset`` to >= 0.
+    ``has_more`` tells whether more hits follow the returned page and
+    ``next_offset`` is the ``offset`` for the next call (``None`` on the last
+    page).
+    """
+    start = max(0, int(offset))
+    clamped_limit = max(1, min(int(limit), SEARCH_LIMIT_MAX))
+    total = len(hits)
+    page = list(hits[start : start + clamped_limit])
+    end = start + len(page)
+    has_more = end < total
+    return {
+        "results": page,
+        "count": len(page),
+        "total": total,
+        "limit": clamped_limit,
+        "offset": start,
+        "has_more": has_more,
+        "next_offset": end if has_more else None,
+    }
+
+
+def _index_words_by_first_char(text: str) -> Dict[str, Sequence[str]]:
+    """Group the lowercase words of ``text`` by their first character."""
+    buckets: Dict[str, List[str]] = {}
+    for word in set(_SEARCH_WORD_RE.findall(text)):
+        buckets.setdefault(word[0], []).append(word)
+    return buckets
+
+
+def _fuzzy_token_match(tok: str, words_by_first: Dict[str, Sequence[str]]) -> bool:
+    """Lightweight inflection/typo match for one query token.
+
+    Matches when a document word starts with the token's first 6 characters
+    (shared stem, e.g. ``työkaluja`` vs ``työkalut``; tokens of >= 5 chars) or
+    when a word is within edit distance <= 2 (tokens of >= 7 chars). Only words
+    sharing the token's first character are considered.
+    """
+    if not tok:
+        return False
+    bucket = words_by_first.get(tok[0])
+    if not bucket:
+        return False
+    if len(tok) >= FUZZY_MIN_PREFIX_TOKEN_LEN:
+        stem = tok[:FUZZY_PREFIX_LEN]
+        if any(word.startswith(stem) for word in bucket):
+            return True
+    if len(tok) >= FUZZY_MIN_EDIT_TOKEN_LEN:
+        low = len(tok) - FUZZY_MAX_EDIT_DISTANCE
+        high = len(tok) + FUZZY_MAX_EDIT_DISTANCE
+        for word in bucket:
+            if low <= len(word) <= high and _levenshtein_within(
+                tok, word, FUZZY_MAX_EDIT_DISTANCE
+            ):
+                return True
+    return False
+
+
+def _levenshtein_within(a: str, b: str, max_dist: int) -> bool:
+    """Return True when the Levenshtein distance of ``a`` and ``b`` is <= max_dist."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return False
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        row_min = i
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            val = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            cur[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return False
+        prev = cur
+    return prev[lb] <= max_dist
+
+
 def _make_snippet(body: str, tokens: Sequence[str], max_len: int = 200) -> str:
     clean = re.sub(r"\s+", " ", body).strip()
     if not clean:
@@ -1926,7 +2106,16 @@ def _make_snippet(body: str, tokens: Sequence[str], max_len: int = 200) -> str:
     if not tokens:
         return clean[:max_len] + ("…" if len(clean) > max_len else "")
     lower = clean.lower()
-    idx = min((lower.find(t) for t in tokens if t in lower), default=0)
+    positions = [lower.find(t) for t in tokens if t in lower]
+    if not positions:
+        # Fuzzy (prefix/typo) hits: anchor the snippet on the shared stem instead.
+        stems = [
+            t[:FUZZY_PREFIX_LEN]
+            for t in tokens
+            if len(t) >= FUZZY_MIN_EDIT_TOKEN_LEN and t[:FUZZY_PREFIX_LEN] in lower
+        ]
+        positions = [lower.find(s) for s in stems]
+    idx = min(positions, default=0)
     start = max(0, idx - 50)
     end = min(len(clean), start + max_len)
     prefix = "…" if start > 0 else ""
