@@ -9,6 +9,7 @@ Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md
 - **Multiple Named OKF Bundles:** Point each bundle to any directory on disk (e.g., inside an Obsidian vault or a repository `docs/` folder).
 - **Per-Agent `ro` / `rw` Access Control:** Each agent connects with its own Bearer token and sees only the bundles granted to it—with explicit read-only (`ro`) or read-write (`rw`) permissions.
 - **Relative Markdown Links Everywhere:** No `[[wikilinks]]`, no absolute disk paths. Links are POSIX-relative (`../global/note.md`) so code editors, GitHub, and Obsidian graph view all work seamlessly.
+- **Optimistic Concurrency:** `okf_read` (and every write response) returns a version handle — `etag` (content hash) and `updated_at`. `okf_update`, `okf_move` and `okf_delete` accept optional `expected_etag` / `expected_updated_at` and fail with error code `stale_version` (writing nothing) instead of silently overwriting a document another agent changed.
 - **Safe Reorganization & Cleanup:** `okf_move` rewrites both incoming and outgoing relative links (skipping code blocks), `okf_delete` archives safely under `_archive/` by default (rewriting incoming links to the archived path by default, with optional `replace_links_with` for merging, and always reporting affected sources), and `okf_audit` reports broken links, stale links to `_archive/`, orphans, duplicates, missing frontmatter, empty directories, and stale docs.
 - **Zero Database Runtime:** Pure filesystem storage with atomic writes (`temp` + `os.replace`) and per-directory locking keyed by normalized resolved path.
 - **Security Hardening:** Rejects overlapping/nested bundle roots, blocks path traversal and symlink escapes, uses constant-time token comparison (`hmac.compare_digest`), and rejects unresolved `${ENV_VAR}` or duplicate tokens.
@@ -41,13 +42,13 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
 | `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope |
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination. Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
-| `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
+| `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document, plus its version handle (`etag`, `updated_at`) |
 | `okf_log` | `ro` | Read the latest entries from `log.md` |
 | `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, `unindexed_documents`, index marker/staleness issues, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
-| `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` (`index_updated` / `index_warning`) |
-| `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys; reports `index_updated` / `index_warning`) |
-| `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs (`index_updated` / `index_warning`) |
-| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead (`index_updated` / `index_warning`) |
+| `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` (`index_updated` / `index_warning`); returns the new `etag` / `updated_at` |
+| `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys; reports `index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard (`stale_version` on mismatch); returns the new `etag` / `updated_at` |
+| `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard for the source document; returns the moved document's `etag` / `updated_at` |
+| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard |
 | `okf_reindex` | `rw` | Rebuild auto-index blocks (dry-run lists `would_add` / `would_remove` entries) and prune empty dirs (`dry_run=True` by default) |
 
 Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`.
@@ -58,6 +59,26 @@ Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `re
 - The default `rewrite_incoming=True` rewrites those relative links to the archived copy (`../_archive/<path>`), so they keep resolving and `okf_audit` stays free of `broken_links`; the rewritten files are listed in `incoming_files_updated`. Pass `rewrite_incoming=False` to leave the links untouched (they are still reported in `incoming_links`).
 - `replace_links_with="global/new-doc.md"` takes precedence over `rewrite_incoming` and points incoming links at that live document instead (useful when merging notes).
 - `okf_audit` classifies any link whose target only exists under `_archive/` — either rewritten to `_archive/...` or still pointing at the old active path — in `stale_links_to_archive` (`source`, `target`, `archived_path`) rather than `broken_links`, so post-archive links are distinguishable from genuine typos.
+
+### Optimistic concurrency (`expected_etag` / `expected_updated_at`)
+
+Multiple agents may write to the same `rw` bundle. Without a precondition, `okf_update` / `okf_move` / `okf_delete` are last-write-wins. To detect that another agent changed a document since you read it, `okf_read` returns a **version handle** (also included in `okf_write` / `okf_update` / `okf_move` responses):
+
+| Field | Format | Meaning |
+| :--- | :--- | :--- |
+| `etag` | `sha256:<16 hex>` | SHA-256 (first 16 hex chars) of the stored file text (frontmatter + body). Changes on **any** edit, including two writes inside the same second — the preferred precondition. |
+| `updated_at` | `YYYY-MM-DDTHH:MM:SSZ` | Effective version timestamp: frontmatter `updated_at`, else `created_at`, else the file's mtime. 1-second resolution, so it cannot see two writes within one second. |
+
+- Pass `expected_etag=<doc.etag>` and/or `expected_updated_at=<doc.updated_at>` to `okf_update`, `okf_move` (source document) or `okf_delete`. When both are given, both must match.
+- A mismatch returns an MCP error (`isError: true`) and **writes nothing at all** — no document, `index.md`, or `log.md` change:
+
+  ```json
+  {"error": {"code": "stale_version", "message": "Stale version for 'notes/plan.md': expected_etag 'sha256:…' != current etag 'sha256:…'. The document changed since it was read: re-read it (okf_read) and retry with the current 'etag' / 'updated_at'."}}
+  ```
+
+  Re-read the document and retry with the fresh handle. (Other error codes: `access_denied`, `not_found`, `exists`, `conflict`, `validation`.)
+- Omitting both parameters — or passing `null`/blank — keeps the previous last-write-wins behaviour, so existing callers are unchanged.
+- `okf_write` is unchanged: it still refuses to replace an existing document unless `overwrite=true`.
 
 ### Search (`okf_search`)
 

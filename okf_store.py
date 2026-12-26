@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import posixpath
 import re
@@ -76,6 +77,16 @@ class OKFConflictError(OKFError):
     """Raised when a write or move would collide with an existing document."""
 
 
+class OKFStaleVersionError(OKFConflictError):
+    """Raised when an optimistic-concurrency precondition no longer matches.
+
+    ``update`` / ``move`` / ``delete`` accept an optional ``expected_etag``
+    and/or ``expected_updated_at`` read from the document earlier; when the
+    stored version differs from the expectation the call fails with this error
+    before anything is written (no file, index, or log mutation).
+    """
+
+
 class OKFSecurityError(OKFError):
     """Raised on path traversal, symlink escape, or reserved-path misuse."""
 
@@ -106,6 +117,24 @@ def _iso_from_mtime(path: Path) -> str:
     except OSError:
         return ""
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def document_etag(raw_text: str) -> str:
+    """Version handle for a document's stored bytes: ``sha256:<16 hex>``.
+
+    Content-addressed over the exact file text (frontmatter + body), so any
+    change to the document yields a new ETag — including two writes that land
+    within the same second, where ``updated_at`` (1-second resolution) would
+    still be equal. This is the preferred handle for optimistic concurrency.
+    """
+    digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
+    return f"sha256:{digest}"
+
+
+def _version_updated_at(frontmatter: Dict[str, Any], abs_path: Path) -> str:
+    """Effective version timestamp: frontmatter updated_at → created_at → mtime."""
+    ts = str(frontmatter.get("updated_at") or frontmatter.get("created_at") or "").strip()
+    return ts or _iso_from_mtime(abs_path)
 
 
 def _parse_iso_dt(value: Any) -> Optional[datetime]:
@@ -939,7 +968,60 @@ class OKFStore:
             "unindexed_documents": unindexed_documents,
         }
 
+    def _document_version(self, abs_path: Path, raw_text: str) -> Dict[str, str]:
+        """Current version handle of a stored document (``etag`` + ``updated_at``)."""
+        parsed = parse_document(raw_text)
+        return {
+            "etag": document_etag(raw_text),
+            "updated_at": _version_updated_at(parsed.frontmatter, abs_path),
+        }
+
+    def _check_expected_version(
+        self,
+        rel_path: str,
+        abs_path: Path,
+        raw_text: str,
+        *,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
+    ) -> None:
+        """Enforce optimistic concurrency before any write.
+
+        ``expected_etag`` / ``expected_updated_at`` come from a previous
+        ``read()``. ``None`` or blank means "no expectation" (the historical
+        last-write-wins behaviour). When both are given, both must match.
+        Raises ``OKFStaleVersionError`` so callers never mutate a document
+        that changed since it was read.
+        """
+        want_etag = (expected_etag or "").strip()
+        want_ts = (expected_updated_at or "").strip()
+        if not want_etag and not want_ts:
+            return
+        current = self._document_version(abs_path, raw_text)
+        problems: List[str] = []
+        if want_etag and want_etag != current["etag"]:
+            problems.append(f"expected_etag '{want_etag}' != current etag '{current['etag']}'")
+        if want_ts and want_ts != current["updated_at"]:
+            problems.append(
+                f"expected_updated_at '{want_ts}' != current updated_at '{current['updated_at']}'"
+            )
+        if problems:
+            raise OKFStaleVersionError(
+                f"Stale version for '{rel_path}': "
+                + "; ".join(problems)
+                + ". The document changed since it was read: re-read it (okf_read) and retry with the current 'etag' / 'updated_at'."
+            )
+
     def read(self, rel_path: str) -> Dict[str, Any]:
+        """Read a document plus its version handle.
+
+        The response keeps its historical fields and adds ``etag`` (content
+        hash ``sha256:<16 hex>`` of the stored file) and ``updated_at`` (the
+        effective version timestamp: frontmatter ``updated_at``, then
+        ``created_at``, then the file's mtime). Pass either value back as
+        ``expected_etag`` / ``expected_updated_at`` on ``okf_update``,
+        ``okf_move`` or ``okf_delete`` for optimistic concurrency.
+        """
         norm_path = normalize_rel_path(rel_path)
         abs_path = self._safe_abs(norm_path)
         if not abs_path.is_file():
@@ -958,6 +1040,8 @@ class OKFStore:
             "frontmatter_error": parsed.fm_error,
             "body": parsed.body,
             "links": links,
+            "etag": document_etag(raw),
+            "updated_at": _version_updated_at(parsed.frontmatter, abs_path),
         }
 
     def search_all(
@@ -1516,6 +1600,8 @@ class OKFStore:
                 "action": action.lower(),
                 "title": clean_title,
                 "type": fm["type"],
+                "etag": document_etag(rendered),
+                "updated_at": now,
                 **self._index_result_fields(
                     idx_result["index_updated"], idx_result["manual_indexes"]
                 ),
@@ -1534,7 +1620,17 @@ class OKFStore:
         tags: Optional[Sequence[str]] = None,
         links: Optional[Sequence[str]] = None,
         resource: Optional[str] = None,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Update an existing document.
+
+        ``expected_etag`` / ``expected_updated_at`` (both optional, from a
+        prior ``read()``) enable optimistic concurrency: if the stored document
+        changed since then, ``OKFStaleVersionError`` is raised and nothing is
+        written. Omitting them keeps the historical last-write-wins behaviour.
+        The response carries the document's new ``etag`` / ``updated_at``.
+        """
         if mode not in ("replace", "append"):
             raise OKFError("Invalid mode: expected 'replace' or 'append'.")
         norm_path = normalize_rel_path(rel_path)
@@ -1547,7 +1643,15 @@ class OKFStore:
             if not abs_path.is_file():
                 raise OKFNotFoundError(f"Document '{norm_path}' not found in bundle '{self.bundle.name}'.")
 
-            parsed = parse_document(self._read_text_limited(abs_path))
+            raw = self._read_text_limited(abs_path)
+            self._check_expected_version(
+                norm_path,
+                abs_path,
+                raw,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
+            parsed = parse_document(raw)
             if parsed.fm_error:
                 raise OKFError(f"Cannot update '{norm_path}': {parsed.fm_error}")
 
@@ -1619,6 +1723,8 @@ class OKFStore:
                 "path": norm_path,
                 "title": new_title,
                 "mode": mode,
+                "etag": document_etag(rendered),
+                "updated_at": now,
                 **self._index_result_fields(
                     idx_result["index_updated"], idx_result["manual_indexes"]
                 ),
@@ -1631,7 +1737,17 @@ class OKFStore:
         from_path: str,
         to_path: str,
         prune_empty: bool = True,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Move or rename a document inside the bundle.
+
+        Optional ``expected_etag`` / ``expected_updated_at`` (from a prior
+        ``read()`` of the source document) guard against moving a document
+        that changed since it was read: a mismatch raises
+        ``OKFStaleVersionError`` before any file, link, index, or log change.
+        The response carries the moved document's new ``etag`` / ``updated_at``.
+        """
         src_rel = normalize_rel_path(from_path)
         dst_rel = normalize_rel_path(to_path, expect_md=True)
         if _is_reserved_doc_path(src_rel):
@@ -1656,14 +1772,25 @@ class OKFStore:
 
             # Precompute ALL file rewrites in memory before mutating disk.
             src_text = self._read_text_limited(src_abs)
+            self._check_expected_version(
+                src_rel,
+                src_abs,
+                src_text,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
             new_src_text, out_rewrites = rewrite_markdown_links(
                 src_text, src_rel, dst_rel, {src_rel: dst_rel}
             )
             parsed = parse_document(new_src_text)
+            moved_etag = document_etag(new_src_text)
+            moved_updated_at = _version_updated_at(parsed.frontmatter, src_abs)
             if not parsed.fm_error:
                 fm = dict(parsed.frontmatter)
-                fm["updated_at"] = _utc_now_iso()
+                moved_updated_at = _utc_now_iso()
+                fm["updated_at"] = moved_updated_at
                 new_src_text = dump_document(fm, parsed.body)
+                moved_etag = document_etag(new_src_text)
             self._check_write_size(new_src_text)
 
             pending_updates: List[Tuple[Path, str, str]] = []
@@ -1710,6 +1837,8 @@ class OKFStore:
                 "outgoing_links_rewritten": out_rewrites,
                 "incoming_files_updated": updated_files,
                 "pruned_dirs": pruned_dirs,
+                "etag": moved_etag,
+                "updated_at": moved_updated_at,
                 **self._index_result_fields(index_updated, manual_indexes),
             }
 
@@ -1723,6 +1852,8 @@ class OKFStore:
         replace_links_with: Optional[str] = None,
         rewrite_incoming: bool = True,
         prune_empty: bool = True,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Archive (default) or permanently delete a document.
@@ -1735,6 +1866,11 @@ class OKFStore:
         redirects incoming links to that live document instead; links are also reported in
         ``incoming_files_updated`` when they were actually rewritten. With
         ``rewrite_incoming=False`` nothing is rewritten, only reported.
+
+        Optional ``expected_etag`` / ``expected_updated_at`` (from a prior
+        ``read()``) guard against deleting/archiving a document that changed
+        since it was read: a mismatch raises ``OKFStaleVersionError`` before
+        any file, link, index, or log change.
         """
         if mode not in ("archive", "delete"):
             raise OKFError("Invalid mode: expected 'archive' or 'delete'.")
@@ -1751,6 +1887,15 @@ class OKFStore:
             abs_path = self._safe_abs(norm_path)
             if not abs_path.is_file():
                 raise OKFNotFoundError(f"Document '{norm_path}' not found in bundle '{self.bundle.name}'.")
+
+            raw = self._read_text_limited(abs_path)
+            self._check_expected_version(
+                norm_path,
+                abs_path,
+                raw,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
 
             if redirect_rel is not None:
                 if redirect_rel.lower() == norm_path.lower():
@@ -1801,7 +1946,6 @@ class OKFStore:
 
             archived_to: Optional[str] = None
             if mode == "archive":
-                raw = self._read_text_limited(abs_path)
                 parsed = parse_document(raw)
                 if not parsed.fm_error:
                     fm = dict(parsed.frontmatter)

@@ -22,6 +22,7 @@ from okf_store import (
     OKFError,
     OKFNotFoundError,
     OKFSecurityError,
+    OKFStaleVersionError,
     OKFStore,
     paginate_search_hits,
 )
@@ -118,6 +119,10 @@ def _error_code(exc: OKFError) -> str:
         return "access_denied"
     if isinstance(exc, OKFNotFoundError):
         return "not_found"
+    if isinstance(exc, OKFStaleVersionError):
+        # Optimistic-concurrency precondition (expected_etag / expected_updated_at)
+        # no longer matches the stored document: the caller must re-read and retry.
+        return "stale_version"
     if isinstance(exc, OKFConflictError):
         # A move whose destination is already occupied is a state conflict;
         # duplicate writes are reported as 'exists'.
@@ -295,7 +300,14 @@ def okf_search(
 
 @mcp.tool()
 def okf_read(bundle: str, path: str) -> CallToolResult:
-    """Read a full OKF document (YAML frontmatter, Markdown body, and relative links)."""
+    """
+    Read a full OKF document (YAML frontmatter, Markdown body, and relative links).
+    The response also carries the document's version handle: 'etag' (content hash
+    'sha256:<16 hex>' of the stored file) and 'updated_at' (effective version
+    timestamp: frontmatter updated_at, then created_at, then file mtime). Pass
+    either back as expected_etag / expected_updated_at on okf_update, okf_move or
+    okf_delete for optimistic concurrency on shared ('rw') bundles.
+    """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
         return _ok_result(store.read(path))
@@ -356,12 +368,21 @@ def okf_update(
     tags: Optional[List[str]] = None,
     links: Optional[List[str]] = None,
     resource: Optional[str] = None,
+    expected_etag: Optional[str] = None,
+    expected_updated_at: Optional[str] = None,
 ) -> CallToolResult:
     """
     Update an existing OKF document (requires 'rw' access).
     mode='replace' replaces body; mode='append' inserts content before ## Related.
     Passing None preserves existing metadata/links; passing a list (even []) replaces them.
     Unknown frontmatter keys are preserved untouched.
+
+    Optimistic concurrency (shared bundles): pass 'expected_etag' and/or
+    'expected_updated_at' from an earlier okf_read (or from the 'etag'/'updated_at'
+    of a previous write/update). If the stored document changed since then, nothing
+    is written and the call fails with error code 'stale_version' — re-read and
+    retry. Omit both for the previous last-write-wins behaviour.
+    The response carries the document's new 'etag' and 'updated_at'.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -376,6 +397,8 @@ def okf_update(
             tags=tags,
             links=links,
             resource=resource,
+            expected_etag=expected_etag,
+            expected_updated_at=expected_updated_at,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -388,12 +411,19 @@ def okf_move(
     to_path: str,
     bundle: Optional[str] = None,
     prune_empty: bool = True,
+    expected_etag: Optional[str] = None,
+    expected_updated_at: Optional[str] = None,
 ) -> CallToolResult:
     """
     Move or rename a document inside an 'rw' bundle.
     Automatically rewrites both incoming and outgoing relative Markdown links (skipping code blocks),
     updates index.md files, logs the move, and optionally prunes empty directories.
     The response reports 'index_updated' and 'index_warning' for skipped hand-written index.md files.
+
+    Optimistic concurrency: pass 'expected_etag' and/or 'expected_updated_at' of the
+    source document (from okf_read) to refuse the move with error code 'stale_version'
+    if the document changed since it was read (nothing is written on a mismatch).
+    The response carries the moved document's new 'etag' and 'updated_at'.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -402,6 +432,8 @@ def okf_move(
             from_path=from_path,
             to_path=to_path,
             prune_empty=prune_empty,
+            expected_etag=expected_etag,
+            expected_updated_at=expected_updated_at,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -417,6 +449,8 @@ def okf_delete(
     replace_links_with: Optional[str] = None,
     rewrite_incoming: bool = True,
     prune_empty: bool = True,
+    expected_etag: Optional[str] = None,
+    expected_updated_at: Optional[str] = None,
 ) -> CallToolResult:
     """
     Archive (default, safe) or permanently delete a document in an 'rw' bundle.
@@ -428,6 +462,10 @@ def okf_delete(
     set rewrite_incoming=False to leave them untouched. 'replace_links_with' takes precedence and
     redirects incoming links to that live document instead (useful when merging notes).
     The response reports 'index_updated' and 'index_warning' for skipped hand-written index.md files.
+
+    Optimistic concurrency: pass 'expected_etag' and/or 'expected_updated_at' from
+    okf_read to refuse the delete/archive with error code 'stale_version' if the
+    document changed since it was read (nothing is written on a mismatch).
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -439,6 +477,8 @@ def okf_delete(
             replace_links_with=replace_links_with,
             rewrite_incoming=rewrite_incoming,
             prune_empty=prune_empty,
+            expected_etag=expected_etag,
+            expected_updated_at=expected_updated_at,
         )
         return _ok_result(result)
     except OKFError as exc:

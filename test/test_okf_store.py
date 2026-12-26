@@ -21,7 +21,9 @@ from okf_store import (
     OKFError,
     OKFNotFoundError,
     OKFSecurityError,
+    OKFStaleVersionError,
     OKFStore,
+    document_etag,
     normalize_rel_path,
     parse_document,
     rewrite_markdown_links,
@@ -1062,6 +1064,223 @@ class TestOKFStore(unittest.TestCase):
         self.assertRegex(fm["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
         self.assertNotEqual(fm["updated_at"], fm["created_at"])
 
+    # --- Optimistic concurrency (issue #10) ---
+
+    def _tree_snapshot(self) -> dict:
+        """Byte snapshot of every file in the bundle (documents, indexes, log)."""
+        return {
+            p.relative_to(self.root).as_posix(): p.read_bytes()
+            for p in sorted(self.root.rglob("*"))
+            if p.is_file()
+        }
+
+    def test_read_exposes_etag_and_updated_at_version_handle(self) -> None:
+        res = self.store.write(
+            "agent-a", title="Version Handle", content="First body.", scope="oc", links=[]
+        )
+        self.assertRegex(res["etag"], r"^sha256:[0-9a-f]{16}$")
+        self.assertRegex(res["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        path = "oc/version-handle.md"
+        raw = (self.root / path).read_text(encoding="utf-8")
+        doc = self.store.read(path)
+        # New version fields are present and derived from the stored bytes...
+        self.assertEqual(doc["etag"], document_etag(raw))
+        self.assertEqual(doc["etag"], res["etag"])
+        self.assertEqual(doc["updated_at"], doc["frontmatter"]["updated_at"])
+        self.assertEqual(doc["updated_at"], res["updated_at"])
+        # ...while every historical field is unchanged.
+        self.assertEqual(doc["bundle"], "test")
+        self.assertEqual(doc["path"], path)
+        self.assertEqual(doc["title"], "Version Handle")
+        self.assertEqual(doc["frontmatter"]["title"], "Version Handle")
+        self.assertIsNone(doc["frontmatter_error"])
+        self.assertIn("First body.", doc["body"])
+        self.assertEqual(doc["links"], [])
+        # Stable as long as the file is untouched.
+        self.assertEqual(self.store.read(path)["etag"], doc["etag"])
+
+        # Legacy documents without timestamps still report an updated_at (mtime).
+        legacy_path = self.root / "legacy-version.md"
+        legacy_path.write_text("# Legacy\n\nNo timestamps.\n", encoding="utf-8")
+        os.utime(legacy_path, (1700000000, 1700000000))
+        legacy = self.store.read("legacy-version.md")
+        self.assertEqual(legacy["updated_at"], "2023-11-14T22:13:20Z")
+        self.assertRegex(legacy["etag"], r"^sha256:[0-9a-f]{16}$")
+
+    def test_update_honours_expected_etag_and_updated_at(self) -> None:
+        self.store.write("agent-a", title="Concurrent Update", content="Body v1.", scope="oc")
+        path = "oc/concurrent-update.md"
+        v1 = self.store.read(path)
+
+        # Matching etag succeeds and returns the new version handle.
+        upd = self.store.update(
+            "agent-a", rel_path=path, content="Body v2.", expected_etag=v1["etag"]
+        )
+        v2 = self.store.read(path)
+        self.assertEqual(upd["etag"], v2["etag"])
+        self.assertNotEqual(upd["etag"], v1["etag"])
+        self.assertEqual(upd["updated_at"], v2["updated_at"])
+        self.assertIn("Body v2.", v2["body"])
+
+        # Stale etag: rejected, and no file/index/log is touched at all.
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError) as ctx:
+            self.store.update(
+                "agent-a", rel_path=path, content="Stale write.", expected_etag=v1["etag"]
+            )
+        self.assertIn("Stale version", str(ctx.exception))
+        self.assertIn(v1["etag"], str(ctx.exception))
+        self.assertEqual(self._tree_snapshot(), before)
+        self.assertNotIn("Stale write.", self.store.read(path)["body"])
+
+        # Matching expected_updated_at succeeds; a stale timestamp is rejected.
+        with mock.patch("okf_store._utc_now_iso", return_value="2030-01-01T00:00:00Z"):
+            self.store.update(
+                "agent-a", rel_path=path, content="Body v3.", expected_updated_at=v2["updated_at"]
+            )
+        v3 = self.store.read(path)
+        self.assertEqual(v3["updated_at"], "2030-01-01T00:00:00Z")
+
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.update(
+                "agent-a", rel_path=path, content="Stale ts write.", expected_updated_at=v2["updated_at"]
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+
+        # Both given: both must match (correct etag + stale timestamp -> rejected).
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.update(
+                "agent-a",
+                rel_path=path,
+                content="Partially stale.",
+                expected_etag=v3["etag"],
+                expected_updated_at=v2["updated_at"],
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+
+        # Omitted (or blank) preconditions keep the old last-write-wins behaviour.
+        self.store.update("agent-a", rel_path=path, content="Blind write.", expected_etag="   ")
+        self.assertIn("Blind write.", self.store.read(path)["body"])
+        self.store.update("agent-a", rel_path=path, content="Blind write 2.")
+        self.assertIn("Blind write 2.", self.store.read(path)["body"])
+        self.store.update(
+            "agent-a", rel_path=path, content="Blind write 3.", expected_updated_at=None
+        )
+        self.assertIn("Blind write 3.", self.store.read(path)["body"])
+
+    def test_etag_detects_same_second_update_that_updated_at_misses(self) -> None:
+        ts = "2031-05-05T12:00:00Z"
+        with mock.patch("okf_store._utc_now_iso", return_value=ts):
+            self.store.write("agent-a", title="Same Second", content="One.", scope="oc")
+            path = "oc/same-second.md"
+            v1 = self.store.read(path)
+            self.store.update("agent-a", rel_path=path, content="Two.")
+        v2 = self.store.read(path)
+        # updated_at has 1-second resolution, the content hash does not.
+        self.assertEqual(v1["updated_at"], v2["updated_at"])
+        self.assertNotEqual(v1["etag"], v2["etag"])
+
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.update("agent-a", rel_path=path, content="Three.", expected_etag=v1["etag"])
+        self.assertEqual(self._tree_snapshot(), before)
+        self.assertIn("Two.", self.store.read(path)["body"])
+
+    def test_delete_honours_expected_version(self) -> None:
+        self.store.write("agent-a", title="Delete Guard", content="Body.", scope="oc")
+        path = "oc/delete-guard.md"
+        v1 = self.store.read(path)
+        # Another agent updates the document behind our back.
+        self.store.update("agent-a", rel_path=path, content="Body v2.")
+
+        # Stale etag / stale timestamp: rejected, nothing archived or deleted.
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.delete("agent-a", rel_path=path, mode="archive", expected_etag=v1["etag"])
+        self.assertEqual(self._tree_snapshot(), before)
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.delete(
+                "agent-a", rel_path=path, mode="delete", expected_updated_at="1999-01-01T00:00:00Z"
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+        self.assertTrue((self.root / path).is_file())
+
+        # Matching version archives successfully; no version param works as before.
+        v2 = self.store.read(path)
+        archived = self.store.delete(
+            "agent-a", rel_path=path, mode="archive", expected_etag=v2["etag"]
+        )
+        self.assertEqual(archived["archived_to"], "_archive/oc/delete-guard.md")
+        self.assertFalse((self.root / path).exists())
+
+        # Hard delete: stale rejected, matching etag succeeds.
+        self.store.write("agent-a", title="Hard Delete Guard", content="Body.", scope="oc")
+        p2 = "oc/hard-delete-guard.md"
+        v = self.store.read(p2)
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.delete(
+                "agent-a", rel_path=p2, mode="delete", expected_etag="sha256:deadbeefdeadbeef"
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+        self.store.delete("agent-a", rel_path=p2, mode="delete", expected_etag=v["etag"])
+        self.assertFalse((self.root / p2).exists())
+
+        # Legacy callers without any precondition still delete (old behaviour).
+        self.store.write("agent-a", title="Unguarded Delete", content="Body.", scope="oc")
+        p3 = "oc/unguarded-delete.md"
+        res = self.store.delete("agent-a", rel_path=p3, mode="delete")
+        self.assertEqual(res["path"], p3)
+        self.assertFalse((self.root / p3).exists())
+
+    def test_move_honours_expected_version(self) -> None:
+        self.store.write("agent-a", title="Move Guard", content="Body.", scope="oc")
+        path = "oc/move-guard.md"
+        v1 = self.store.read(path)
+        self.store.update("agent-a", rel_path=path, content="Changed by someone else.")
+        v2 = self.store.read(path)
+        self.assertNotEqual(v1["etag"], v2["etag"])
+
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.move(
+                "agent-a", from_path=path, to_path="oc/moved.md", expected_etag=v1["etag"]
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.move(
+                "agent-a",
+                from_path=path,
+                to_path="oc/moved.md",
+                expected_updated_at="1999-01-01T00:00:00Z",
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+        self.assertTrue((self.root / path).is_file())
+        self.assertFalse((self.root / "oc/moved.md").exists())
+
+        moved = self.store.move(
+            "agent-a",
+            from_path=path,
+            to_path="oc/moved.md",
+            expected_etag=v2["etag"],
+            expected_updated_at=v2["updated_at"],
+        )
+        self.assertEqual(moved["to_path"], "oc/moved.md")
+        self.assertFalse((self.root / path).exists())
+        after = self.store.read("oc/moved.md")
+        self.assertEqual(moved["etag"], after["etag"])
+        self.assertEqual(moved["updated_at"], after["updated_at"])
+
+        # Move without any precondition keeps working (old behaviour).
+        unguarded = self.store.move(
+            "agent-a", from_path="oc/moved.md", to_path="oc/moved-again.md"
+        )
+        self.assertEqual(unguarded["to_path"], "oc/moved-again.md")
+        self.assertTrue((self.root / "oc/moved-again.md").is_file())
+
     def test_search_finnish_inflection_prefix_match(self) -> None:
         res = self.store.write(
             "agent-a",
@@ -1468,6 +1687,124 @@ agents:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
 
+    def test_optimistic_concurrency_expected_version_over_mcp(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                path = "oc/versioned.md"
+                wrote = server.okf_write(
+                    bundle="proj", title="Versioned", content="One.", scope="oc"
+                )
+                self.assertFalse(wrote.is_error)
+                wrote_payload = self._tool_payload(wrote)
+                self.assertRegex(wrote_payload["etag"], r"^sha256:[0-9a-f]{16}$")
+
+                read = server.okf_read(bundle="proj", path=path)
+                self.assertFalse(read.is_error)
+                doc = self._tool_payload(read)
+                self.assertEqual(doc["etag"], wrote_payload["etag"])
+                self.assertEqual(doc["updated_at"], wrote_payload["updated_at"])
+                self.assertIn("One.", doc["body"])
+
+                # Stale etag -> isError with code 'stale_version' and no write.
+                stale = server.okf_update(
+                    path=path,
+                    bundle="proj",
+                    content="Stale write.",
+                    expected_etag="sha256:0000000000000000",
+                )
+                self.assertTrue(stale.is_error)
+                payload = self._tool_payload(stale)
+                self.assertEqual(payload["error"]["code"], "stale_version")
+                self.assertEqual(stale.structured_content, payload)
+                self.assertIn("Stale version", payload["error"]["message"])
+                unchanged = self._tool_payload(server.okf_read(bundle="proj", path=path))
+                self.assertEqual(unchanged["etag"], doc["etag"])
+                self.assertNotIn("Stale write.", unchanged["body"])
+
+                # Matching etag succeeds and returns the new version handle.
+                updated = server.okf_update(
+                    path=path, bundle="proj", content="Two.", expected_etag=doc["etag"]
+                )
+                self.assertFalse(updated.is_error)
+                updated_payload = self._tool_payload(updated)
+                self.assertNotEqual(updated_payload["etag"], doc["etag"])
+                doc2 = self._tool_payload(server.okf_read(bundle="proj", path=path))
+                self.assertIn("Two.", doc2["body"])
+                self.assertEqual(doc2["etag"], updated_payload["etag"])
+
+                # Stale expected_updated_at is rejected; matching one succeeds.
+                stale_ts = server.okf_update(
+                    path=path,
+                    bundle="proj",
+                    content="Nope.",
+                    expected_updated_at="1999-01-01T00:00:00Z",
+                )
+                self.assertTrue(stale_ts.is_error)
+                self.assertEqual(self._tool_payload(stale_ts)["error"]["code"], "stale_version")
+                ok_ts = server.okf_update(
+                    path=path,
+                    bundle="proj",
+                    content="Three.",
+                    expected_updated_at=doc2["updated_at"],
+                )
+                self.assertFalse(ok_ts.is_error)
+                doc3 = self._tool_payload(server.okf_read(bundle="proj", path=path))
+                self.assertIn("Three.", doc3["body"])
+
+                # move and delete honour the same preconditions.
+                bad_move = server.okf_move(
+                    from_path=path,
+                    to_path="oc/moved.md",
+                    bundle="proj",
+                    expected_etag=doc["etag"],  # superseded by two updates
+                )
+                self.assertTrue(bad_move.is_error)
+                self.assertEqual(self._tool_payload(bad_move)["error"]["code"], "stale_version")
+                self.assertFalse(server.okf_read(bundle="proj", path=path).is_error)
+
+                moved = server.okf_move(
+                    from_path=path,
+                    to_path="oc/moved.md",
+                    bundle="proj",
+                    expected_etag=doc3["etag"],
+                )
+                self.assertFalse(moved.is_error)
+                moved_payload = self._tool_payload(moved)
+                self.assertEqual(moved_payload["to_path"], "oc/moved.md")
+
+                bad_delete = server.okf_delete(
+                    path="oc/moved.md", bundle="proj", expected_etag="sha256:ffffffffffffffff"
+                )
+                self.assertTrue(bad_delete.is_error)
+                self.assertEqual(self._tool_payload(bad_delete)["error"]["code"], "stale_version")
+                self.assertFalse(server.okf_read(bundle="proj", path="oc/moved.md").is_error)
+
+                deleted = server.okf_delete(
+                    path="oc/moved.md", bundle="proj", expected_etag=moved_payload["etag"]
+                )
+                self.assertFalse(deleted.is_error)
+                gone = server.okf_read(bundle="proj", path="oc/moved.md")
+                self.assertTrue(gone.is_error)
+                self.assertEqual(self._tool_payload(gone)["error"]["code"], "not_found")
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
     def test_okf_audit_strict_frontmatter_toggle(self) -> None:
         import importlib
 
@@ -1713,6 +2050,14 @@ agents:
                         "okf_reindex",
                     },
                 )
+
+                # Optimistic-concurrency parameters are exposed in the tool schemas.
+                tools_by_name = {tool["name"]: tool for tool in tools}
+                for tool_name in ("okf_update", "okf_move", "okf_delete"):
+                    props = tools_by_name[tool_name]["inputSchema"]["properties"]
+                    self.assertIn("expected_etag", props)
+                    self.assertIn("expected_updated_at", props)
+                self.assertIn("etag", tools_by_name["okf_read"]["description"])
 
                 # Tool calls carry the per-message agent context (ACL per token)
                 session_b = open_session("tok-b")
