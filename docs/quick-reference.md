@@ -1,0 +1,164 @@
+# OKF v0.3 Quick Reference
+
+A practical reference for the documents and bundles this MCP server reads and writes. For installation, tools, concurrency, search, and archiving behavior see [README.md](../README.md). The original architecture blueprint in [spec.md](spec.md) is **historical / outdated** (SSE transport, SQLite storage) and is not a format reference.
+
+## Bundle layout
+
+```text
+<bundle-root>/
+├── index.md              # root index (okf_version: "0.3", auto-index block)
+├── log.md                # append-only change log, no frontmatter
+├── _archive/             # archived documents (hidden from default search/audit/index)
+│   └── decisions/old-choice.md
+├── decisions/
+│   ├── index.md          # folder index, no frontmatter
+│   └── new-choice.md
+└── note.md
+```
+
+- Bundle files are plain UTF-8 Markdown with LF line endings (written atomically via temp file + replace).
+- Hidden files and directories (leading `.`, e.g. `.obsidian/`, `.git/`, `.trash/`) are ignored everywhere and rejected as path segments.
+- `index.md`, `log.md`, and `_archive/` are reserved and cannot be created, updated, moved, or deleted through the write tools (see [Reserved files and directories](#reserved-files-and-directories)).
+- Bundle-relative POSIX paths only: no absolute paths, no `..`, no drive letters, no characters `< > : " / \ | ? *` or control characters, no trailing dot/space, and no Windows reserved device names (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`).
+
+## Frontmatter fields
+
+Every non-reserved Markdown document starts with a YAML mapping delimited by `---` lines. The server writes and expects these keys:
+
+| Field | Written by the server | Notes |
+| :--- | :--- | :--- |
+| `type` | Always (`doc_type` argument, default `note`) | Normalized to lowercase ASCII kebab-case (max 40 chars). Recommended/canonical values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`. Custom types are allowed, but `okf_audit` warns with `non_canonical_doc_type` when the stored value is not already lowercase normalized (e.g. `Decision` or `Release Notes`). |
+| `title` | Always | Required and non-empty on `okf_write`; used as the fallback for the `# Title` heading and the filename slug. `okf_audit` warns if missing; `okf_update` fills it from the H1 or filename when absent. |
+| `description` | When provided | One-line summary; also shown in auto-index entries. Passing `description=""` to `okf_update` removes it. |
+| `tags` | When non-empty | YAML list of strings. Leading `#` is stripped and duplicates are removed case-insensitively (first spelling kept). |
+| `resource` | When provided | Optional URI identifying the underlying asset. Passing `resource=""` to `okf_update` removes it. |
+| `created_at` | Always on create | UTC RFC 3339 timestamp `YYYY-MM-DDTHH:MM:SSZ`. Preserved on update; for legacy documents missing it, `okf_update` and archive backfill it from the file's mtime instead of the call time. |
+| `updated_at` | Always | Refreshed on every `okf_update`, `okf_move`, and archive. Used as the version timestamp returned by `okf_read` / `okf_search` when present. |
+| unknown keys | Preserved untouched | `okf_update` only modifies the keys above (plus archive keys below); all other frontmatter keys are round-tripped. This includes OKF provenance/trust/lifecycle/freshness keys such as `sources`, `generated`, `verified`, `status`, `stale_after`, and `superseded_by`, and any `x-` extension keys — the server neither validates nor updates them, except that archiving sets `status`. |
+
+Archive-specific keys set by `okf_delete(mode="archive")`:
+
+| Field | Value |
+| :--- | :--- |
+| `status` | `archived` |
+| `archived_at` | Archive timestamp (UTC RFC 3339) |
+| `updated_at` | Same as `archived_at` |
+| `archived_reason` | Added only when a `reason` argument is passed |
+| `replaced_by` | Added only when `replace_links_with` redirects incoming links to another live document |
+| `created_at` | Backfilled from the file's mtime if it was missing |
+
+Bundle-root `index.md` frontmatter is the only index frontmatter allowed: `okf_version: "0.3"`, `title` (bundle name), and `description` (bundle description, when configured). Subdirectory `index.md` files and `log.md` carry no frontmatter.
+
+Timestamps are UTC with one-second resolution (`2026-01-01T12:00:00Z`). Document version handles are separate: `etag` is `sha256:<16 hex>` over the stored file text (frontmatter + body), and `updated_at` is the effective version timestamp (frontmatter `updated_at`, then `created_at`, then file mtime).
+
+### Example document
+
+```markdown
+---
+type: decision
+title: Use OKF bundles for agent memory
+description: Chosen storage format for shared long-term notes
+tags:
+  - architecture
+  - memory
+resource: https://example.com/adr/001
+created_at: 2026-01-01T12:00:00Z
+updated_at: 2026-01-02T08:30:00Z
+---
+
+# Use OKF bundles for agent memory
+
+Body in Markdown.
+
+## Related
+
+- [Deployment checklist](../ops/deployment-checklist.md)
+```
+
+`okf_write` and `okf_update` prepend `# <title>` to the body when it does not already start with an H1. Passing `links` (or `okf_update(links=[...])`) replaces or creates the `## Related` section with a bullet list of relative links; `okf_update` with `links=None` leaves it alone, and `links=[]` removes the section. There is no `links` frontmatter key: links live in the Markdown body, and `okf_read` returns them parsed under `links`. Unknown hand-written frontmatter keys are ignored by link auditing and preserved on update.
+
+## Canonical `doc_type` values
+
+Use lowercase values (the server normalizes with `slugify`, so `Decision` is stored as `decision` and flagged by `okf_audit`):
+
+| Value | Use for |
+| :--- | :--- |
+| `concept` | Definitions, mental models, domain concepts |
+| `decision` | Architecture/design decisions and rationale |
+| `preference` | User/team conventions and preferences |
+| `howto` | Step-by-step procedures |
+| `reference` | Lookup tables, API notes, specifications |
+| `note` | General notes (default when `doc_type` is omitted) |
+| `todo` | Tasks and follow-ups |
+
+Custom lowercase kebab-case types are accepted; the list above is what `okf_write` recommends and what audit treats as canonical.
+
+## Reserved files and directories
+
+| Path | Rules |
+| :--- | :--- |
+| `index.md` (bundle root) | May carry frontmatter with `okf_version`, `title`, `description`. Its auto-index block lists folders/documents and is maintained by the server inside the markers. |
+| `<folder>/index.md` | Must **not** have frontmatter (audit warns `subdirectory_index_has_frontmatter`; the server strips it when updating). Created automatically when a document is written in a new folder. |
+| `log.md` | No frontmatter. Format: `# Change Log`, then `## YYYY-MM-DD` headings (newest date first) with entries `- <ISO timestamp> [<agent>] <ACTION> <summary>`. The server appends entries for writes, updates, moves, deletes/archives, and reindexing. Audit warns `log_has_frontmatter` and `log_entries_outside_date_heading`. |
+| `_archive/` | Reserved directory holding archived documents at `_archive/<original-path>`. Excluded from default `okf_search`, `okf_audit`, `okf_browse`, and auto-index entries; pass `include_archived=True` to `okf_search` to search it. Never write into `_archive/` directly. |
+| `index.md`, `log.md` in general | Reserved: `okf_update`, `okf_move`, and `okf_delete` reject them; `okf_write` avoids the names by renaming the slug to `<slug>-note.md`; `_archive/...` targets are rejected too. Edit them by hand or use `okf_reindex`. |
+
+Hidden directories and files (leading `.`) are ignored, never indexed, and rejected in tool paths.
+
+## Auto-index markers and `okf_reindex`
+
+Each `index.md` may contain one managed block delimited by these exact HTML comments:
+
+```markdown
+<!-- okf:auto-index:start -->
+## Folders
+
+- [decisions/](decisions/index.md)
+
+## Documents
+
+- [Use OKF bundles for agent memory](decisions/use-okf-bundles.md) (`decision`) — Chosen storage format
+<!-- okf:auto-index:end -->
+```
+
+- The block is regenerated from the folder's current contents (subfolders with documents, plus non-reserved documents with their title, type, and description). Content outside the markers is preserved.
+- Every successful `okf_write`, `okf_update`, `okf_move`, and `okf_delete` updates the index chain for the affected scope and its parents. The tool response reports `index_updated: true` when an index changed and `index_warning` naming any hand-written index that was skipped.
+- A hand-written `index.md` without both markers is never modified automatically. The tool still reports `index_warning`, and `okf_audit` surfaces `index_missing_markers`; missing entries appear under `unindexed_documents`.
+- `okf_audit` also reports `index_stale` when a marker block exists but no longer matches the folder's contents.
+
+Recovery workflow:
+
+1. Preview: `okf_reindex(dry_run=true)` returns per-index `actions` with `would_add` / `would_remove` entries (and `would_skip_manual_index` for hand-written indexes).
+2. For a hand-written index, preview conversion with `okf_reindex(add_markers=true, dry_run=true)`, then apply with `okf_reindex(add_markers=true, dry_run=false)`. The marker block is appended **after** existing content, so remove any leftover manual list by hand — `index.md` is reserved and cannot be edited with `okf_update`.
+3. Apply normal maintenance with `okf_reindex(dry_run=false)` (it also prunes empty subdirectories by default; preview that with `okf_reindex(dry_run=true)`).
+4. `okf_reindex` never rewrites document frontmatter; it only creates/updates index blocks and prunes empty directories.
+
+## `_archive/` and archiving
+
+- `okf_delete(path)` defaults to `mode="archive"`: the file is moved to `_archive/<original-path>`. If that path is already occupied, the archive copy gets a `-YYYYMMDDTHHMMSSZ` suffix before `.md`.
+- Archiving rewrites the document's frontmatter (`status: archived`, `archived_at`, `updated_at`; optional `archived_reason` / `replaced_by`) and logs the action.
+- Live documents that link to the removed path are detected and returned in `incoming_links`:
+  - default `rewrite_incoming=true`: those relative links are rewritten to the archived copy (`_archive/...` relative to the source file) and listed in `incoming_files_updated`;
+  - `rewrite_incoming=false`: links are reported but left untouched;
+  - `replace_links_with="other/live.md"`: takes precedence and redirects incoming links to that live document instead (useful when merging notes).
+- Archived documents remain readable at their archived path, log entries remain, and `okf_audit` classifies any link whose target exists only under `_archive/` as `stale_links_to_archive` (with `source`, `target`, `archived_path`) rather than `broken_links`.
+- `okf_delete(mode="delete")` permanently removes the file (no archive copy).
+
+## Relative link rules
+
+- Use standard Markdown inline links: `[Title](relative/path.md)`. Destinations are resolved relative to the file containing the link, use POSIX `/` separators, and may include a `#fragment` (preserved on rewrite).
+- `okf_write` / `okf_update` take `links` as **bundle-relative** paths (e.g. `decisions/new-choice.md`; `.md` is appended when missing) and store them as **file-relative** links under `## Related`.
+- No `[[wikilinks]]`: they are not parsed, validated, or rewritten; use Markdown links instead.
+- No absolute paths, drive letters, or paths escaping the bundle root (`../..`): such destinations are ignored by audit/rewrite; generated links always stay inside the bundle.
+- External links (`http://`, `https://`, `mailto:`, `ftp://`, `data:`, `tel:`), same-page anchors (`#...`), and empty destinations are ignored by link auditing and rewriting.
+- Fenced code blocks and inline backtick spans are skipped when scanning or rewriting links, so code samples are never modified.
+- `okf_move` rewrites both incoming and outgoing relative links (skipping code); `okf_delete(mode="archive")` rewrites incoming links by default as described above. Targets are matched case-insensitively for collision/link checks.
+- Spaces and other reserved URL characters in generated paths are percent-encoded (e.g. `%20`).
+
+## Filenames and size limits
+
+- `okf_write` selects the filename from `slug` when given, otherwise from `title`: lowercased ASCII kebab-case (`[a-z0-9-]`), max 80 characters, `.md` extension, with non-ASCII characters transliterated or dropped and runs of `-` collapsed.
+- A slug that would be `index` or `log` (case-insensitive) is stored as `<slug>-note.md`; Windows reserved device names also receive a `-note` suffix.
+- Writes check for case-insensitive filename collisions in the target directory. An existing file fails with error code `exists` unless `overwrite=true`.
+- The default maximum document size is 512 KB (`server.max_file_bytes` in `config.yaml`, minimum 1024 bytes); oversized content fails with error code `validation` (`Content exceeds size limit ...`).
+- The server refuses to follow paths that escape a bundle root through `..` or symlinks, and the `okf_update` path refuses documents with unparseable YAML frontmatter (fix the YAML by hand first).
