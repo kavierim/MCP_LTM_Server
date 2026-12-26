@@ -94,3 +94,7 @@ uv run python -m unittest discover -s test -v
 - **Rollback / Backup:** Keep your OKF bundle directories in Git for full version history and easy diffs/rollbacks.
 - **Legacy SQLite:** The previous SQLite-backed implementation has been replaced; existing `ltm_store.db` and `user_tokens.json` files are ignored by Git and unused by the OKF server.
 - **License:** MIT (see [LICENSE](LICENSE)).
+
+## Linux & macOS Setup Notes
+- Default binding: `config.py` resolves `server.host` with fallback `MCP_HOST` or `0.0.0.0` (matching `config.example.yaml` and the `uvicorn` command above), so all interfaces are exposed unless restricted.
+- Local client examples use `http://127.0.0.1:8000/mcp/sse`; for LAN, VPN, or remote hosts, restrict exposure with a host firewall (such as `ufw` on Linux or macOS firewall rules) and authentication.
