@@ -49,6 +49,7 @@ _MD_LINK_RE = re.compile(
 )
 _DEST_SPLIT_RE = re.compile(r'^\s*(<[^>]+>|[^\s]+)(.*)$')
 _FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
+_LOG_DATE_HEADING_RE = re.compile(r"(?m)^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$")
 
 
 class OKFError(Exception):
@@ -574,23 +575,67 @@ class OKFStore:
         return entries
 
     def _append_log(self, agent_name: str, action: str, summary: str) -> None:
+        """Append an entry to ``log.md`` under its ISO date heading (OKF v0.3 §9).
+
+        ``log.md`` carries no frontmatter; entries sit under ``## YYYY-MM-DD``
+        headings with newest dates first.  Legacy files are appended to in place.
+        """
         log_path = self._safe_abs("log.md")
         ts = _utc_now_iso()
-        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip() + "\n"
-        if log_path.is_file():
-            existing = self._read_text_limited(log_path)
-            if existing and not existing.endswith("\n"):
-                existing += "\n"
-            _atomic_write_text(log_path, existing + entry)
+        today = ts[:10]
+        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip()
+        if not log_path.is_file():
+            _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
+            return
+
+        existing = self._read_text_limited(log_path)
+        headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
+        today_heading = next((m for m in headings if m.group(1) == today), None)
+        if today_heading is not None:
+            tail = existing[today_heading.end():]
+            next_heading = re.search(r"(?m)^#{1,2}[ \t]", tail)
+            if next_heading is None:
+                section_body, rest = tail, ""
+            else:
+                section_body = tail[:next_heading.start()]
+                rest = tail[next_heading.start():]
+            body = section_body.strip("\n")
+            section = f"## {today}\n\n"
+            if body:
+                section += body + "\n"
+            section += entry + "\n"
+            updated = existing[:today_heading.start()] + section
+            if rest:
+                updated += "\n" + rest
+            _atomic_write_text(log_path, updated)
+            return
+
+        # New date heading: keep dates descending (newest first). Without any
+        # existing date heading, insert right below the H1 title.
+        if headings:
+            older = [m for m in headings if m.group(1) < today]
+            if older:
+                before = existing[:older[0].start()].rstrip("\n") + "\n\n"
+                after = existing[older[0].start():]
+            else:
+                before = existing.rstrip("\n") + "\n\n"
+                after = ""
         else:
-            header = (
-                "---\n"
-                f'okf_version: "{OKF_VERSION}"\n'
-                f"title: {self.bundle.name} Change Log\n"
-                "---\n\n"
-                "# Change Log\n\n"
-            )
-            _atomic_write_text(log_path, header + entry)
+            pos = 0
+            fm = _FRONTMATTER_RE.match(existing)
+            if fm:
+                pos = fm.end()
+            h1 = re.search(r"(?m)^#[ \t]+[^\n]*(?:\n|$)", existing[pos:])
+            if h1:
+                pos += h1.end()
+            before = existing[:pos].rstrip("\n")
+            if before:
+                before += "\n\n"
+            after = existing[pos:].lstrip("\n")
+        updated = before + f"## {today}\n\n{entry}\n"
+        if after:
+            updated += "\n" + after
+        _atomic_write_text(log_path, updated)
 
     def _render_dir_index_block(self, scope_rel: str) -> str:
         """Render the auto-managed index block for a given scope ('' = bundle root)."""
@@ -916,17 +961,34 @@ class OKFStore:
         return [item[2] for item in hits[:clamped_limit]]
 
     def read_log(self, limit: int = 20) -> List[str]:
+        """Return log entries newest first, across bullet styles and date headings."""
         clamped = max(1, min(int(limit), 100))
         log_path = self._safe_abs("log.md")
         if not log_path.is_file():
             return []
         raw = self._read_text_limited(log_path)
-        entries = [
-            line.strip()
-            for line in raw.splitlines()
-            if line.strip().startswith(("- ", "* ", "+ "))
-        ]
-        return list(reversed(entries[-clamped:]))
+        body, _ = _strip_frontmatter(raw)
+        entries: List[Tuple[str, int, str]] = []
+        current_date = ""
+        seq = 0
+        for line in body.splitlines():
+            stripped = line.strip()
+            date_heading = re.match(r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped)
+            if date_heading:
+                current_date = date_heading.group(1)
+                continue
+            if re.match(r"^#{1,2}[ \t]", stripped):
+                current_date = ""
+                continue
+            if stripped.startswith(("- ", "* ", "+ ")):
+                ts_match = re.match(
+                    r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", stripped
+                )
+                sort_key = ts_match.group(1) if ts_match else current_date
+                seq += 1
+                entries.append((sort_key, seq, stripped))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _k, _s, entry in reversed(entries[-clamped:])]
 
     def audit(self, older_than_days: Optional[int] = None) -> Dict[str, Any]:
         docs = self._iter_docs(include_archived=False)
@@ -1013,6 +1075,46 @@ class OKFStore:
                             )
                         else:
                             broken_links.append({"source": idx_rel, "target": res})
+
+        # OKF v0.3 §9: log.md has no frontmatter and entries sit under ISO date headings.
+        log_path = self.root / "log.md"
+        if log_path.is_file():
+            try:
+                log_txt = self._read_text_limited(log_path)
+            except OKFError:
+                log_txt = ""
+            log_body, log_had_fm = _strip_frontmatter(log_txt)
+            if log_had_fm:
+                frontmatter_issues.append(
+                    {
+                        "path": "log.md",
+                        "issue": "log_has_frontmatter",
+                        "severity": "warning",
+                        "detail": "log.md must have no frontmatter (OKF v0.3 §9).",
+                    }
+                )
+            in_date_section = False
+            outside_entries = 0
+            for line in log_body.splitlines():
+                stripped = line.strip()
+                heading = re.match(r"^#{1,2}[ \t]+(.*)$", stripped)
+                if heading:
+                    in_date_section = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", heading.group(1).strip()))
+                    continue
+                if stripped.startswith(("- ", "* ", "+ ")) and not in_date_section:
+                    outside_entries += 1
+            if outside_entries:
+                frontmatter_issues.append(
+                    {
+                        "path": "log.md",
+                        "issue": "log_entries_outside_date_heading",
+                        "severity": "warning",
+                        "detail": (
+                            f"{outside_entries} log entr{'y is' if outside_entries == 1 else 'ies are'} "
+                            "not under an ISO date (## YYYY-MM-DD) heading."
+                        ),
+                    }
+                )
 
         for rel, full in docs:
             try:
