@@ -36,7 +36,7 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | :--- | :---: | :--- |
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
 | `okf_browse` | `ro` | Read `index.md` and list folders/documents for a bundle scope |
-| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted) |
+| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
 | `okf_log` | `ro` | Read the latest entries from `log.md` |
 | `okf_audit` | `ro` | Report broken links, orphans, frontmatter issues, duplicate titles, empty dirs, stale docs |
@@ -47,6 +47,13 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | `okf_reindex` | `rw` | Rebuild auto-index blocks and prune empty dirs (`dry_run=True` by default) |
 
 Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`.
+
+### Search (`okf_search`)
+
+Each query token must match (AND); matching is per field with exact substring hits first (weights: title 8, tags 6, description 4, path 3, body 2).
+
+- **Finnish inflection / typos (`fuzzy=True`, default):** a token with *no* exact hit may still match when a document word starts with the token's first 6 characters (e.g. `työkaluja` → `Työkalut`, tokens of ≥ 5 chars) or when a word is within Levenshtein distance ≤ 2 (tokens of ≥ 7 chars). Fuzzy hits use clearly lower weights (4/3/2/1/1) and are flagged with `"match": "fuzzy"`; documents that matched every token exactly always rank first and keep their previous scores. Pass `fuzzy=False` for exact-substring-only matching.
+- **Pagination:** `limit` is clamped to 1..50. The response carries `count`, `total`, `offset`, `limit`, `has_more` and `next_offset`; call again with `offset=<next_offset>` while `has_more` is true to reach results past 50.
 
 ## Setup
 
