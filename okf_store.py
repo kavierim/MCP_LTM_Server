@@ -1010,7 +1010,37 @@ class OKFStore:
                         rel = (Path(dirpath) / fname).relative_to(self.root).as_posix()
                         existing_lower[rel.lower()] = rel
 
+        # Archived documents: used to tell stale post-archive links apart from genuine typos.
+        archived_lower: Dict[str, str] = {}
+        archive_root = self.root / ARCHIVE_DIR
+        if archive_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(archive_root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                for fname in filenames:
+                    if fname.startswith(".") or not fname.lower().endswith(".md"):
+                        continue
+                    full = Path(dirpath) / fname
+                    try:
+                        _assert_inside_root(self.root, full)
+                    except OKFSecurityError:
+                        continue
+                    rel = full.relative_to(self.root).as_posix()
+                    archived_lower[rel.lower()] = rel
+
+        def _classify_link(res: str) -> Tuple[str, str]:
+            """Return ('active'|'stale'|'broken', archived_path) for a resolved bundle-relative link."""
+            low = res.lower()
+            if low in existing_lower:
+                return "active", res
+            if low in archived_lower:
+                return "stale", archived_lower[low]
+            archived_candidate = f"{ARCHIVE_DIR}/{res}"
+            if archived_candidate.lower() in archived_lower:
+                return "stale", archived_lower[archived_candidate.lower()]
+            return "broken", res
+
         broken_links: List[Dict[str, str]] = []
+        stale_links: List[Dict[str, str]] = []
         incoming: Dict[str, int] = {rel.lower(): 0 for rel, _ in docs}
         frontmatter_issues: List[Dict[str, str]] = []
         title_map: Dict[str, List[str]] = {}
@@ -1061,11 +1091,18 @@ class OKFStore:
                         index_missing_markers.append(idx_rel)
                     for _lt, raw_t in iter_markdown_links(base):
                         res = _resolve_md_link(idx_rel, raw_t)
-                        if res:
-                            indexed_targets.add(res.lower())
-                        if res and res.lower() in incoming:
-                            incoming[res.lower()] += 1
-                        elif res and res.lower() not in existing_lower:
+                        if not res:
+                            continue
+                        indexed_targets.add(res.lower())
+                        kind, archived_path = _classify_link(res)
+                        if kind == "active":
+                            if res.lower() in incoming:
+                                incoming[res.lower()] += 1
+                        elif kind == "stale":
+                            stale_links.append(
+                                {"source": idx_rel, "target": res, "archived_path": archived_path}
+                            )
+                        else:
                             broken_links.append({"source": idx_rel, "target": res})
 
         for rel, full in docs:
@@ -1103,9 +1140,14 @@ class OKFStore:
                 res = _resolve_md_link(rel, raw_t)
                 if res is None:
                     continue
-                if res.lower() in existing_lower:
+                kind, archived_path = _classify_link(res)
+                if kind == "active":
                     if res.lower() in incoming:
                         incoming[res.lower()] += 1
+                elif kind == "stale":
+                    stale_links.append(
+                        {"source": rel, "target": res, "archived_path": archived_path}
+                    )
                 else:
                     broken_links.append({"source": rel, "target": res})
 
@@ -1131,6 +1173,7 @@ class OKFStore:
             "bundle": self.bundle.name,
             "document_count": len(docs),
             "broken_links": broken_links,
+            "stale_links_to_archive": stale_links,
             "orphans": orphans,
             "unindexed_documents": unindexed_documents,
             "index_missing_markers": sorted(index_missing_markers),
@@ -1425,8 +1468,21 @@ class OKFStore:
         mode: str = "archive",
         reason: Optional[str] = None,
         replace_links_with: Optional[str] = None,
+        rewrite_incoming: bool = True,
         prune_empty: bool = True,
     ) -> Dict[str, Any]:
+        """
+        Archive (default) or permanently delete a document.
+
+        Incoming relative Markdown links from live documents are always detected and reported
+        in ``incoming_links``. With ``mode="archive"`` and ``rewrite_incoming=True`` (the
+        default) those links are rewritten to point at the archived copy under ``_archive/``,
+        which keeps ``okf_audit`` free of broken links (the links show up as
+        ``stale_links_to_archive`` instead). ``replace_links_with`` takes precedence and
+        redirects incoming links to that live document instead; links are also reported in
+        ``incoming_files_updated`` when they were actually rewritten. With
+        ``rewrite_incoming=False`` nothing is rewritten, only reported.
+        """
         if mode not in ("archive", "delete"):
             raise OKFError("Invalid mode: expected 'archive' or 'delete'.")
         norm_path = normalize_rel_path(rel_path)
@@ -1452,15 +1508,39 @@ class OKFStore:
                         f"replace_links_with target '{redirect_rel}' does not exist."
                     )
 
-            # Precompute link rewrites before deleting/archiving.
+            archive_rel: Optional[str] = None
+            archive_abs: Optional[Path] = None
+            if mode == "archive":
+                archive_rel = f"{ARCHIVE_DIR}/{norm_path}"
+                archive_abs = self._safe_abs(archive_rel)
+                if archive_abs.exists():
+                    ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    stem, ext = posixpath.splitext(norm_path)
+                    archive_rel = f"{ARCHIVE_DIR}/{stem}-{ts_suffix}{ext}"
+                    archive_abs = self._safe_abs(archive_rel)
+
+            # Effective target for incoming link rewrites: an explicit redirect wins, otherwise
+            # archive mode points live links at the archived copy (unless rewrite_incoming=False).
+            rewrite_target: Optional[str] = redirect_rel
+            if rewrite_target is None and mode == "archive" and rewrite_incoming:
+                rewrite_target = archive_rel
+
+            # Precompute ALL link detection/rewrites in memory before mutating disk.
+            incoming_links: List[str] = []
             pending_updates: List[Tuple[Path, str, str]] = []
-            if redirect_rel is not None:
-                for other_rel, other_abs in self._iter_docs(include_archived=False):
-                    if other_rel.lower() == norm_path.lower():
-                        continue
-                    other_text = self._read_text_limited(other_abs)
+            for other_rel, other_abs in self._iter_docs(include_archived=False):
+                if other_rel.lower() == norm_path.lower():
+                    continue
+                other_text = self._read_text_limited(other_abs)
+                links_target = any(
+                    (_resolve_md_link(other_rel, raw_t) or "").lower() == norm_path.lower()
+                    for _lt, raw_t in iter_markdown_links(other_text)
+                )
+                if links_target:
+                    incoming_links.append(other_rel)
+                if rewrite_target is not None:
                     updated, cnt = rewrite_markdown_links(
-                        other_text, other_rel, other_rel, {norm_path: redirect_rel}
+                        other_text, other_rel, other_rel, {norm_path: rewrite_target}
                     )
                     if cnt > 0:
                         self._check_write_size(updated)
@@ -1470,13 +1550,6 @@ class OKFStore:
             if mode == "archive":
                 raw = self._read_text_limited(abs_path)
                 parsed = parse_document(raw)
-                archive_rel = f"{ARCHIVE_DIR}/{norm_path}"
-                archive_abs = self._safe_abs(archive_rel)
-                if archive_abs.exists():
-                    ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                    stem, ext = posixpath.splitext(norm_path)
-                    archive_rel = f"{ARCHIVE_DIR}/{stem}-{ts_suffix}{ext}"
-                    archive_abs = self._safe_abs(archive_rel)
                 if not parsed.fm_error:
                     fm = dict(parsed.frontmatter)
                     now = _utc_now_iso()
@@ -1490,6 +1563,7 @@ class OKFStore:
                     archived_text = dump_document(fm, parsed.body)
                 else:
                     archived_text = raw
+                assert archive_abs is not None and archive_rel is not None
                 _atomic_write_text(archive_abs, archived_text)
                 abs_path.unlink()
                 archived_to = archive_rel
@@ -1527,7 +1601,10 @@ class OKFStore:
                 "path": norm_path,
                 "mode": mode,
                 "archived_to": archived_to,
+                "rewrite_incoming": bool(rewrite_incoming),
                 "links_redirected_to": redirect_rel,
+                "incoming_rewrite_target": rewrite_target,
+                "incoming_links": incoming_links,
                 "incoming_files_updated": updated_files,
                 "pruned_dirs": pruned_dirs,
                 **self._index_result_fields(index_updated, manual_indexes),
