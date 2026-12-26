@@ -286,6 +286,29 @@ def _strip_frontmatter(text: str) -> Tuple[str, bool]:
     return parsed.body.lstrip("\n"), True
 
 
+_AUTO_BLOCK_RE = re.compile(re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END), re.DOTALL)
+
+
+def _index_block_entries(block_text: Optional[str]) -> List[str]:
+    """Return the Markdown bullet entry lines of an auto-index block, in order."""
+    if not block_text:
+        return []
+    return [line.strip() for line in block_text.splitlines() if line.lstrip().startswith("- ")]
+
+
+def _diff_index_block_entries(
+    old_block: Optional[str], new_block: Optional[str]
+) -> Tuple[List[str], List[str]]:
+    """Return (entries_added, entries_removed) bullet lines between two auto-index blocks."""
+    old_entries = _index_block_entries(old_block)
+    new_entries = _index_block_entries(new_block)
+    old_set = set(old_entries)
+    new_set = set(new_entries)
+    added = [e for e in new_entries if e not in old_set]
+    removed = [e for e in old_entries if e not in new_set]
+    return added, removed
+
+
 def _extract_title(frontmatter: Dict[str, Any], body: str, rel_path: str) -> str:
     if isinstance(frontmatter.get("title"), str) and frontmatter["title"].strip():
         return frontmatter["title"].strip()
@@ -705,16 +728,50 @@ class OKFStore:
             _atomic_write_text(idx_path, body)
         return True, "created"
 
-    def _update_scope_chain_indexes(self, scope_rel: str) -> None:
-        """Update index.md for scope_rel and all parent scopes up to root."""
+    def _update_scope_chain_indexes(self, scope_rel: str) -> Dict[str, Any]:
+        """Update index.md for scope_rel and all parent scopes up to root.
+
+        Returns {"index_updated": bool, "manual_indexes": [rel, ...]} where
+        manual_indexes lists hand-written index.md files that were left untouched.
+        """
+        index_updated = False
+        manual_indexes: List[str] = []
         cur = scope_rel.strip("/")
         while True:
             scope_dir = self.root if not cur else self._safe_abs(cur)
             if not cur or scope_dir.is_dir():
-                self._update_index_for_scope(cur, allow_add_markers=False)
+                changed, status = self._update_index_for_scope(cur, allow_add_markers=False)
+                if changed:
+                    index_updated = True
+                if status == "skipped_manual_index":
+                    manual_indexes.append("index.md" if not cur else f"{cur}/index.md")
             if not cur:
                 break
             cur = posixpath.dirname(cur)
+        return {"index_updated": index_updated, "manual_indexes": manual_indexes}
+
+    def _index_manual_warning(self, manual_indexes: Sequence[str]) -> Optional[str]:
+        unique = list(dict.fromkeys(manual_indexes))
+        if not unique:
+            return None
+        if len(unique) == 1:
+            return (
+                f"manual {unique[0]} — add an entry or run "
+                "okf_reindex(add_markers=true)"
+            )
+        return (
+            f"manual indexes not updated ({', '.join(unique)}) — add an entry or run "
+            "okf_reindex(add_markers=true)"
+        )
+
+    def _index_result_fields(
+        self, index_updated: bool, manual_indexes: Sequence[str]
+    ) -> Dict[str, Any]:
+        """Build the index_updated / index_warning response fields."""
+        return {
+            "index_updated": index_updated,
+            "index_warning": self._index_manual_warning(manual_indexes),
+        }
 
     def _prune_empty_dirs(self, start_dir: Path) -> List[str]:
         """Remove empty subdirectories between start_dir and bundle root (never root, hidden, or _archive)."""
@@ -765,11 +822,13 @@ class OKFStore:
                     "index": "_Bundle directory does not exist yet (will be created on first write)._",
                     "folders": [],
                     "documents": [],
+                    "unindexed_documents": [],
                 }
             raise OKFNotFoundError(f"Scope '{norm_scope}' not found in bundle '{self.bundle.name}'.")
 
         idx_path = target_dir / "index.md"
         index_text = self._read_text_limited(idx_path) if idx_path.is_file() else None
+        idx_rel = "index.md" if not norm_scope else f"{norm_scope}/index.md"
 
         folders: List[str] = []
         documents: List[Dict[str, str]] = []
@@ -793,6 +852,16 @@ class OKFStore:
                     title, doc_type, desc = entry.stem, "note", ""
                 documents.append({"path": rel, "type": doc_type, "title": title, "description": desc})
 
+        indexed: set[str] = set()
+        if index_text is not None:
+            for _lt, raw_t in iter_markdown_links(parse_document(index_text).body):
+                res = _resolve_md_link(idx_rel, raw_t)
+                if res:
+                    indexed.add(res.lower())
+        unindexed_documents = [
+            doc["path"] for doc in documents if doc["path"].lower() not in indexed
+        ]
+
         return {
             "bundle": self.bundle.name,
             "scope": norm_scope,
@@ -801,6 +870,7 @@ class OKFStore:
             "index": index_text if index_text is not None else "",
             "folders": folders,
             "documents": documents,
+            "unindexed_documents": unindexed_documents,
         }
 
     def read(self, rel_path: str) -> Dict[str, Any]:
@@ -945,6 +1015,9 @@ class OKFStore:
         frontmatter_issues: List[Dict[str, str]] = []
         title_map: Dict[str, List[str]] = {}
         stale_docs: List[Dict[str, str]] = []
+        indexed_targets: set[str] = set()
+        index_missing_markers: List[str] = []
+        index_stale: List[str] = []
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=int(older_than_days))
             if older_than_days is not None and older_than_days >= 0
@@ -965,12 +1038,31 @@ class OKFStore:
                     except OKFError:
                         continue
                     # OKF v0.3 §8: only the bundle-root index.md may have frontmatter.
-                    if idx_rel != "index.md" and _strip_frontmatter(txt)[1]:
-                        frontmatter_issues.append(
-                            {"path": idx_rel, "issue": "subdirectory_index_has_frontmatter"}
-                        )
-                    for _lt, raw_t in iter_markdown_links(txt):
+                    base = txt
+                    if idx_rel != "index.md":
+                        base, has_fm = _strip_frontmatter(txt)
+                        if has_fm:
+                            frontmatter_issues.append(
+                                {"path": idx_rel, "issue": "subdirectory_index_has_frontmatter"}
+                            )
+                    if (
+                        AUTO_START in base
+                        and AUTO_END in base
+                        and base.index(AUTO_START) < base.index(AUTO_END)
+                    ):
+                        block_match = _AUTO_BLOCK_RE.search(base)
+                        scope = posixpath.dirname(idx_rel)
+                        if (
+                            block_match is None
+                            or block_match.group(0) != self._render_dir_index_block(scope)
+                        ):
+                            index_stale.append(idx_rel)
+                    else:
+                        index_missing_markers.append(idx_rel)
+                    for _lt, raw_t in iter_markdown_links(base):
                         res = _resolve_md_link(idx_rel, raw_t)
+                        if res:
+                            indexed_targets.add(res.lower())
                         if res and res.lower() in incoming:
                             incoming[res.lower()] += 1
                         elif res and res.lower() not in existing_lower:
@@ -1018,6 +1110,9 @@ class OKFStore:
                     broken_links.append({"source": rel, "target": res})
 
         orphans = [rel for rel, _ in docs if incoming.get(rel.lower(), 0) == 0]
+        unindexed_documents = [
+            rel for rel, _ in docs if rel.lower() not in indexed_targets
+        ]
         duplicates = [
             {"normalized_title": k, "paths": v} for k, v in sorted(title_map.items()) if len(v) > 1
         ]
@@ -1037,6 +1132,9 @@ class OKFStore:
             "document_count": len(docs),
             "broken_links": broken_links,
             "orphans": orphans,
+            "unindexed_documents": unindexed_documents,
+            "index_missing_markers": sorted(index_missing_markers),
+            "index_stale": sorted(index_stale),
             "frontmatter_issues": frontmatter_issues,
             "duplicate_titles": duplicates,
             "empty_dirs": sorted(empty_dirs),
@@ -1115,7 +1213,7 @@ class OKFStore:
             rendered = dump_document(fm, body)
             self._check_write_size(rendered)
             _atomic_write_text(abs_path, rendered)
-            self._update_scope_chain_indexes(norm_scope)
+            idx_result = self._update_scope_chain_indexes(norm_scope)
             action = "OVERWRITE" if existing is not None else "WRITE"
             self._append_log(agent_name, action, f"{rel_path} — {clean_title}")
 
@@ -1125,6 +1223,9 @@ class OKFStore:
                 "action": action.lower(),
                 "title": clean_title,
                 "type": fm["type"],
+                **self._index_result_fields(
+                    idx_result["index_updated"], idx_result["manual_indexes"]
+                ),
             }
 
     def update(
@@ -1214,7 +1315,7 @@ class OKFStore:
             self._check_write_size(rendered)
             _atomic_write_text(abs_path, rendered)
             scope_rel = posixpath.dirname(norm_path)
-            self._update_scope_chain_indexes(scope_rel)
+            idx_result = self._update_scope_chain_indexes(scope_rel)
             self._append_log(agent_name, "UPDATE", f"{norm_path} ({mode})")
 
             return {
@@ -1222,6 +1323,9 @@ class OKFStore:
                 "path": norm_path,
                 "title": new_title,
                 "mode": mode,
+                **self._index_result_fields(
+                    idx_result["index_updated"], idx_result["manual_indexes"]
+                ),
             }
 
     def move(
@@ -1286,14 +1390,21 @@ class OKFStore:
                 _atomic_write_text(path_obj, text_val)
                 updated_files.append(rel_str)
 
+            index_updated = False
+            manual_indexes: List[str] = []
+
             pruned_dirs: List[str] = []
             old_scope = posixpath.dirname(src_rel)
             if prune_empty:
-                self._update_scope_chain_indexes(old_scope)
+                idx_result = self._update_scope_chain_indexes(old_scope)
+                index_updated = index_updated or idx_result["index_updated"]
+                manual_indexes.extend(idx_result["manual_indexes"])
                 pruned_dirs = self._prune_empty_dirs(src_abs.parent)
 
-            self._update_scope_chain_indexes(old_scope)
-            self._update_scope_chain_indexes(posixpath.dirname(dst_rel))
+            for sc in (old_scope, posixpath.dirname(dst_rel)):
+                idx_result = self._update_scope_chain_indexes(sc)
+                index_updated = index_updated or idx_result["index_updated"]
+                manual_indexes.extend(idx_result["manual_indexes"])
             self._append_log(agent_name, "MOVE", f"{src_rel} -> {dst_rel}")
 
             return {
@@ -1303,6 +1414,7 @@ class OKFStore:
                 "outgoing_links_rewritten": out_rewrites,
                 "incoming_files_updated": updated_files,
                 "pruned_dirs": pruned_dirs,
+                **self._index_result_fields(index_updated, manual_indexes),
             }
 
     def delete(
@@ -1389,13 +1501,19 @@ class OKFStore:
                 _atomic_write_text(path_obj, text_val)
                 updated_files.append(rel_str)
 
+            index_updated = False
+            manual_indexes: List[str] = []
             pruned_dirs: List[str] = []
             old_scope = posixpath.dirname(norm_path)
             if prune_empty:
-                self._update_scope_chain_indexes(old_scope)
+                idx_result = self._update_scope_chain_indexes(old_scope)
+                index_updated = index_updated or idx_result["index_updated"]
+                manual_indexes.extend(idx_result["manual_indexes"])
                 pruned_dirs = self._prune_empty_dirs(abs_path.parent)
 
-            self._update_scope_chain_indexes(old_scope)
+            idx_result = self._update_scope_chain_indexes(old_scope)
+            index_updated = index_updated or idx_result["index_updated"]
+            manual_indexes.extend(idx_result["manual_indexes"])
             action = "ARCHIVE" if mode == "archive" else "DELETE"
             detail = norm_path
             if archived_to:
@@ -1412,6 +1530,7 @@ class OKFStore:
                 "links_redirected_to": redirect_rel,
                 "incoming_files_updated": updated_files,
                 "pruned_dirs": pruned_dirs,
+                **self._index_result_fields(index_updated, manual_indexes),
             }
 
     def reindex(
@@ -1442,7 +1561,7 @@ class OKFStore:
                         break
                     cur = posixpath.dirname(cur)
 
-            actions: List[Dict[str, str]] = []
+            actions: List[Dict[str, Any]] = []
             pruned_dirs: List[str] = []
 
             if dry_run:
@@ -1450,7 +1569,15 @@ class OKFStore:
                     idx_rel = "index.md" if not sc else f"{sc}/index.md"
                     idx_path = self._safe_abs(idx_rel)
                     if not idx_path.is_file():
-                        actions.append({"path": idx_rel, "status": "would_create"})
+                        new_block = self._render_dir_index_block(sc)
+                        actions.append(
+                            {
+                                "path": idx_rel,
+                                "status": "would_create",
+                                "would_add": _index_block_entries(new_block),
+                                "would_remove": [],
+                            }
+                        )
                     else:
                         txt = self._read_text_limited(idx_path)
                         base = txt
@@ -1459,16 +1586,41 @@ class OKFStore:
                             base, has_fm = _strip_frontmatter(txt)
                         if AUTO_START in base and AUTO_END in base:
                             new_block = self._render_dir_index_block(sc)
-                            pat = re.compile(re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END), re.DOTALL)
-                            new_txt = pat.sub(lambda _: new_block, base, count=1)
+                            new_txt = _AUTO_BLOCK_RE.sub(lambda _: new_block, base, count=1)
                             if has_fm or new_txt != txt:
-                                actions.append({"path": idx_rel, "status": "would_update"})
+                                old_match = _AUTO_BLOCK_RE.search(base)
+                                added, removed = _diff_index_block_entries(
+                                    old_match.group(0) if old_match else None, new_block
+                                )
+                                actions.append(
+                                    {
+                                        "path": idx_rel,
+                                        "status": "would_update",
+                                        "would_add": added,
+                                        "would_remove": removed,
+                                    }
+                                )
                             else:
                                 actions.append({"path": idx_rel, "status": "unchanged"})
                         elif add_markers:
-                            actions.append({"path": idx_rel, "status": "would_append_markers"})
+                            new_block = self._render_dir_index_block(sc)
+                            actions.append(
+                                {
+                                    "path": idx_rel,
+                                    "status": "would_append_markers",
+                                    "would_add": _index_block_entries(new_block),
+                                    "would_remove": [],
+                                }
+                            )
                         elif has_fm:
-                            actions.append({"path": idx_rel, "status": "would_update"})
+                            actions.append(
+                                {
+                                    "path": idx_rel,
+                                    "status": "would_update",
+                                    "would_add": [],
+                                    "would_remove": [],
+                                }
+                            )
                         else:
                             actions.append({"path": idx_rel, "status": "would_skip_manual_index"})
                 if prune_empty:

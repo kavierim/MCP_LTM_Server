@@ -406,9 +406,12 @@ class TestOKFStore(unittest.TestCase):
         )
 
         preview = self.store.reindex("agent-a", dry_run=True)
-        self.assertIn(
-            {"path": "references/index.md", "status": "would_create"},
-            preview["actions"],
+        create_action = next(
+            a for a in preview["actions"] if a["path"] == "references/index.md"
+        )
+        self.assertEqual(create_action["status"], "would_create")
+        self.assertTrue(
+            any("Foo" in line and "foo.md" in line for line in create_action["would_add"])
         )
         self.assertFalse((ref / "index.md").exists())
 
@@ -461,10 +464,14 @@ class TestOKFStore(unittest.TestCase):
         )
 
         preview = self.store.reindex("agent-a", dry_run=True)
-        self.assertIn(
-            {"path": "references/index.md", "status": "would_update"},
-            preview["actions"],
+        update_action = next(
+            a for a in preview["actions"] if a["path"] == "references/index.md"
         )
+        self.assertEqual(update_action["status"], "would_update")
+        self.assertTrue(
+            any("Doc" in line and "doc.md" in line for line in update_action["would_add"])
+        )
+        self.assertIn("- stale", update_action["would_remove"])
         self.assertTrue(idx.read_text(encoding="utf-8").startswith("---"))
 
         res = self.store.reindex("agent-a", dry_run=False)
@@ -518,6 +525,156 @@ class TestOKFStore(unittest.TestCase):
         self.assertTrue(after.startswith("---\n"))
         self.assertIn("okf_version:", after)
         self.assertIn("title: test", after)
+
+    def test_write_update_move_delete_report_index_updated_for_auto_index(self) -> None:
+        created = self.store.write(
+            "agent-a", title="Auto Indexed", content="Body.", scope="auto"
+        )
+        self.assertTrue(created["index_updated"])
+        self.assertIsNone(created["index_warning"])
+
+        updated = self.store.update(
+            "agent-a", rel_path="auto/auto-indexed.md", title="Auto Indexed 2"
+        )
+        self.assertTrue(updated["index_updated"])
+        self.assertIsNone(updated["index_warning"])
+
+        moved = self.store.move(
+            "agent-a", from_path="auto/auto-indexed.md", to_path="auto/renamed.md"
+        )
+        self.assertTrue(moved["index_updated"])
+        self.assertIsNone(moved["index_warning"])
+
+        archived = self.store.delete("agent-a", rel_path="auto/renamed.md", mode="archive")
+        self.assertTrue(archived["index_updated"])
+        self.assertIsNone(archived["index_warning"])
+
+    def test_manual_index_reports_warning_and_index_updated_false(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        manual_idx = self.root / "index.md"
+        manual_text = "# Hand-Written Index\n\n- Old manual list\n"
+        manual_idx.write_text(manual_text, encoding="utf-8")
+
+        created = self.store.write("agent-a", title="Manual Doc", content="Body.")
+        self.assertFalse(created["index_updated"])
+        self.assertIsNotNone(created["index_warning"])
+        self.assertIn("manual index.md", created["index_warning"])
+        self.assertIn("okf_reindex(add_markers=true)", created["index_warning"])
+        self.assertEqual(manual_idx.read_text(encoding="utf-8"), manual_text)
+
+        moved = self.store.move(
+            "agent-a", from_path="manual-doc.md", to_path="renamed-doc.md"
+        )
+        self.assertFalse(moved["index_updated"])
+        self.assertIn("manual index.md", moved["index_warning"])
+
+        archived = self.store.delete("agent-a", rel_path="renamed-doc.md", mode="archive")
+        self.assertFalse(archived["index_updated"])
+        self.assertIn("manual index.md", archived["index_warning"])
+        self.assertEqual(manual_idx.read_text(encoding="utf-8"), manual_text)
+
+    def test_unindexed_documents_reported_by_browse_and_audit(self) -> None:
+        self.store.write("agent-a", title="Listed Doc", content="Listed.", scope="docs")
+        # A document placed on disk without updating docs/index.md
+        (self.root / "docs" / "loose-doc.md").write_text(
+            "---\ntype: note\ntitle: Loose Doc\n---\n\nLoose.\n", encoding="utf-8"
+        )
+
+        scope_browse = self.store.browse("docs")
+        self.assertIn("docs/loose-doc.md", scope_browse["unindexed_documents"])
+        self.assertNotIn("docs/listed-doc.md", scope_browse["unindexed_documents"])
+        root_browse = self.store.browse("")
+        self.assertEqual(root_browse["unindexed_documents"], [])
+
+        report = self.store.audit()
+        self.assertIn("docs/loose-doc.md", report["unindexed_documents"])
+        self.assertNotIn("docs/listed-doc.md", report["unindexed_documents"])
+        self.assertIn("docs/index.md", report["index_stale"])
+
+    def test_audit_reports_index_missing_markers_and_stale(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        manual_idx = self.root / "index.md"
+        manual_idx.write_text(
+            "# Hand-Written Index\n\nEverything is here.\n", encoding="utf-8"
+        )
+        (self.root / "alpha.md").write_text(
+            "---\ntype: note\ntitle: Alpha\n---\n\nAlpha.\n", encoding="utf-8"
+        )
+
+        report = self.store.audit()
+        self.assertIn("index.md", report["index_missing_markers"])
+        self.assertIn("alpha.md", report["unindexed_documents"])
+        self.assertNotIn("index.md", report["index_stale"])
+
+        self.store.reindex("agent-a", dry_run=False, add_markers=True)
+        report2 = self.store.audit()
+        self.assertNotIn("index.md", report2["index_missing_markers"])
+        self.assertEqual(report2["index_stale"], [])
+        self.assertEqual(report2["unindexed_documents"], [])
+
+        # Break the auto block (drop the end marker) -> reported, not silent
+        txt = manual_idx.read_text(encoding="utf-8")
+        manual_idx.write_text(txt.replace(AUTO_END, ""), encoding="utf-8")
+        report3 = self.store.audit()
+        self.assertIn("index.md", report3["index_missing_markers"])
+
+    def test_reindex_dry_run_lists_entries_to_add_and_remove(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "index.md").write_text(
+            "# Hand-Written Index\n\nManual prose.\n", encoding="utf-8"
+        )
+        (self.root / "alpha.md").write_text(
+            "---\ntype: note\ntitle: Alpha\n---\n\nAlpha.\n", encoding="utf-8"
+        )
+
+        # Manual index + add_markers: preview lists the entries it would add
+        preview = self.store.reindex("agent-a", dry_run=True, add_markers=True)
+        root_action = next(a for a in preview["actions"] if a["path"] == "index.md")
+        self.assertEqual(root_action["status"], "would_append_markers")
+        self.assertTrue(
+            any("Alpha" in line and "alpha.md" in line for line in root_action["would_add"])
+        )
+        self.assertEqual(root_action["would_remove"], [])
+
+        # Without add_markers the manual index is skipped and no diff is promised
+        skipped = self.store.reindex("agent-a", dry_run=True, add_markers=False)
+        skipped_action = next(a for a in skipped["actions"] if a["path"] == "index.md")
+        self.assertEqual(skipped_action["status"], "would_skip_manual_index")
+        self.assertNotIn("would_add", skipped_action)
+
+        # Auto-index scope: dry run lists both added and removed rows
+        self.store.reindex("agent-a", dry_run=False, add_markers=True)
+        self.store.write("agent-a", title="Beta", content="Beta.", scope="auto")
+        self.store.write("agent-a", title="Gamma", content="Gamma.", scope="auto")
+        (self.root / "auto" / "delta.md").write_text(
+            "---\ntype: note\ntitle: Delta\n---\n\nDelta.\n", encoding="utf-8"
+        )
+        (self.root / "auto" / "gamma.md").unlink()
+
+        preview2 = self.store.reindex("agent-a", dry_run=True)
+        auto_action = next(a for a in preview2["actions"] if a["path"] == "auto/index.md")
+        self.assertEqual(auto_action["status"], "would_update")
+        self.assertTrue(
+            any("Delta" in line and "delta.md" in line for line in auto_action["would_add"])
+        )
+        self.assertTrue(
+            any("Gamma" in line and "gamma.md" in line for line in auto_action["would_remove"])
+        )
+        # Nothing was written during the dry run
+        auto_index = (self.root / "auto" / "index.md").read_text(encoding="utf-8")
+        self.assertNotIn("delta.md", auto_index)
+        self.assertIn("gamma.md", auto_index)
+
+        # Missing scope index: would_create lists the entries it would add
+        loose_dir = self.root / "loose"
+        loose_dir.mkdir()
+        (loose_dir / "epsilon.md").write_text(
+            "---\ntype: note\ntitle: Epsilon\n---\n\nEpsilon.\n", encoding="utf-8"
+        )
+        preview3 = self.store.reindex("agent-a", dry_run=True)
+        create_action = next(a for a in preview3["actions"] if a["path"] == "loose/index.md")
+        self.assertEqual(create_action["status"], "would_create")
+        self.assertTrue(any("Epsilon" in line for line in create_action["would_add"]))
 
     def test_security_and_windows_guards(self) -> None:
         with self.assertRaises(OKFSecurityError):
