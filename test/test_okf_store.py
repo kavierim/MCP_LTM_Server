@@ -197,6 +197,47 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(len(log_entries), 2)
         self.assertIn("[agent-a] WRITE repos/colibri-sv/verilator-5.md", log_entries[0])
 
+    def _write_log(self, body: str) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "log.md").write_text(
+            "---\n"
+            'okf_version: "0.3"\n'
+            "title: Test Change Log\n"
+            "---\n\n"
+            "# Change Log\n\n" + body,
+            encoding="utf-8",
+        )
+
+    def test_read_log_parses_asterisk_bullets(self) -> None:
+        self._write_log(
+            "## 2026-12-26\n"
+            "* **Event**: first event\n"
+            "* **Event**: second event\n"
+        )
+        entries = self.store.read_log(limit=10)
+        self.assertEqual(entries, ["* **Event**: second event", "* **Event**: first event"])
+
+    def test_read_log_parses_plus_bullets(self) -> None:
+        self._write_log("+ first event\n+ second event\n")
+        entries = self.store.read_log(limit=10)
+        self.assertEqual(entries, ["+ second event", "+ first event"])
+
+    def test_read_log_parses_mixed_bullets_in_order(self) -> None:
+        self._write_log(
+            "## 2026-12-25\n"
+            "- oldest dash event\n"
+            "* middle asterisk event\n"
+            "+ newest plus event\n"
+        )
+        entries = self.store.read_log(limit=10)
+        self.assertEqual(
+            entries,
+            ["+ newest plus event", "* middle asterisk event", "- oldest dash event"],
+        )
+        self.assertEqual(self.store.read_log(limit=2), ["+ newest plus event", "* middle asterisk event"])
+        # Lines without a bullet must still be ignored
+        self.assertTrue(all(not e.startswith("#") for e in entries))
+
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
         self.store.write(
