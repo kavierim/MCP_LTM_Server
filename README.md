@@ -63,16 +63,16 @@ Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `re
 
 4. Start the server:
    ```bash
-   uv run uvicorn server:app --host 0.0.0.0 --port 8000
+   uv run uvicorn server:app --host 0.0.0.0 --port 8765
    ```
 
-5. Connect your MCP client (e.g., VS Code `.vscode/mcp.json`):
+5. Connect your MCP client (the server speaks **Streamable HTTP** at `/mcp`; the legacy SSE transport has been removed):
    ```json
    {
      "servers": {
        "okf-memory": {
-         "type": "sse",
-         "url": "http://127.0.0.1:8000/mcp/sse",
+         "type": "http",
+         "url": "http://127.0.0.1:8765/mcp",
          "headers": {
            "Authorization": "Bearer YOUR_AGENT_TOKEN"
          }
@@ -81,7 +81,25 @@ Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `re
    }
    ```
 
-For Claude Desktop, use `npx -y mcp-remote --server-url http://<SERVER-IP>:8000/mcp/sse --header "Authorization: Bearer <TOKEN>"`.
+   For Hermes Agent, add the server under `mcp_servers` in `~/.hermes/config.yaml` (or via `hermes mcp add`):
+   ```yaml
+   mcp_servers:
+     okf-memory:
+       url: "http://<host>:8765/mcp"
+       headers:
+         Authorization: "Bearer ${OKF_TOKEN_AGENT_A}"
+   ```
+
+   Quick `curl` check (initialize returns an `Mcp-Session-Id` response header used by later requests):
+   ```bash
+   curl -i -X POST http://127.0.0.1:8765/mcp \
+     -H "Authorization: Bearer <TOKEN>" \
+     -H "Content-Type: application/json" \
+     -H "Accept: application/json, text/event-stream" \
+     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
+   ```
+
+   `POST /mcp` carries JSON-RPC requests and notifications, `GET /mcp` opens the optional server-to-client event stream, and `DELETE /mcp` terminates the session. The old SSE endpoint (`/mcp/sse`) no longer exists.
 
 ## Testing
 

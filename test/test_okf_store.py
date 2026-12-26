@@ -381,6 +381,20 @@ agents:
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    @staticmethod
+    def _parse_mcp_response(response):
+        content_type = response.headers.get("content-type", "")
+        if content_type.startswith("application/json"):
+            return response.json()
+        for line in reversed(response.text.splitlines()):
+            if line.startswith("data:"):
+                data = line[len("data:") :].strip()
+                if data:
+                    payload = json.loads(data)
+                    if "id" in payload:
+                        return payload
+        raise AssertionError(f"No JSON-RPC response in MCP response: {response.text!r}")
+
     def test_mcp_tools_enforce_bundle_acls_and_http_auth(self) -> None:
         import importlib
         from fastapi.testclient import TestClient
@@ -403,10 +417,16 @@ agents:
             health = client.get("/health")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["storage"], "okf")
+            self.assertEqual(health.json()["transport"], "streamable-http")
+            self.assertEqual(client.post("/mcp").status_code, 401)
             self.assertEqual(client.get("/mcp/sse").status_code, 401)
             self.assertEqual(
                 client.get("/mcp/sse", headers={"Authorization": "Bearer wrong"}).status_code,
                 403,
+            )
+            self.assertEqual(
+                client.get("/mcp/sse", headers={"Authorization": "Bearer tok-a"}).status_code,
+                404,
             )
 
             # Test Agent A context
@@ -443,6 +463,134 @@ agents:
             finally:
                 server._agent_ctx.reset(t_agent)
                 server._config_ctx.reset(t_cfg)
+
+
+    def test_streamable_http_initialize_and_tools_list(self) -> None:
+        import importlib
+        from fastapi.testclient import TestClient
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            with TestClient(server.app) as client:
+                health = client.get("/health")
+                self.assertEqual(health.status_code, 200)
+                self.assertEqual(health.json()["transport"], "streamable-http")
+
+                # /mcp is protected by the Bearer auth middleware
+                self.assertEqual(client.post("/mcp", json={}).status_code, 401)
+                self.assertEqual(
+                    client.post(
+                        "/mcp",
+                        headers={"Authorization": "Bearer wrong"},
+                        json={},
+                    ).status_code,
+                    403,
+                )
+
+                # Legacy SSE endpoint is removed
+                self.assertEqual(
+                    client.get("/mcp/sse", headers={"Authorization": "Bearer tok-a"}).status_code,
+                    404,
+                )
+
+                def open_session(token: str):
+                    headers = {
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/json, text/event-stream",
+                        "Content-Type": "application/json",
+                    }
+                    init_resp = client.post(
+                        "/mcp",
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {},
+                                "clientInfo": {"name": "okf-test", "version": "0.1"},
+                            },
+                        },
+                    )
+                    self.assertEqual(init_resp.status_code, 200, init_resp.text)
+                    session_id = init_resp.headers.get("mcp-session-id")
+                    self.assertTrue(session_id)
+                    init_payload = self._parse_mcp_response(init_resp)
+                    self.assertEqual(init_payload["result"]["serverInfo"]["name"], "OKF-Memory")
+                    negotiated = init_payload["result"]["protocolVersion"]
+                    session_headers = {
+                        **headers,
+                        "Mcp-Session-Id": session_id,
+                        "Mcp-Protocol-Version": negotiated,
+                    }
+                    notif_resp = client.post(
+                        "/mcp",
+                        headers=session_headers,
+                        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    )
+                    self.assertIn(notif_resp.status_code, (200, 202, 204), notif_resp.text)
+                    return session_headers
+
+                session_a = open_session("tok-a")
+
+                list_resp = client.post(
+                    "/mcp",
+                    headers=session_a,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                )
+                self.assertEqual(list_resp.status_code, 200, list_resp.text)
+                tools = self._parse_mcp_response(list_resp)["result"]["tools"]
+                names = {tool["name"] for tool in tools}
+                self.assertEqual(len(names), 11)
+                self.assertEqual(
+                    names,
+                    {
+                        "okf_bundles",
+                        "okf_browse",
+                        "okf_search",
+                        "okf_read",
+                        "okf_write",
+                        "okf_update",
+                        "okf_move",
+                        "okf_delete",
+                        "okf_log",
+                        "okf_audit",
+                        "okf_reindex",
+                    },
+                )
+
+                # Tool calls carry the per-message agent context (ACL per token)
+                session_b = open_session("tok-b")
+                call_resp = client.post(
+                    "/mcp",
+                    headers=session_b,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "okf_bundles", "arguments": {}},
+                    },
+                )
+                self.assertEqual(call_resp.status_code, 200, call_resp.text)
+                call_result = self._parse_mcp_response(call_resp)["result"]
+                payload = json.loads(call_result["content"][0]["text"])
+                self.assertEqual(payload["agent"], "agent-b")
+                self.assertEqual(
+                    [b["name"] for b in payload["bundles"]],
+                    ["personal", "standards"],
+                )
 
 
 if __name__ == "__main__":

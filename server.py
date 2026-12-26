@@ -11,6 +11,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 from config import AgentProfile, BundleConfig, ConfigError, ConfigManager, ServerConfig
 from okf_store import (
@@ -86,6 +87,44 @@ def _json(payload: object) -> str:
 
 # --- MCP Tools ---
 
+
+class AuthContextMiddleware:
+    """Bind per-message agent/config context from the inbound HTTP request.
+
+    Streamable HTTP tool handlers execute in a long-lived session task started
+    during initialize, where request-scoped contextvars set by the ASGI auth
+    middleware are not visible. Each MCP message carries the Starlette Request
+    that delivered it in ``ctx.request``, so re-authenticate its Bearer token
+    per message and expose the result through the same contextvars as before.
+    """
+
+    async def __call__(self, ctx, call_next):
+        request = ctx.request
+        if request is None:
+            return await call_next(ctx)
+
+        auth_header = request.headers.get("authorization", "")
+        token = ""
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+
+        agent = cfg = None
+        if token:
+            try:
+                cfg = config_manager.get()
+                agent = cfg.authenticate(token)
+            except ConfigError:
+                agent = cfg = None
+
+        agent_tok = _agent_ctx.set(agent)
+        cfg_tok = _config_ctx.set(cfg)
+        try:
+            return await call_next(ctx)
+        finally:
+            _agent_ctx.reset(agent_tok)
+            _config_ctx.reset(cfg_tok)
+
+
 mcp = MCPServer(
     "OKF-Memory",
     instructions=(
@@ -94,6 +133,7 @@ mcp = MCPServer(
         "use okf_browse or okf_search to locate existing notes, prefer relative Markdown links, "
         "and use okf_move / okf_delete(mode='archive') / okf_audit to keep bundles organized."
     ),
+    middleware=[AuthContextMiddleware()],
 )
 
 
@@ -371,6 +411,14 @@ def okf_reindex(
 
 # --- FastAPI & Auth Middleware ---
 
+# Streamable HTTP transport. Built with path "/" so that mounting it at "/mcp"
+# exposes POST/GET/DELETE /mcp. DNS rebinding protection is disabled because the
+# server binds to 0.0.0.0 and agents connect via arbitrary hostnames/IPs.
+streamable = mcp.streamable_http_app(
+    streamable_http_path="/",
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -385,11 +433,34 @@ async def lifespan(app: FastAPI):
         )
     except ConfigError as exc:
         logger.error("Initial config load failed: %s", exc)
-    yield
+    # FastAPI does not run the lifespan of mounted Starlette apps, so run the
+    # Streamable HTTP session manager here for the lifetime of the server.
+    async with streamable.router.lifespan_context(streamable):
+        yield
     logger.info("Shutting down OKF MCP Memory Server...")
 
 
 app = FastAPI(title="OKF Remote Memory Server", lifespan=lifespan)
+
+
+class StreamableHTTPPathAlias:
+    """Serve exact /mcp without Starlette's 307 trailing-slash redirect.
+
+    The streamable app is mounted at /mcp with its route at "/", which Starlette
+    only matches as /mcp/ (and redirects /mcp -> /mcp/). MCP clients expect the
+    endpoint itself at /mcp, so normalize the exact path before routing.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") == "/mcp":
+            scope = dict(scope)
+            scope["path"] = "/mcp/"
+            if "raw_path" in scope:
+                scope["raw_path"] = b"/mcp/"
+        await self.app(scope, receive, send)
 
 
 class AuthMiddleware:
@@ -464,17 +535,17 @@ class AuthMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+app.add_middleware(StreamableHTTPPathAlias)
 app.add_middleware(AuthMiddleware)
 
-sse = mcp.sse_app()
-app.mount("/mcp", sse)
+app.mount("/mcp", streamable)
 
 
 @app.get("/health")
 def health_check():
     return {
         "status": "online",
-        "transport": "sse",
+        "transport": "streamable-http",
         "storage": "okf",
         "okf_version": OKF_VERSION,
     }
