@@ -26,7 +26,11 @@ Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md
 └── note.md
 ```
 
-Managed sections in `index.md` sit between `<!-- okf:auto-index:start -->` and `<!-- okf:auto-index:end -->`, so human-written intro prose outside those markers is always preserved. Existing hand-curated `index.md` files without markers are left untouched unless `okf_reindex(add_markers=True, dry_run=False)` is explicitly called.
+Managed sections in `index.md` sit between `<!-- okf:auto-index:start -->` and `<!-- okf:auto-index:end -->`, so human-written intro prose outside those markers is always preserved.
+
+**Index write rule:** every document present in a scope must also be listed in that scope's `index.md`. When an `index.md` has the auto-index marker block, `okf_write`, `okf_update`, `okf_move`, and `okf_delete` update the block automatically and their responses report `index_updated: true`. A hand-written `index.md` without markers is never modified automatically: those calls return `index_updated: false` plus an `index_warning` telling you to add the entry or run `okf_reindex(add_markers=true)`, and `okf_browse` / `okf_audit` report documents missing from an index under `unindexed_documents`.
+
+**Converting a hand-written index:** run `okf_reindex(add_markers=true, dry_run=true)` first to preview the entries it would add (`would_add`) and remove (`would_remove`) per action, then `okf_reindex(add_markers=true, dry_run=false)` to append the marker block. The block is appended **after** existing content, so any old hand-written list remains behind (as duplicates) — remove it, or replace the manual list with the marker block by hand, since `index.md` is a reserved path and cannot be edited via `okf_update`. `okf_audit` reports `index_missing_markers` and `index_stale` so a missing or hand-broken marker block is never silent.
 
 Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 
@@ -35,16 +39,16 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | Tool | Access | Purpose |
 | :--- | :---: | :--- |
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
-| `okf_browse` | `ro` | Read `index.md` and list folders/documents for a bundle scope |
+| `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope |
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted). Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
 | `okf_log` | `ro` | Read the latest entries from `log.md` |
-| `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
-| `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` |
-| `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys) |
-| `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs |
-| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead |
-| `okf_reindex` | `rw` | Rebuild auto-index blocks and prune empty dirs (`dry_run=True` by default) |
+| `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, `unindexed_documents`, index marker/staleness issues, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
+| `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` (`index_updated` / `index_warning`) |
+| `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys; reports `index_updated` / `index_warning`) |
+| `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs (`index_updated` / `index_warning`) |
+| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead (`index_updated` / `index_warning`) |
+| `okf_reindex` | `rw` | Rebuild auto-index blocks (dry-run lists `would_add` / `would_remove` entries) and prune empty dirs (`dry_run=True` by default) |
 
 Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`.
 

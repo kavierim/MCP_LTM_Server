@@ -213,6 +213,7 @@ def okf_bundles() -> CallToolResult:
 def okf_browse(bundle: Optional[str] = None, scope: str = "") -> CallToolResult:
     """
     Read a bundle's index.md (root or subdirectory scope) and list folders/documents.
+    'unindexed_documents' lists documents in the scope that are not linked from its index.md.
     Use this first to understand the structure of an OKF bundle before searching or writing.
     """
     try:
@@ -299,6 +300,8 @@ def okf_write(
     Create a new OKF Markdown document (requires 'rw' access).
     Recommended doc_type values: concept, decision, preference, howto, reference, note, todo.
     Links should be bundle-relative paths (e.g., 'global/uv.md'); they are stored as file-relative Markdown links.
+    The response reports 'index_updated' (auto index.md updated) and 'index_warning' when a hand-written
+    index.md was skipped and needs a manual entry or okf_reindex(add_markers=true).
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -369,6 +372,7 @@ def okf_move(
     Move or rename a document inside an 'rw' bundle.
     Automatically rewrites both incoming and outgoing relative Markdown links (skipping code blocks),
     updates index.md files, logs the move, and optionally prunes empty directories.
+    The response reports 'index_updated' and 'index_warning' for skipped hand-written index.md files.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -402,6 +406,7 @@ def okf_delete(
     they keep working and okf_audit reports them under 'stale_links_to_archive' instead of broken_links;
     set rewrite_incoming=False to leave them untouched. 'replace_links_with' takes precedence and
     redirects incoming links to that live document instead (useful when merging notes).
+    The response reports 'index_updated' and 'index_warning' for skipped hand-written index.md files.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -439,7 +444,9 @@ def okf_audit(
     """
     Inspect a bundle for maintenance opportunities: broken relative links, stale links whose
     target only exists under '_archive/' ('stale_links_to_archive'), orphan notes,
-    missing/invalid frontmatter, duplicate titles, empty folders, and stale documents.
+    missing/invalid frontmatter, duplicate titles, empty folders, stale documents,
+    documents missing from an index.md ('unindexed_documents'), and index.md files
+    without marker blocks ('index_missing_markers') or with stale auto-index blocks ('index_stale').
     With strict_frontmatter=True (default) frontmatter_issues also reports warnings for
     missing created_at/updated_at timestamps and non-canonical (not lowercase) doc types;
     pass strict_frontmatter=False for the legacy timestamp-blind report.
@@ -462,8 +469,9 @@ def okf_reindex(
 ) -> CallToolResult:
     """
     Rebuild auto-managed index.md blocks and optionally prune empty subdirectories in an 'rw' bundle.
-    Defaults to dry_run=True to preview changes safely. Existing manual index.md files without
-    auto-index markers are skipped unless add_markers=True.
+    Defaults to dry_run=True to preview changes safely; each action lists 'would_add' and 'would_remove'
+    index entries. Existing manual index.md files without auto-index markers are skipped unless
+    add_markers=True (which appends a marker block after existing content).
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
