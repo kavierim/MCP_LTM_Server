@@ -9,7 +9,7 @@ Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md
 - **Multiple Named OKF Bundles:** Point each bundle to any directory on disk (e.g., inside an Obsidian vault or a repository `docs/` folder).
 - **Per-Agent `ro` / `rw` Access Control:** Each agent connects with its own Bearer token and sees only the bundles granted to it—with explicit read-only (`ro`) or read-write (`rw`) permissions.
 - **Relative Markdown Links Everywhere:** No `[[wikilinks]]`, no absolute disk paths. Links are POSIX-relative (`../global/note.md`) so code editors, GitHub, and Obsidian graph view all work seamlessly.
-- **Safe Reorganization & Cleanup:** `okf_move` rewrites both incoming and outgoing relative links (skipping code blocks), `okf_delete` archives safely under `_archive/` by default (with optional `replace_links_with` for merging), and `okf_audit` reports broken links, orphans, duplicates, missing frontmatter, empty directories, and stale docs.
+- **Safe Reorganization & Cleanup:** `okf_move` rewrites both incoming and outgoing relative links (skipping code blocks), `okf_delete` archives safely under `_archive/` by default (rewriting incoming links to the archived path by default, with optional `replace_links_with` for merging, and always reporting affected sources), and `okf_audit` reports broken links, stale links to `_archive/`, orphans, duplicates, missing frontmatter, empty directories, and stale docs.
 - **Zero Database Runtime:** Pure filesystem storage with atomic writes (`temp` + `os.replace`) and per-directory locking keyed by normalized resolved path.
 - **Security Hardening:** Rejects overlapping/nested bundle roots, blocks path traversal and symlink escapes, uses constant-time token comparison (`hmac.compare_digest`), and rejects unresolved `${ENV_VAR}` or duplicate tokens.
 
@@ -39,14 +39,21 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted) |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
 | `okf_log` | `ro` | Read the latest entries from `log.md` |
-| `okf_audit` | `ro` | Report broken links, orphans, frontmatter issues, duplicate titles, empty dirs, stale docs |
+| `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, frontmatter issues, duplicate titles, empty dirs, stale docs |
 | `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` |
 | `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys) |
 | `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs |
-| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; optional `replace_links_with` for merging |
+| `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead |
 | `okf_reindex` | `rw` | Rebuild auto-index blocks and prune empty dirs (`dry_run=True` by default) |
 
 Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`.
+
+### Archiving and incoming links
+
+- `okf_delete(mode="archive")` always detects live documents that link to the removed path and returns them in `incoming_links` (empty only when no live document linked to it).
+- The default `rewrite_incoming=True` rewrites those relative links to the archived copy (`../_archive/<path>`), so they keep resolving and `okf_audit` stays free of `broken_links`; the rewritten files are listed in `incoming_files_updated`. Pass `rewrite_incoming=False` to leave the links untouched (they are still reported in `incoming_links`).
+- `replace_links_with="global/new-doc.md"` takes precedence over `rewrite_incoming` and points incoming links at that live document instead (useful when merging notes).
+- `okf_audit` classifies any link whose target only exists under `_archive/` — either rewritten to `_archive/...` or still pointing at the old active path — in `stale_links_to_archive` (`source`, `target`, `archived_path`) rather than `broken_links`, so post-archive links are distinguishable from genuine typos.
 
 ## Setup
 
