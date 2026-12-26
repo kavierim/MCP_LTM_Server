@@ -86,6 +86,15 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_from_mtime(path: Path) -> str:
+    """UTC ISO-8601 timestamp derived from a file's mtime ('' if unavailable)."""
+    try:
+        ts = path.stat().st_mtime
+    except OSError:
+        return ""
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _parse_iso_dt(value: Any) -> Optional[datetime]:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
@@ -821,6 +830,13 @@ class OKFStore:
         include_archived: bool = False,
         limit: int = 15,
     ) -> List[Dict[str, Any]]:
+        """Search documents; every hit carries a non-empty ``updated_at``.
+
+        ``updated_at`` is taken from frontmatter (``updated_at``, then ``created_at``)
+        and falls back to the file's modification time (UTC ISO-8601) when the
+        frontmatter has neither, so recency sorting is always deterministic.
+        ``updated_at_source`` is ``"frontmatter"`` or ``"mtime"`` accordingly.
+        """
         norm_scope = normalize_rel_path(scope, allow_empty=True)
         q = (query or "").strip().lower()
         q_tokens = [tok for tok in q.split() if tok]
@@ -879,7 +895,17 @@ class OKFStore:
                 score = 1
 
             snippet = _make_snippet(parsed.body, q_tokens)
-            updated_at = str(fm.get("updated_at") or fm.get("created_at") or "")
+            # Never return an empty updated_at: fall back to the file's mtime so that
+            # recency sorting stays deterministic. 'updated_at_source' tells callers
+            # whether the value came from frontmatter or from the filesystem.
+            updated_at = str(fm.get("updated_at") or fm.get("created_at") or "").strip()
+            if updated_at:
+                updated_at_source = "frontmatter"
+            else:
+                updated_at = _iso_from_mtime(full)
+                if not updated_at:
+                    continue
+                updated_at_source = "mtime"
             hits.append(
                 (
                     score,
@@ -892,6 +918,7 @@ class OKFStore:
                         "description": desc,
                         "tags": doc_tags,
                         "updated_at": updated_at,
+                        "updated_at_source": updated_at_source,
                         "archived": _is_archived_path(rel),
                         "snippet": snippet,
                         "score": score,
@@ -915,7 +942,21 @@ class OKFStore:
         ]
         return list(reversed(entries[-clamped:]))
 
-    def audit(self, older_than_days: Optional[int] = None) -> Dict[str, Any]:
+    def audit(
+        self,
+        older_than_days: Optional[int] = None,
+        *,
+        strict_frontmatter: bool = True,
+    ) -> Dict[str, Any]:
+        """Audit a bundle for maintenance issues.
+
+        With ``strict_frontmatter=True`` (default) ``frontmatter_issues`` also carries
+        warning entries: ``missing_created_at`` / ``missing_updated_at`` for documents
+        whose frontmatter lacks the timestamp fields, and ``non_canonical_doc_type``
+        when ``type`` is not written in its lowercase canonical form.  Those entries
+        include ``severity: "warning"`` and a human-readable ``detail``.  Pass
+        ``strict_frontmatter=False`` for the legacy (timestamp-blind) report.
+        """
         docs = self._iter_docs(include_archived=False)
         existing_lower = {rel.lower(): rel for rel, _ in docs}
         # Include index.md and log.md as valid link targets
@@ -977,6 +1018,32 @@ class OKFStore:
                     frontmatter_issues.append(
                         {"path": rel, "issue": f"Missing frontmatter field(s): {', '.join(missing)}"}
                     )
+                if strict_frontmatter:
+                    for field in ("created_at", "updated_at"):
+                        if not str(parsed.frontmatter.get(field) or "").strip():
+                            frontmatter_issues.append(
+                                {
+                                    "path": rel,
+                                    "issue": f"missing_{field}",
+                                    "severity": "warning",
+                                    "detail": f"Frontmatter field '{field}' is missing.",
+                                }
+                            )
+                    raw_type = parsed.frontmatter.get("type")
+                    if isinstance(raw_type, str) and raw_type.strip():
+                        canonical = normalize_type(raw_type)
+                        if raw_type.strip() != canonical:
+                            frontmatter_issues.append(
+                                {
+                                    "path": rel,
+                                    "issue": "non_canonical_doc_type",
+                                    "severity": "warning",
+                                    "detail": (
+                                        f"Doc type '{raw_type.strip()}' is not canonical; "
+                                        f"use '{canonical}'."
+                                    ),
+                                }
+                            )
 
             title = _extract_title(parsed.frontmatter, parsed.body, rel)
             norm_t = slugify(title)
@@ -1167,7 +1234,10 @@ class OKFStore:
                     fm.pop("resource", None)
 
             now = _utc_now_iso()
-            fm.setdefault("created_at", now)
+            if not str(fm.get("created_at") or "").strip():
+                # Backfilled created_at for legacy documents: prefer the file's mtime
+                # over the call time so old documents do not look freshly created.
+                fm["created_at"] = _iso_from_mtime(abs_path) or now
             fm["updated_at"] = now
 
             body = parsed.body.replace("\r\n", "\n").replace("\r", "\n")
@@ -1355,6 +1425,14 @@ class OKFStore:
                         fm["archived_reason"] = reason.strip()
                     if redirect_rel:
                         fm["replaced_by"] = redirect_rel
+                    # Backfill missing timestamps from the file's mtime (not the archive
+                    # call time) so archived legacy documents keep a truthful updated_at.
+                    mtime_iso = _iso_from_mtime(abs_path)
+                    if mtime_iso:
+                        if not str(fm.get("created_at") or "").strip():
+                            fm["created_at"] = mtime_iso
+                        if not str(fm.get("updated_at") or "").strip():
+                            fm["updated_at"] = mtime_iso
                     archived_text = dump_document(fm, parsed.body)
                 else:
                     archived_text = raw
