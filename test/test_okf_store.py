@@ -360,6 +360,128 @@ class TestOKFStore(unittest.TestCase):
         self.assertIn(AUTO_END, txt)
         self.assertIn("[Alpha](a.md)", txt)
 
+    def test_reindex_creates_subdir_index_without_frontmatter(self) -> None:
+        ref = self.root / "references"
+        ref.mkdir(parents=True, exist_ok=True)
+        (ref / "foo.md").write_text(
+            "---\ntype: note\ntitle: Foo\ndescription: First ref\n---\n\nBody.\n",
+            encoding="utf-8",
+        )
+
+        preview = self.store.reindex("agent-a", dry_run=True)
+        self.assertIn(
+            {"path": "references/index.md", "status": "would_create"},
+            preview["actions"],
+        )
+        self.assertFalse((ref / "index.md").exists())
+
+        self.store.reindex("agent-a", dry_run=False)
+        sub_txt = (ref / "index.md").read_text(encoding="utf-8")
+        self.assertFalse(sub_txt.startswith("---"))
+        self.assertTrue(sub_txt.startswith("# references"))
+        self.assertIn(AUTO_START, sub_txt)
+        self.assertIn(AUTO_END, sub_txt)
+        self.assertIn("[Foo](foo.md)", sub_txt)
+
+        # Bundle-root index.md keeps its frontmatter (§8.1)
+        root_txt = (self.root / "index.md").read_text(encoding="utf-8")
+        self.assertTrue(root_txt.startswith("---\n"))
+        self.assertIn("okf_version:", root_txt)
+
+        # okf_write into a fresh scope also creates a frontmatter-free subdir index
+        self.store.write("agent-a", title="Bar", content="Body.", scope="notes")
+        notes_txt = (self.root / "notes" / "index.md").read_text(encoding="utf-8")
+        self.assertFalse(notes_txt.startswith("---"))
+        self.assertIn(AUTO_START, notes_txt)
+        self.assertIn("[Bar](bar.md)", notes_txt)
+
+    def test_audit_flags_subdir_index_with_frontmatter(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Body.", scope="references")
+        idx = self.root / "references" / "index.md"
+        idx.write_text(
+            "---\ntype: index\ntitle: references\n---\n\n# references\n\n"
+            f"{AUTO_START}\n- [Doc](doc.md)\n{AUTO_END}\n",
+            encoding="utf-8",
+        )
+
+        report = self.store.audit()
+        self.assertIn(
+            {"path": "references/index.md", "issue": "subdirectory_index_has_frontmatter"},
+            report["frontmatter_issues"],
+        )
+        # Bundle-root index.md with frontmatter is allowed
+        self.assertTrue((self.root / "index.md").read_text(encoding="utf-8").startswith("---\n"))
+        self.assertFalse(any(i["path"] == "index.md" for i in report["frontmatter_issues"]))
+
+    def test_reindex_strips_frontmatter_from_subdir_indexes(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Body.", scope="references")
+        idx = self.root / "references" / "index.md"
+        idx.write_text(
+            "---\ntype: index\ntitle: references\n---\n\n# references\n\n"
+            "Hand-written intro.\n\n"
+            f"{AUTO_START}\n- stale\n{AUTO_END}\n",
+            encoding="utf-8",
+        )
+
+        preview = self.store.reindex("agent-a", dry_run=True)
+        self.assertIn(
+            {"path": "references/index.md", "status": "would_update"},
+            preview["actions"],
+        )
+        self.assertTrue(idx.read_text(encoding="utf-8").startswith("---"))
+
+        res = self.store.reindex("agent-a", dry_run=False)
+        self.assertIn(
+            {"path": "references/index.md", "status": "updated"},
+            res["actions"],
+        )
+        txt = idx.read_text(encoding="utf-8")
+        self.assertFalse(txt.startswith("---"))
+        self.assertIn("# references", txt)
+        self.assertIn("Hand-written intro.", txt)
+        self.assertIn(AUTO_START, txt)
+        self.assertIn(AUTO_END, txt)
+        self.assertIn("[Doc](doc.md)", txt)
+        self.assertNotIn("- stale", txt)
+
+        again = self.store.reindex("agent-a", dry_run=False)
+        self.assertIn(
+            {"path": "references/index.md", "status": "unchanged"},
+            again["actions"],
+        )
+
+        # Manual subdir index without markers: strip frontmatter, keep prose, no markers added
+        manual = self.root / "manual"
+        manual.mkdir()
+        (manual / "note.md").write_text(
+            "---\ntype: note\ntitle: Note\n---\n\nHi.\n", encoding="utf-8"
+        )
+        mindex = manual / "index.md"
+        mindex.write_text(
+            "---\ntype: index\ntitle: manual\n---\n\n# Manual Index\n\nKeep me.\n",
+            encoding="utf-8",
+        )
+        res2 = self.store.reindex("agent-a", dry_run=False)
+        self.assertIn({"path": "manual/index.md", "status": "updated"}, res2["actions"])
+        mtxt = mindex.read_text(encoding="utf-8")
+        self.assertFalse(mtxt.startswith("---"))
+        self.assertIn("# Manual Index", mtxt)
+        self.assertIn("Keep me.", mtxt)
+        self.assertNotIn(AUTO_START, mtxt)
+
+    def test_reindex_preserves_bundle_root_index_frontmatter(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Body.", scope="global")
+        root_idx = self.root / "index.md"
+        before = root_idx.read_text(encoding="utf-8")
+        self.assertTrue(before.startswith("---\n"))
+        self.assertIn("okf_version:", before)
+
+        self.store.reindex("agent-a", dry_run=False)
+        after = root_idx.read_text(encoding="utf-8")
+        self.assertTrue(after.startswith("---\n"))
+        self.assertIn("okf_version:", after)
+        self.assertIn("title: test", after)
+
     def test_security_and_windows_guards(self) -> None:
         with self.assertRaises(OKFSecurityError):
             normalize_rel_path("../secret.md")
