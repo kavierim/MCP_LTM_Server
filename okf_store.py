@@ -278,6 +278,14 @@ def dump_document(frontmatter: Dict[str, Any], body: str) -> str:
     return f"---\n{fm_yaml}\n---\n\n{clean_body}"
 
 
+def _strip_frontmatter(text: str) -> Tuple[str, bool]:
+    """Remove a leading YAML frontmatter block. Returns (body, had_frontmatter)."""
+    parsed = parse_document(text)
+    if not parsed.had_frontmatter:
+        return text, False
+    return parsed.body.lstrip("\n"), True
+
+
 def _extract_title(frontmatter: Dict[str, Any], body: str, rel_path: str) -> str:
     if isinstance(frontmatter.get("title"), str) and frontmatter["title"].strip():
         return frontmatter["title"].strip()
@@ -653,6 +661,8 @@ class OKFStore:
         """
         Update index.md for a single scope.
         If index.md exists WITHOUT auto-index markers, leave it untouched unless allow_add_markers=True.
+        Subdirectory index.md files never carry frontmatter (OKF v0.3 §8); existing
+        frontmatter on subdirectory indexes is stripped during update.
         Returns (changed, action_status).
         """
         idx_rel = "index.md" if not scope_rel else f"{scope_rel}/index.md"
@@ -661,35 +671,38 @@ class OKFStore:
 
         if idx_path.is_file():
             existing = self._read_text_limited(idx_path)
-            if AUTO_START in existing and AUTO_END in existing:
+            base = existing
+            if scope_rel:
+                base, _stripped = _strip_frontmatter(existing)
+            if AUTO_START in base and AUTO_END in base:
                 pattern = re.compile(
                     re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END),
                     re.DOTALL,
                 )
-                updated = pattern.sub(lambda _: new_block, existing, count=1)
+                updated = pattern.sub(lambda _: new_block, base, count=1)
                 if updated != existing:
                     _atomic_write_text(idx_path, updated)
                     return True, "updated"
                 return False, "unchanged"
             if not allow_add_markers:
+                if base != existing:
+                    _atomic_write_text(idx_path, base)
+                    return True, "updated"
                 return False, "skipped_manual_index"
-            sep = "\n\n" if existing.endswith("\n") else "\n\n"
-            updated = existing.rstrip() + sep + new_block + "\n"
+            sep = "\n\n"
+            updated = base.rstrip() + sep + new_block + "\n"
             _atomic_write_text(idx_path, updated)
             return True, "markers_appended"
 
         title = self.bundle.name if not scope_rel else posixpath.basename(scope_rel)
-        fm: Dict[str, Any] = {}
+        body = f"# {title}\n\n{new_block}\n"
         if not scope_rel:
-            fm["okf_version"] = OKF_VERSION
-            fm["title"] = title
+            fm: Dict[str, Any] = {"okf_version": OKF_VERSION, "title": title}
             if self.bundle.description:
                 fm["description"] = self.bundle.description
+            _atomic_write_text(idx_path, dump_document(fm, body))
         else:
-            fm["type"] = "index"
-            fm["title"] = title
-        body = f"# {title}\n\n{new_block}\n"
-        _atomic_write_text(idx_path, dump_document(fm, body))
+            _atomic_write_text(idx_path, body)
         return True, "created"
 
     def _update_scope_chain_indexes(self, scope_rel: str) -> None:
@@ -951,6 +964,11 @@ class OKFStore:
                         txt = self._read_text_limited(idx_full)
                     except OKFError:
                         continue
+                    # OKF v0.3 §8: only the bundle-root index.md may have frontmatter.
+                    if idx_rel != "index.md" and _strip_frontmatter(txt)[1]:
+                        frontmatter_issues.append(
+                            {"path": idx_rel, "issue": "subdirectory_index_has_frontmatter"}
+                        )
                     for _lt, raw_t in iter_markdown_links(txt):
                         res = _resolve_md_link(idx_rel, raw_t)
                         if res and res.lower() in incoming:
@@ -1435,15 +1453,22 @@ class OKFStore:
                         actions.append({"path": idx_rel, "status": "would_create"})
                     else:
                         txt = self._read_text_limited(idx_path)
-                        if AUTO_START in txt and AUTO_END in txt:
+                        base = txt
+                        has_fm = False
+                        if sc:
+                            base, has_fm = _strip_frontmatter(txt)
+                        if AUTO_START in base and AUTO_END in base:
                             new_block = self._render_dir_index_block(sc)
                             pat = re.compile(re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END), re.DOTALL)
-                            if pat.sub(lambda _: new_block, txt, count=1) != txt:
+                            new_txt = pat.sub(lambda _: new_block, base, count=1)
+                            if has_fm or new_txt != txt:
                                 actions.append({"path": idx_rel, "status": "would_update"})
                             else:
                                 actions.append({"path": idx_rel, "status": "unchanged"})
                         elif add_markers:
                             actions.append({"path": idx_rel, "status": "would_append_markers"})
+                        elif has_fm:
+                            actions.append({"path": idx_rel, "status": "would_update"})
                         else:
                             actions.append({"path": idx_rel, "status": "would_skip_manual_index"})
                 if prune_empty:
