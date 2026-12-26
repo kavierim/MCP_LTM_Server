@@ -238,6 +238,82 @@ class TestOKFStore(unittest.TestCase):
         # Lines without a bullet must still be ignored
         self.assertTrue(all(not e.startswith("#") for e in entries))
 
+    def test_new_log_has_no_frontmatter_and_today_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="Log Note", content="Body.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertFalse(log_txt.startswith("---"))
+        self.assertTrue(log_txt.startswith("# Change Log\n\n## 2026-12-26\n"))
+        self.assertIn("- 2026-12-26T10:00:00Z [agent-a] WRITE global/log-note.md", log_txt)
+        report = self.store.audit()
+        self.assertEqual([i for i in report["frontmatter_issues"] if i["path"] == "log.md"], [])
+
+    def test_log_append_same_day_reuses_today_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="First Note", content="One.", scope="global")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T11:30:00Z"):
+            self.store.write("agent-b", title="Second Note", content="Two.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertEqual(log_txt.count("## 2026-12-26"), 1)
+        heading_idx = log_txt.index("## 2026-12-26")
+        first_idx = log_txt.index("[agent-a] WRITE")
+        second_idx = log_txt.index("[agent-b] WRITE")
+        self.assertLess(heading_idx, first_idx)
+        self.assertLess(first_idx, second_idx)
+        self.assertEqual(
+            self.store.read_log(limit=5),
+            [
+                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note",
+                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note",
+            ],
+        )
+
+    def test_log_append_later_date_prepends_new_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-25T09:00:00Z"):
+            self.store.write("agent-a", title="Old Note", content="Old.", scope="global")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="New Note", content="New.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("## 2026-12-25"))
+        self.assertLess(log_txt.index("## 2026-12-25"), log_txt.index("- 2026-12-25T09:00:00Z [agent-a] WRITE"))
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-26T09:00:00Z [agent-a] WRITE"))
+        entries = self.store.read_log(limit=10)
+        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note")
+        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note")
+
+    def test_log_append_on_legacy_flat_log_adds_today_heading(self) -> None:
+        self._write_log("- 2026-12-24T08:00:00Z [agent-a] WRITE global/legacy.md\n")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="Fresh Note", content="Fresh.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-24T08:00:00Z"))
+        self.assertIn("- 2026-12-26T09:00:00Z [agent-a] WRITE global/fresh-note.md", log_txt)
+        # read_log still reads both the legacy flat entry and the new heading entry
+        self.assertEqual(len(self.store.read_log(limit=10)), 2)
+
+    def test_audit_flags_log_with_frontmatter_and_flat_entries(self) -> None:
+        self._write_log("- 2026-12-26T08:00:00Z [agent-a] WRITE global/flat.md\n")
+        report = self.store.audit()
+        log_issues = [i for i in report["frontmatter_issues"] if i["path"] == "log.md"]
+        codes = {i["issue"] for i in log_issues}
+        self.assertIn("log_has_frontmatter", codes)
+        self.assertIn("log_entries_outside_date_heading", codes)
+        for issue in log_issues:
+            self.assertEqual(issue["severity"], "warning")
+            self.assertTrue(issue["detail"])
+        self.assertTrue(
+            {
+                "bundle",
+                "document_count",
+                "broken_links",
+                "orphans",
+                "frontmatter_issues",
+                "duplicate_titles",
+                "empty_dirs",
+                "stale_documents",
+            }.issubset(report.keys())
+        )
+
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
         self.store.write(
@@ -263,11 +339,134 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(updated["frontmatter"]["custom_field"], "keep-me")
         self.assertEqual(updated["frontmatter"]["tags"], ["a", "b"])
         self.assertLess(updated["body"].index("Line 2."), updated["body"].index("## Related"))
+        # Appending must preserve existing ## Related links
+        self.assertIn("[Base Note](../global/base-note.md)", updated["body"])
+        self.assertEqual(updated["links"], [{"text": "Base Note", "target": "global/base-note.md"}])
 
         # Explicit empty tags list clears tags
         self.store.update("agent-b", rel_path="docs/custom-doc.md", tags=[])
         updated2 = self.store.read("docs/custom-doc.md")
         self.assertNotIn("tags", updated2["frontmatter"])
+        self.assertIn("[Base Note](../global/base-note.md)", updated2["body"])
+
+    def test_update_append_with_content_preserves_links_before_and_after(self) -> None:
+        self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
+        self.store.write(
+            "agent-a",
+            title="Appender",
+            content="Intro.",
+            links=["global/base-note.md"],
+        )
+        self.store.update(
+            "agent-a",
+            rel_path="appender.md",
+            content="## Appended\n\nNew paragraph.\n",
+            mode="append",
+        )
+        doc = self.store.read("appender.md")
+        self.assertIn("[Base Note](global/base-note.md)", doc["body"])
+        self.assertEqual([l["target"] for l in doc["links"]], ["global/base-note.md"])
+        self.assertLess(doc["body"].index("New paragraph."), doc["body"].index("## Related"))
+
+    def test_move_archive_reports_and_rewrites_incoming_links_audit_clean(self) -> None:
+        self.store.write("agent-a", title="Move-test target", content="Target.", slug="move-test-target")
+        self.store.write(
+            "agent-a",
+            title="Move-test source",
+            content="Source.",
+            slug="move-test-source",
+            links=["move-test-target.md"],
+        )
+        self.store.update(
+            "agent-a",
+            rel_path="move-test-source.md",
+            content="## Lisätty osio (append)\n\nAppend-testin rivi.\n",
+            mode="append",
+        )
+        self.assertIn("[Move-test target](move-test-target.md)", self.store.read("move-test-source.md")["body"])
+
+        moved = self.store.move(
+            "agent-a", from_path="move-test-target.md", to_path="notes/move-test-target.md"
+        )
+        self.assertEqual(moved["incoming_files_updated"], ["move-test-source.md"])
+        self.assertIn(
+            "[Move-test target](notes/move-test-target.md)",
+            self.store.read("move-test-source.md")["body"],
+        )
+
+        res = self.store.delete("agent-a", rel_path="notes/move-test-target.md", mode="archive")
+        self.assertEqual(res["archived_to"], "_archive/notes/move-test-target.md")
+        self.assertEqual(res["incoming_links"], ["move-test-source.md"])
+        self.assertEqual(res["incoming_files_updated"], ["move-test-source.md"])
+        self.assertIsNone(res["links_redirected_to"])
+        self.assertEqual(res["incoming_rewrite_target"], "_archive/notes/move-test-target.md")
+        self.assertTrue(res["rewrite_incoming"])
+
+        src = self.store.read("move-test-source.md")
+        self.assertIn("[Move-test target](_archive/notes/move-test-target.md)", src["body"])
+        self.assertEqual([l["target"] for l in src["links"]], ["_archive/notes/move-test-target.md"])
+
+        report = self.store.audit()
+        self.assertEqual(report["broken_links"], [])
+        self.assertEqual(
+            report["stale_links_to_archive"],
+            [
+                {
+                    "source": "move-test-source.md",
+                    "target": "_archive/notes/move-test-target.md",
+                    "archived_path": "_archive/notes/move-test-target.md",
+                }
+            ],
+        )
+
+    def test_archive_without_rewrite_reports_incoming_and_marks_stale_not_broken(self) -> None:
+        self.store.write("agent-a", title="Target", content="Target body.", scope="notes")
+        self.store.write(
+            "agent-a",
+            title="Caller",
+            content="See [Target](../notes/target.md).",
+            scope="app",
+        )
+        self.store.write("agent-a", title="Typo Doc", content="See [Ghost](ghost.md).")
+
+        res = self.store.delete(
+            "agent-a", rel_path="notes/target.md", mode="archive", rewrite_incoming=False
+        )
+        self.assertEqual(res["incoming_links"], ["app/caller.md"])
+        self.assertEqual(res["incoming_files_updated"], [])
+        self.assertIsNone(res["incoming_rewrite_target"])
+        self.assertFalse(res["rewrite_incoming"])
+        # Links are left untouched when rewrite_incoming=False
+        self.assertIn("[Target](../notes/target.md)", self.store.read("app/caller.md")["body"])
+
+        report = self.store.audit()
+        # Genuine typo stays in broken_links; archived-target links move to stale_links_to_archive
+        self.assertEqual(report["broken_links"], [{"source": "typo-doc.md", "target": "ghost.md"}])
+        self.assertEqual(
+            report["stale_links_to_archive"],
+            [
+                {
+                    "source": "app/caller.md",
+                    "target": "notes/target.md",
+                    "archived_path": "_archive/notes/target.md",
+                }
+            ],
+        )
+
+    def test_hard_delete_reports_incoming_links_without_rewriting(self) -> None:
+        self.store.write("agent-a", title="Target", content="Target body.", scope="notes")
+        self.store.write(
+            "agent-a",
+            title="Caller",
+            content="See [Target](../notes/target.md).",
+            scope="app",
+        )
+        res = self.store.delete("agent-a", rel_path="notes/target.md", mode="delete")
+        self.assertIsNone(res["archived_to"])
+        self.assertEqual(res["incoming_links"], ["app/caller.md"])
+        self.assertEqual(res["incoming_files_updated"], [])
+        self.assertIsNone(res["incoming_rewrite_target"])
+        self.assertIn("[Target](../notes/target.md)", self.store.read("app/caller.md")["body"])
 
     def test_move_rewrites_incoming_and_outgoing_links_skips_code(self) -> None:
         self.store.write("agent-a", title="Target", content="Shared target.", scope="shared")

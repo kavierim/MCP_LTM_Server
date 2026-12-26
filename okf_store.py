@@ -61,6 +61,7 @@ _MD_LINK_RE = re.compile(
 )
 _DEST_SPLIT_RE = re.compile(r'^\s*(<[^>]+>|[^\s]+)(.*)$')
 _FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
+_LOG_DATE_HEADING_RE = re.compile(r"(?m)^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$")
 
 
 class OKFError(Exception):
@@ -586,23 +587,67 @@ class OKFStore:
         return entries
 
     def _append_log(self, agent_name: str, action: str, summary: str) -> None:
+        """Append an entry to ``log.md`` under its ISO date heading (OKF v0.3 §9).
+
+        ``log.md`` carries no frontmatter; entries sit under ``## YYYY-MM-DD``
+        headings with newest dates first.  Legacy files are appended to in place.
+        """
         log_path = self._safe_abs("log.md")
         ts = _utc_now_iso()
-        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip() + "\n"
-        if log_path.is_file():
-            existing = self._read_text_limited(log_path)
-            if existing and not existing.endswith("\n"):
-                existing += "\n"
-            _atomic_write_text(log_path, existing + entry)
+        today = ts[:10]
+        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip()
+        if not log_path.is_file():
+            _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
+            return
+
+        existing = self._read_text_limited(log_path)
+        headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
+        today_heading = next((m for m in headings if m.group(1) == today), None)
+        if today_heading is not None:
+            tail = existing[today_heading.end():]
+            next_heading = re.search(r"(?m)^#{1,2}[ \t]", tail)
+            if next_heading is None:
+                section_body, rest = tail, ""
+            else:
+                section_body = tail[:next_heading.start()]
+                rest = tail[next_heading.start():]
+            body = section_body.strip("\n")
+            section = f"## {today}\n\n"
+            if body:
+                section += body + "\n"
+            section += entry + "\n"
+            updated = existing[:today_heading.start()] + section
+            if rest:
+                updated += "\n" + rest
+            _atomic_write_text(log_path, updated)
+            return
+
+        # New date heading: keep dates descending (newest first). Without any
+        # existing date heading, insert right below the H1 title.
+        if headings:
+            older = [m for m in headings if m.group(1) < today]
+            if older:
+                before = existing[:older[0].start()].rstrip("\n") + "\n\n"
+                after = existing[older[0].start():]
+            else:
+                before = existing.rstrip("\n") + "\n\n"
+                after = ""
         else:
-            header = (
-                "---\n"
-                f'okf_version: "{OKF_VERSION}"\n'
-                f"title: {self.bundle.name} Change Log\n"
-                "---\n\n"
-                "# Change Log\n\n"
-            )
-            _atomic_write_text(log_path, header + entry)
+            pos = 0
+            fm = _FRONTMATTER_RE.match(existing)
+            if fm:
+                pos = fm.end()
+            h1 = re.search(r"(?m)^#[ \t]+[^\n]*(?:\n|$)", existing[pos:])
+            if h1:
+                pos += h1.end()
+            before = existing[:pos].rstrip("\n")
+            if before:
+                before += "\n\n"
+            after = existing[pos:].lstrip("\n")
+        updated = before + f"## {today}\n\n{entry}\n"
+        if after:
+            updated += "\n" + after
+        _atomic_write_text(log_path, updated)
 
     def _render_dir_index_block(self, scope_rel: str) -> str:
         """Render the auto-managed index block for a given scope ('' = bundle root)."""
@@ -998,17 +1043,34 @@ class OKFStore:
         return paginate_search_hits(hits, limit=limit, offset=offset)
 
     def read_log(self, limit: int = 20) -> List[str]:
+        """Return log entries newest first, across bullet styles and date headings."""
         clamped = max(1, min(int(limit), 100))
         log_path = self._safe_abs("log.md")
         if not log_path.is_file():
             return []
         raw = self._read_text_limited(log_path)
-        entries = [
-            line.strip()
-            for line in raw.splitlines()
-            if line.strip().startswith(("- ", "* ", "+ "))
-        ]
-        return list(reversed(entries[-clamped:]))
+        body, _ = _strip_frontmatter(raw)
+        entries: List[Tuple[str, int, str]] = []
+        current_date = ""
+        seq = 0
+        for line in body.splitlines():
+            stripped = line.strip()
+            date_heading = re.match(r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped)
+            if date_heading:
+                current_date = date_heading.group(1)
+                continue
+            if re.match(r"^#{1,2}[ \t]", stripped):
+                current_date = ""
+                continue
+            if stripped.startswith(("- ", "* ", "+ ")):
+                ts_match = re.match(
+                    r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", stripped
+                )
+                sort_key = ts_match.group(1) if ts_match else current_date
+                seq += 1
+                entries.append((sort_key, seq, stripped))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _k, _s, entry in reversed(entries[-clamped:])]
 
     def audit(self, older_than_days: Optional[int] = None) -> Dict[str, Any]:
         docs = self._iter_docs(include_archived=False)
@@ -1022,7 +1084,37 @@ class OKFStore:
                         rel = (Path(dirpath) / fname).relative_to(self.root).as_posix()
                         existing_lower[rel.lower()] = rel
 
+        # Archived documents: used to tell stale post-archive links apart from genuine typos.
+        archived_lower: Dict[str, str] = {}
+        archive_root = self.root / ARCHIVE_DIR
+        if archive_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(archive_root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                for fname in filenames:
+                    if fname.startswith(".") or not fname.lower().endswith(".md"):
+                        continue
+                    full = Path(dirpath) / fname
+                    try:
+                        _assert_inside_root(self.root, full)
+                    except OKFSecurityError:
+                        continue
+                    rel = full.relative_to(self.root).as_posix()
+                    archived_lower[rel.lower()] = rel
+
+        def _classify_link(res: str) -> Tuple[str, str]:
+            """Return ('active'|'stale'|'broken', archived_path) for a resolved bundle-relative link."""
+            low = res.lower()
+            if low in existing_lower:
+                return "active", res
+            if low in archived_lower:
+                return "stale", archived_lower[low]
+            archived_candidate = f"{ARCHIVE_DIR}/{res}"
+            if archived_candidate.lower() in archived_lower:
+                return "stale", archived_lower[archived_candidate.lower()]
+            return "broken", res
+
         broken_links: List[Dict[str, str]] = []
+        stale_links: List[Dict[str, str]] = []
         incoming: Dict[str, int] = {rel.lower(): 0 for rel, _ in docs}
         frontmatter_issues: List[Dict[str, str]] = []
         title_map: Dict[str, List[str]] = {}
@@ -1053,10 +1145,58 @@ class OKFStore:
                         )
                     for _lt, raw_t in iter_markdown_links(txt):
                         res = _resolve_md_link(idx_rel, raw_t)
-                        if res and res.lower() in incoming:
-                            incoming[res.lower()] += 1
-                        elif res and res.lower() not in existing_lower:
+                        if not res:
+                            continue
+                        kind, archived_path = _classify_link(res)
+                        if kind == "active":
+                            if res.lower() in incoming:
+                                incoming[res.lower()] += 1
+                        elif kind == "stale":
+                            stale_links.append(
+                                {"source": idx_rel, "target": res, "archived_path": archived_path}
+                            )
+                        else:
                             broken_links.append({"source": idx_rel, "target": res})
+
+        # OKF v0.3 §9: log.md has no frontmatter and entries sit under ISO date headings.
+        log_path = self.root / "log.md"
+        if log_path.is_file():
+            try:
+                log_txt = self._read_text_limited(log_path)
+            except OKFError:
+                log_txt = ""
+            log_body, log_had_fm = _strip_frontmatter(log_txt)
+            if log_had_fm:
+                frontmatter_issues.append(
+                    {
+                        "path": "log.md",
+                        "issue": "log_has_frontmatter",
+                        "severity": "warning",
+                        "detail": "log.md must have no frontmatter (OKF v0.3 §9).",
+                    }
+                )
+            in_date_section = False
+            outside_entries = 0
+            for line in log_body.splitlines():
+                stripped = line.strip()
+                heading = re.match(r"^#{1,2}[ \t]+(.*)$", stripped)
+                if heading:
+                    in_date_section = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", heading.group(1).strip()))
+                    continue
+                if stripped.startswith(("- ", "* ", "+ ")) and not in_date_section:
+                    outside_entries += 1
+            if outside_entries:
+                frontmatter_issues.append(
+                    {
+                        "path": "log.md",
+                        "issue": "log_entries_outside_date_heading",
+                        "severity": "warning",
+                        "detail": (
+                            f"{outside_entries} log entr{'y is' if outside_entries == 1 else 'ies are'} "
+                            "not under an ISO date (## YYYY-MM-DD) heading."
+                        ),
+                    }
+                )
 
         for rel, full in docs:
             try:
@@ -1093,9 +1233,14 @@ class OKFStore:
                 res = _resolve_md_link(rel, raw_t)
                 if res is None:
                     continue
-                if res.lower() in existing_lower:
+                kind, archived_path = _classify_link(res)
+                if kind == "active":
                     if res.lower() in incoming:
                         incoming[res.lower()] += 1
+                elif kind == "stale":
+                    stale_links.append(
+                        {"source": rel, "target": res, "archived_path": archived_path}
+                    )
                 else:
                     broken_links.append({"source": rel, "target": res})
 
@@ -1118,6 +1263,7 @@ class OKFStore:
             "bundle": self.bundle.name,
             "document_count": len(docs),
             "broken_links": broken_links,
+            "stale_links_to_archive": stale_links,
             "orphans": orphans,
             "frontmatter_issues": frontmatter_issues,
             "duplicate_titles": duplicates,
@@ -1395,8 +1541,21 @@ class OKFStore:
         mode: str = "archive",
         reason: Optional[str] = None,
         replace_links_with: Optional[str] = None,
+        rewrite_incoming: bool = True,
         prune_empty: bool = True,
     ) -> Dict[str, Any]:
+        """
+        Archive (default) or permanently delete a document.
+
+        Incoming relative Markdown links from live documents are always detected and reported
+        in ``incoming_links``. With ``mode="archive"`` and ``rewrite_incoming=True`` (the
+        default) those links are rewritten to point at the archived copy under ``_archive/``,
+        which keeps ``okf_audit`` free of broken links (the links show up as
+        ``stale_links_to_archive`` instead). ``replace_links_with`` takes precedence and
+        redirects incoming links to that live document instead; links are also reported in
+        ``incoming_files_updated`` when they were actually rewritten. With
+        ``rewrite_incoming=False`` nothing is rewritten, only reported.
+        """
         if mode not in ("archive", "delete"):
             raise OKFError("Invalid mode: expected 'archive' or 'delete'.")
         norm_path = normalize_rel_path(rel_path)
@@ -1422,15 +1581,39 @@ class OKFStore:
                         f"replace_links_with target '{redirect_rel}' does not exist."
                     )
 
-            # Precompute link rewrites before deleting/archiving.
+            archive_rel: Optional[str] = None
+            archive_abs: Optional[Path] = None
+            if mode == "archive":
+                archive_rel = f"{ARCHIVE_DIR}/{norm_path}"
+                archive_abs = self._safe_abs(archive_rel)
+                if archive_abs.exists():
+                    ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    stem, ext = posixpath.splitext(norm_path)
+                    archive_rel = f"{ARCHIVE_DIR}/{stem}-{ts_suffix}{ext}"
+                    archive_abs = self._safe_abs(archive_rel)
+
+            # Effective target for incoming link rewrites: an explicit redirect wins, otherwise
+            # archive mode points live links at the archived copy (unless rewrite_incoming=False).
+            rewrite_target: Optional[str] = redirect_rel
+            if rewrite_target is None and mode == "archive" and rewrite_incoming:
+                rewrite_target = archive_rel
+
+            # Precompute ALL link detection/rewrites in memory before mutating disk.
+            incoming_links: List[str] = []
             pending_updates: List[Tuple[Path, str, str]] = []
-            if redirect_rel is not None:
-                for other_rel, other_abs in self._iter_docs(include_archived=False):
-                    if other_rel.lower() == norm_path.lower():
-                        continue
-                    other_text = self._read_text_limited(other_abs)
+            for other_rel, other_abs in self._iter_docs(include_archived=False):
+                if other_rel.lower() == norm_path.lower():
+                    continue
+                other_text = self._read_text_limited(other_abs)
+                links_target = any(
+                    (_resolve_md_link(other_rel, raw_t) or "").lower() == norm_path.lower()
+                    for _lt, raw_t in iter_markdown_links(other_text)
+                )
+                if links_target:
+                    incoming_links.append(other_rel)
+                if rewrite_target is not None:
                     updated, cnt = rewrite_markdown_links(
-                        other_text, other_rel, other_rel, {norm_path: redirect_rel}
+                        other_text, other_rel, other_rel, {norm_path: rewrite_target}
                     )
                     if cnt > 0:
                         self._check_write_size(updated)
@@ -1440,13 +1623,6 @@ class OKFStore:
             if mode == "archive":
                 raw = self._read_text_limited(abs_path)
                 parsed = parse_document(raw)
-                archive_rel = f"{ARCHIVE_DIR}/{norm_path}"
-                archive_abs = self._safe_abs(archive_rel)
-                if archive_abs.exists():
-                    ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                    stem, ext = posixpath.splitext(norm_path)
-                    archive_rel = f"{ARCHIVE_DIR}/{stem}-{ts_suffix}{ext}"
-                    archive_abs = self._safe_abs(archive_rel)
                 if not parsed.fm_error:
                     fm = dict(parsed.frontmatter)
                     now = _utc_now_iso()
@@ -1460,6 +1636,7 @@ class OKFStore:
                     archived_text = dump_document(fm, parsed.body)
                 else:
                     archived_text = raw
+                assert archive_abs is not None and archive_rel is not None
                 _atomic_write_text(archive_abs, archived_text)
                 abs_path.unlink()
                 archived_to = archive_rel
@@ -1491,7 +1668,10 @@ class OKFStore:
                 "path": norm_path,
                 "mode": mode,
                 "archived_to": archived_to,
+                "rewrite_incoming": bool(rewrite_incoming),
                 "links_redirected_to": redirect_rel,
+                "incoming_rewrite_target": rewrite_target,
+                "incoming_links": incoming_links,
                 "incoming_files_updated": updated_files,
                 "pruned_dirs": pruned_dirs,
             }

@@ -411,13 +411,18 @@ def okf_delete(
     mode: str = "archive",
     reason: Optional[str] = None,
     replace_links_with: Optional[str] = None,
+    rewrite_incoming: bool = True,
     prune_empty: bool = True,
 ) -> CallToolResult:
     """
     Archive (default, safe) or permanently delete a document in an 'rw' bundle.
     When archiving, the file is moved under '_archive/' with status='archived';
     'archived_at' and 'updated_at' are both set to the archive timestamp (and 'archived_reason' when given).
-    Optionally rewrite all incoming relative links to point to 'replace_links_with' (useful when merging notes).
+    Incoming relative links from live documents are always reported in 'incoming_links'.
+    By default (rewrite_incoming=True) archiving rewrites those links to the '_archive/...' path so
+    they keep working and okf_audit reports them under 'stale_links_to_archive' instead of broken_links;
+    set rewrite_incoming=False to leave them untouched. 'replace_links_with' takes precedence and
+    redirects incoming links to that live document instead (useful when merging notes).
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -427,6 +432,7 @@ def okf_delete(
             mode=mode,
             reason=reason,
             replace_links_with=replace_links_with,
+            rewrite_incoming=rewrite_incoming,
             prune_empty=prune_empty,
         )
         return _ok_result(result)
@@ -448,7 +454,8 @@ def okf_log(bundle: Optional[str] = None, limit: int = 20) -> CallToolResult:
 @mcp.tool()
 def okf_audit(bundle: Optional[str] = None, older_than_days: Optional[int] = None) -> CallToolResult:
     """
-    Inspect a bundle for maintenance opportunities: broken relative links, orphan notes,
+    Inspect a bundle for maintenance opportunities: broken relative links, stale links whose
+    target only exists under '_archive/' ('stale_links_to_archive'), orphan notes,
     missing/invalid frontmatter, duplicate titles, empty folders, and stale documents.
     """
     try:
