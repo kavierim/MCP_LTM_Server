@@ -436,6 +436,17 @@ agents:
                         return payload
         raise AssertionError(f"No JSON-RPC response in MCP response: {response.text!r}")
 
+    @staticmethod
+    def _tool_payload(result):
+        """Decode the JSON text content of a CallToolResult."""
+        return json.loads(result.content[0].text)
+
+    def _set_agent(self, server, name: str):
+        cfg = server.config_manager.get(force_reload=True)
+        agent_tok = server._agent_ctx.set(cfg.agents[name])
+        cfg_tok = server._config_ctx.set(cfg)
+        return agent_tok, cfg_tok
+
     def test_mcp_tools_enforce_bundle_acls_and_http_auth(self) -> None:
         import importlib
         from fastapi.testclient import TestClient
@@ -470,40 +481,125 @@ agents:
                 404,
             )
 
-            # Test Agent A context
-            cfg = server.config_manager.get(force_reload=True)
-            t_agent = server._agent_ctx.set(cfg.agents["agent-a"])
-            t_cfg = server._config_ctx.set(cfg)
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
             try:
-                bundles = json.loads(server.okf_bundles())
+                bundles_result = server.okf_bundles()
+                self.assertFalse(bundles_result.is_error)
+                bundles = self._tool_payload(bundles_result)
                 names = [b["name"] for b in bundles["bundles"]]
                 self.assertEqual(names, ["proj", "standards"])
                 self.assertNotIn("personal", names)
 
                 # Agent A cannot write to ro bundle or read ungranted bundle
-                self.assertTrue(
-                    server.okf_write(bundle="standards", title="Hack", content="No").startswith("Error:")
-                )
-                self.assertTrue(
-                    server.okf_browse(bundle="personal").startswith("Error:")
-                )
+                denied = server.okf_write(bundle="standards", title="Hack", content="No")
+                self.assertTrue(denied.is_error)
+                denied_payload = self._tool_payload(denied)
+                self.assertEqual(denied_payload["error"]["code"], "access_denied")
+                self.assertIn("Write denied", denied_payload["error"]["message"])
+                self.assertEqual(denied.structured_content, denied_payload)
+
+                hidden = server.okf_browse(bundle="personal")
+                self.assertTrue(hidden.is_error)
+                hidden_payload = self._tool_payload(hidden)
+                self.assertEqual(hidden_payload["error"]["code"], "not_found")
+                self.assertIn("not found or access denied", hidden_payload["error"]["message"])
+
+                unknown = server.okf_browse(bundle="nonexistent")
+                self.assertTrue(unknown.is_error)
+                self.assertEqual(self._tool_payload(unknown)["error"]["code"], "not_found")
 
                 # Agent A writes to proj and searches across all its accessible bundles
-                written = json.loads(server.okf_write(title="Proj Note", content="Crisp notes."))
+                written_result = server.okf_write(title="Proj Note", content="Crisp notes.")
+                self.assertFalse(written_result.is_error)
+                written = self._tool_payload(written_result)
                 self.assertEqual(written["bundle"], "proj")
-                search_all = json.loads(server.okf_search(query="crisp"))
+                search_all = self._tool_payload(server.okf_search(query="crisp"))
                 found_bundles = {r["bundle"] for r in search_all["results"]}
                 self.assertEqual(found_bundles, {"proj", "standards"})
 
                 # reindex defaults to dry_run=True and works on rw bundle only
-                self.assertTrue(
-                    server.okf_reindex(bundle="standards").startswith("Error:")
-                )
-                rx = json.loads(server.okf_reindex(bundle="proj"))
+                reindex_denied = server.okf_reindex(bundle="standards")
+                self.assertTrue(reindex_denied.is_error)
+                self.assertEqual(self._tool_payload(reindex_denied)["error"]["code"], "access_denied")
+                rx = self._tool_payload(server.okf_reindex(bundle="proj"))
                 self.assertTrue(rx["dry_run"])
             finally:
-                server._agent_ctx.reset(t_agent)
-                server._config_ctx.reset(t_cfg)
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+    def test_tool_errors_are_is_error_with_machine_readable_codes(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                # Access denied: writing to a read-only bundle
+                res = server.okf_write(bundle="standards", title="Hack", content="No")
+                self.assertTrue(res.is_error)
+                payload = self._tool_payload(res)
+                self.assertEqual(payload["error"]["code"], "access_denied")
+                self.assertEqual(res.structured_content, payload)
+
+                # Unknown / ungranted bundle -> not_found on okf_read
+                res = server.okf_read(bundle="personal", path="whatever.md")
+                self.assertTrue(res.is_error)
+                self.assertEqual(self._tool_payload(res)["error"]["code"], "not_found")
+
+                # Missing document in an accessible bundle -> not_found
+                res = server.okf_read(bundle="proj", path="missing/doc.md")
+                self.assertTrue(res.is_error)
+                payload = self._tool_payload(res)
+                self.assertEqual(payload["error"]["code"], "not_found")
+                self.assertIn("not found", payload["error"]["message"])
+
+                # Duplicate write without overwrite -> exists
+                first = server.okf_write(bundle="proj", title="Dup Note", content="One.")
+                self.assertFalse(first.is_error)
+                dup = server.okf_write(bundle="proj", title="Dup Note", content="Two.")
+                self.assertTrue(dup.is_error)
+                self.assertEqual(self._tool_payload(dup)["error"]["code"], "exists")
+
+                # Writing directly into reserved _archive path -> access_denied (security)
+                reserved = server.okf_write(bundle="proj", title="Bad", content="x", scope="_archive")
+                self.assertTrue(reserved.is_error)
+                self.assertEqual(self._tool_payload(reserved)["error"]["code"], "access_denied")
+
+                # Validation error: empty title
+                blank = server.okf_write(bundle="proj", title="   ", content="x", slug="blank-note")
+                self.assertTrue(blank.is_error)
+                self.assertEqual(self._tool_payload(blank)["error"]["code"], "validation")
+
+                # Move onto an existing destination -> conflict
+                server.okf_write(bundle="proj", title="Move Source", content="A.", scope="moves")
+                server.okf_write(bundle="proj", title="Move Target", content="B.", scope="moves")
+                moved = server.okf_move(
+                    bundle="proj",
+                    from_path="moves/move-source.md",
+                    to_path="moves/move-target.md",
+                )
+                self.assertTrue(moved.is_error)
+                self.assertEqual(self._tool_payload(moved)["error"]["code"], "conflict")
+
+                # Successful calls are not errors and still carry the JSON payload as text
+                ok = server.okf_log(bundle="proj")
+                self.assertFalse(ok.is_error)
+                self.assertIsNone(ok.structured_content)
+                self.assertIn("entries", self._tool_payload(ok))
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
 
 
     def test_streamable_http_initialize_and_tools_list(self) -> None:
@@ -631,6 +727,33 @@ agents:
                 self.assertEqual(
                     [b["name"] for b in payload["bundles"]],
                     ["personal", "standards"],
+                )
+
+                # ACL violations come back as MCP isError results over the wire
+                denied_resp = client.post(
+                    "/mcp",
+                    headers=session_b,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "okf_write",
+                            "arguments": {
+                                "bundle": "standards",
+                                "title": "Hack",
+                                "content": "No",
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(denied_resp.status_code, 200, denied_resp.text)
+                denied_result = self._parse_mcp_response(denied_resp)["result"]
+                self.assertTrue(denied_result["isError"])
+                err_payload = json.loads(denied_result["content"][0]["text"])
+                self.assertEqual(err_payload["error"]["code"], "access_denied")
+                self.assertEqual(
+                    denied_result["structuredContent"]["error"]["code"], "access_denied"
                 )
 
 

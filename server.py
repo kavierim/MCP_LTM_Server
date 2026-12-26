@@ -12,12 +12,16 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent
 
 from config import AgentProfile, BundleConfig, ConfigError, ConfigManager, ServerConfig
 from okf_store import (
     OKF_VERSION,
     RECOMMENDED_TYPES,
+    OKFConflictError,
     OKFError,
+    OKFNotFoundError,
+    OKFSecurityError,
     OKFStore,
 )
 
@@ -41,11 +45,23 @@ _config_ctx: contextvars.ContextVar[Optional[ServerConfig]] = contextvars.Contex
 )
 
 
+class _AccessDeniedError(OKFError):
+    """Raised when authentication is missing or a write is denied by ACL."""
+
+    code = "access_denied"
+
+
+class _BundleNotFoundError(OKFError):
+    """Raised when a bundle is unknown or not granted to this agent."""
+
+    code = "not_found"
+
+
 def _get_ctx() -> Tuple[AgentProfile, ServerConfig]:
     agent = _agent_ctx.get()
     cfg = _config_ctx.get()
     if agent is None or cfg is None:
-        raise OKFError("Authentication context missing.")
+        raise _AccessDeniedError("Authentication context missing.")
     return agent, cfg
 
 
@@ -71,9 +87,9 @@ def _resolve_bundle(
 
     access = agent.access_for(target)
     if access is None:
-        raise OKFError(f"Bundle '{target}' not found or access denied.")
+        raise _BundleNotFoundError(f"Bundle '{target}' not found or access denied.")
     if require_write and access != "rw":
-        raise OKFError(
+        raise _AccessDeniedError(
             f"Write denied: agent '{agent.name}' has read-only ('ro') access to bundle '{target}'."
         )
 
@@ -83,6 +99,43 @@ def _resolve_bundle(
 
 def _json(payload: object) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _ok_result(payload: object) -> CallToolResult:
+    """Wrap a successful JSON payload in a normal MCP tool result."""
+    return CallToolResult(content=[TextContent(type="text", text=_json(payload))])
+
+
+def _error_code(exc: OKFError) -> str:
+    """Map OKF domain/ACL errors to stable machine-readable codes."""
+    if isinstance(exc, _AccessDeniedError):
+        return exc.code
+    if isinstance(exc, _BundleNotFoundError):
+        return exc.code
+    if isinstance(exc, OKFSecurityError):
+        # Path traversal, bundle escape, or reserved-path misuse.
+        return "access_denied"
+    if isinstance(exc, OKFNotFoundError):
+        return "not_found"
+    if isinstance(exc, OKFConflictError):
+        # A move whose destination is already occupied is a state conflict;
+        # duplicate writes are reported as 'exists'.
+        if "Destination already exists" in str(exc):
+            return "conflict"
+        return "exists"
+    if isinstance(exc, OKFError):
+        return "validation"
+    return "other"
+
+
+def _error_result(exc: OKFError) -> CallToolResult:
+    """Return a tool error as an MCP isError result with a structured payload."""
+    payload = {"error": {"code": _error_code(exc), "message": str(exc)}}
+    return CallToolResult(
+        content=[TextContent(type="text", text=_json(payload))],
+        structured_content=payload,
+        is_error=True,
+    )
 
 
 # --- MCP Tools ---
@@ -138,7 +191,7 @@ mcp = MCPServer(
 
 
 @mcp.tool()
-def okf_bundles() -> str:
+def okf_bundles() -> CallToolResult:
     """List OKF bundles accessible to this agent with purpose and access mode ('ro' or 'rw')."""
     try:
         agent, cfg = _get_ctx()
@@ -151,22 +204,22 @@ def okf_bundles() -> str:
             }
             for name, mode in sorted(agent.bundles.items())
         ]
-        return _json({"agent": agent.name, "okf_version": OKF_VERSION, "bundles": items})
+        return _ok_result({"agent": agent.name, "okf_version": OKF_VERSION, "bundles": items})
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
-def okf_browse(bundle: Optional[str] = None, scope: str = "") -> str:
+def okf_browse(bundle: Optional[str] = None, scope: str = "") -> CallToolResult:
     """
     Read a bundle's index.md (root or subdirectory scope) and list folders/documents.
     Use this first to understand the structure of an OKF bundle before searching or writing.
     """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-        return _json(store.browse(scope))
+        return _ok_result(store.browse(scope))
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
@@ -178,7 +231,7 @@ def okf_search(
     tags: Optional[List[str]] = None,
     include_archived: bool = False,
     limit: int = 15,
-) -> str:
+) -> CallToolResult:
     """
     Search OKF documents across title, tags, description, path, and body.
     If 'bundle' is omitted, searches all bundles accessible to this agent.
@@ -196,7 +249,7 @@ def okf_search(
                 include_archived=include_archived,
                 limit=clamped_limit,
             )
-            return _json({"query": query, "count": len(results), "results": results})
+            return _ok_result({"query": query, "count": len(results), "results": results})
 
         all_hits = []
         for bname in sorted(agent.bundles):
@@ -213,19 +266,19 @@ def okf_search(
             )
         all_hits.sort(key=lambda item: (item["score"], item["updated_at"]), reverse=True)
         trimmed = all_hits[:clamped_limit]
-        return _json({"query": query, "count": len(trimmed), "results": trimmed})
+        return _ok_result({"query": query, "count": len(trimmed), "results": trimmed})
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
-def okf_read(bundle: str, path: str) -> str:
+def okf_read(bundle: str, path: str) -> CallToolResult:
     """Read a full OKF document (YAML frontmatter, Markdown body, and relative links)."""
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-        return _json(store.read(path))
+        return _ok_result(store.read(path))
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
@@ -241,7 +294,7 @@ def okf_write(
     resource: Optional[str] = None,
     slug: Optional[str] = None,
     overwrite: bool = False,
-) -> str:
+) -> CallToolResult:
     """
     Create a new OKF Markdown document (requires 'rw' access).
     Recommended doc_type values: concept, decision, preference, howto, reference, note, todo.
@@ -262,9 +315,9 @@ def okf_write(
             slug=slug,
             overwrite=overwrite,
         )
-        return _json(result)
+        return _ok_result(result)
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
@@ -279,7 +332,7 @@ def okf_update(
     tags: Optional[List[str]] = None,
     links: Optional[List[str]] = None,
     resource: Optional[str] = None,
-) -> str:
+) -> CallToolResult:
     """
     Update an existing OKF document (requires 'rw' access).
     mode='replace' replaces body; mode='append' inserts content before ## Related.
@@ -300,9 +353,9 @@ def okf_update(
             links=links,
             resource=resource,
         )
-        return _json(result)
+        return _ok_result(result)
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
@@ -311,7 +364,7 @@ def okf_move(
     to_path: str,
     bundle: Optional[str] = None,
     prune_empty: bool = True,
-) -> str:
+) -> CallToolResult:
     """
     Move or rename a document inside an 'rw' bundle.
     Automatically rewrites both incoming and outgoing relative Markdown links (skipping code blocks),
@@ -325,9 +378,9 @@ def okf_move(
             to_path=to_path,
             prune_empty=prune_empty,
         )
-        return _json(result)
+        return _ok_result(result)
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
@@ -338,7 +391,7 @@ def okf_delete(
     reason: Optional[str] = None,
     replace_links_with: Optional[str] = None,
     prune_empty: bool = True,
-) -> str:
+) -> CallToolResult:
     """
     Archive (default, safe) or permanently delete a document in an 'rw' bundle.
     When archiving, the file is moved under '_archive/' with status='archived'.
@@ -354,33 +407,33 @@ def okf_delete(
             replace_links_with=replace_links_with,
             prune_empty=prune_empty,
         )
-        return _json(result)
+        return _ok_result(result)
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
-def okf_log(bundle: Optional[str] = None, limit: int = 20) -> str:
+def okf_log(bundle: Optional[str] = None, limit: int = 20) -> CallToolResult:
     """Read the most recent entries from a bundle's log.md."""
     try:
         _agent, bcfg, store = _resolve_bundle(bundle, require_write=False)
         entries = store.read_log(limit=limit)
-        return _json({"bundle": bcfg.name, "count": len(entries), "entries": entries})
+        return _ok_result({"bundle": bcfg.name, "count": len(entries), "entries": entries})
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
-def okf_audit(bundle: Optional[str] = None, older_than_days: Optional[int] = None) -> str:
+def okf_audit(bundle: Optional[str] = None, older_than_days: Optional[int] = None) -> CallToolResult:
     """
     Inspect a bundle for maintenance opportunities: broken relative links, orphan notes,
     missing/invalid frontmatter, duplicate titles, empty folders, and stale documents.
     """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-        return _json(store.audit(older_than_days=older_than_days))
+        return _ok_result(store.audit(older_than_days=older_than_days))
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 @mcp.tool()
@@ -389,7 +442,7 @@ def okf_reindex(
     dry_run: bool = True,
     add_markers: bool = False,
     prune_empty: bool = True,
-) -> str:
+) -> CallToolResult:
     """
     Rebuild auto-managed index.md blocks and optionally prune empty subdirectories in an 'rw' bundle.
     Defaults to dry_run=True to preview changes safely. Existing manual index.md files without
@@ -397,7 +450,7 @@ def okf_reindex(
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
-        return _json(
+        return _ok_result(
             store.reindex(
                 agent.name,
                 dry_run=dry_run,
@@ -406,7 +459,7 @@ def okf_reindex(
             )
         )
     except OKFError as exc:
-        return f"Error: {exc}"
+        return _error_result(exc)
 
 
 # --- FastAPI & Auth Middleware ---
