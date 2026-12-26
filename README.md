@@ -36,10 +36,10 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | :--- | :---: | :--- |
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
 | `okf_browse` | `ro` | Read `index.md` and list folders/documents for a bundle scope |
-| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted) |
+| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted). Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
 | `okf_log` | `ro` | Read the latest entries from `log.md` |
-| `okf_audit` | `ro` | Report broken links, orphans, frontmatter issues, duplicate titles, empty dirs, stale docs |
+| `okf_audit` | `ro` | Report broken links, orphans, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
 | `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` |
 | `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys) |
 | `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs |
@@ -116,6 +116,7 @@ uv run python -m unittest discover -s test -v
 
 ## Notes
 
+- **Timestamps:** Documents written via MCP always carry `created_at`/`updated_at`. For legacy or hand-written documents without them, `okf_search` falls back to the file's `mtime` (and reports which via `updated_at_source`), `okf_update` backfills a missing `created_at` from the file's `mtime` rather than the call time, and `okf_delete(mode="archive")` backfills both timestamps from `mtime` before archiving. `okf_reindex` never rewrites document frontmatter — use `okf_audit` to find documents that still need timestamps.
 - **Rollback / Backup:** Keep your OKF bundle directories in Git for full version history and easy diffs/rollbacks.
 - **Legacy SQLite:** The previous SQLite-backed implementation has been replaced; `ltm_store.db` is ignored by Git and unused by the OKF server. The tracked `user_tokens.json` file is a leftover placeholder from the SQLite era and is not read by the server.
 - **License:** MIT (see [LICENSE](LICENSE)).
