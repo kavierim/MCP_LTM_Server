@@ -238,6 +238,82 @@ class TestOKFStore(unittest.TestCase):
         # Lines without a bullet must still be ignored
         self.assertTrue(all(not e.startswith("#") for e in entries))
 
+    def test_new_log_has_no_frontmatter_and_today_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="Log Note", content="Body.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertFalse(log_txt.startswith("---"))
+        self.assertTrue(log_txt.startswith("# Change Log\n\n## 2026-12-26\n"))
+        self.assertIn("- 2026-12-26T10:00:00Z [agent-a] WRITE global/log-note.md", log_txt)
+        report = self.store.audit()
+        self.assertEqual([i for i in report["frontmatter_issues"] if i["path"] == "log.md"], [])
+
+    def test_log_append_same_day_reuses_today_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="First Note", content="One.", scope="global")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T11:30:00Z"):
+            self.store.write("agent-b", title="Second Note", content="Two.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertEqual(log_txt.count("## 2026-12-26"), 1)
+        heading_idx = log_txt.index("## 2026-12-26")
+        first_idx = log_txt.index("[agent-a] WRITE")
+        second_idx = log_txt.index("[agent-b] WRITE")
+        self.assertLess(heading_idx, first_idx)
+        self.assertLess(first_idx, second_idx)
+        self.assertEqual(
+            self.store.read_log(limit=5),
+            [
+                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note",
+                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note",
+            ],
+        )
+
+    def test_log_append_later_date_prepends_new_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-25T09:00:00Z"):
+            self.store.write("agent-a", title="Old Note", content="Old.", scope="global")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="New Note", content="New.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("## 2026-12-25"))
+        self.assertLess(log_txt.index("## 2026-12-25"), log_txt.index("- 2026-12-25T09:00:00Z [agent-a] WRITE"))
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-26T09:00:00Z [agent-a] WRITE"))
+        entries = self.store.read_log(limit=10)
+        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note")
+        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note")
+
+    def test_log_append_on_legacy_flat_log_adds_today_heading(self) -> None:
+        self._write_log("- 2026-12-24T08:00:00Z [agent-a] WRITE global/legacy.md\n")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="Fresh Note", content="Fresh.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-24T08:00:00Z"))
+        self.assertIn("- 2026-12-26T09:00:00Z [agent-a] WRITE global/fresh-note.md", log_txt)
+        # read_log still reads both the legacy flat entry and the new heading entry
+        self.assertEqual(len(self.store.read_log(limit=10)), 2)
+
+    def test_audit_flags_log_with_frontmatter_and_flat_entries(self) -> None:
+        self._write_log("- 2026-12-26T08:00:00Z [agent-a] WRITE global/flat.md\n")
+        report = self.store.audit()
+        log_issues = [i for i in report["frontmatter_issues"] if i["path"] == "log.md"]
+        codes = {i["issue"] for i in log_issues}
+        self.assertIn("log_has_frontmatter", codes)
+        self.assertIn("log_entries_outside_date_heading", codes)
+        for issue in log_issues:
+            self.assertEqual(issue["severity"], "warning")
+            self.assertTrue(issue["detail"])
+        self.assertTrue(
+            {
+                "bundle",
+                "document_count",
+                "broken_links",
+                "orphans",
+                "frontmatter_issues",
+                "duplicate_titles",
+                "empty_dirs",
+                "stale_documents",
+            }.issubset(report.keys())
+        )
+
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
         self.store.write(
