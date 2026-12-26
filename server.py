@@ -23,6 +23,7 @@ from okf_store import (
     OKFNotFoundError,
     OKFSecurityError,
     OKFStore,
+    paginate_search_hits,
 )
 
 load_dotenv()
@@ -231,42 +232,62 @@ def okf_search(
     tags: Optional[List[str]] = None,
     include_archived: bool = False,
     limit: int = 15,
+    offset: int = 0,
+    fuzzy: bool = True,
 ) -> CallToolResult:
     """
     Search OKF documents across title, tags, description, path, and body.
     If 'bundle' is omitted, searches all bundles accessible to this agent.
+
+    Each query token matches by exact lowercase substring first. With
+    fuzzy=True (default) a token without an exact hit may also match a Finnish
+    inflected/stemmed word (shared 6-character prefix, tokens of >= 5 chars) or
+    a word within edit distance <= 2 (tokens of >= 7 chars); those hits have
+    clearly lower weights and always rank below exact matches (see 'match').
+    Pass fuzzy=False for exact-substring-only matching.
+
+    Results include 'score', 'match' ('exact'|'fuzzy'), 'count', 'total',
+    'offset', 'limit', 'has_more' and 'next_offset'. 'limit' is clamped to
+    1..50; page through more hits with offset=next_offset while has_more=True.
     """
     try:
         agent, cfg = _get_ctx()
         clamped_limit = max(1, min(int(limit), 50))
+        start = max(0, int(offset))
         if bundle and bundle.strip():
             _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-            results = store.search(
+            all_hits = store.search_all(
                 query,
                 scope=scope,
                 doc_type=doc_type,
                 tags=tags,
                 include_archived=include_archived,
-                limit=clamped_limit,
+                fuzzy=fuzzy,
             )
-            return _ok_result({"query": query, "count": len(results), "results": results})
-
-        all_hits = []
-        for bname in sorted(agent.bundles):
-            store = OKFStore(cfg.bundles[bname], max_file_bytes=cfg.max_file_bytes)
-            all_hits.extend(
-                store.search(
-                    query,
-                    scope=scope,
-                    doc_type=doc_type,
-                    tags=tags,
-                    include_archived=include_archived,
-                    limit=clamped_limit,
+        else:
+            all_hits = []
+            for bname in sorted(agent.bundles):
+                store = OKFStore(cfg.bundles[bname], max_file_bytes=cfg.max_file_bytes)
+                all_hits.extend(
+                    store.search_all(
+                        query,
+                        scope=scope,
+                        doc_type=doc_type,
+                        tags=tags,
+                        include_archived=include_archived,
+                        fuzzy=fuzzy,
+                    )
                 )
+            all_hits.sort(
+                key=lambda item: (
+                    item.get("match") == "exact",
+                    item["score"],
+                    item["updated_at"],
+                ),
+                reverse=True,
             )
-        all_hits.sort(key=lambda item: (item["score"], item["updated_at"]), reverse=True)
-        trimmed = all_hits[:clamped_limit]
-        return _ok_result({"query": query, "count": len(trimmed), "results": trimmed})
+        page = paginate_search_hits(all_hits, limit=clamped_limit, offset=start)
+        return _ok_result({"query": query, **page})
     except OKFError as exc:
         return _error_result(exc)
 

@@ -36,7 +36,7 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | :--- | :---: | :--- |
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
 | `okf_browse` | `ro` | Read `index.md` and list folders/documents for a bundle scope |
-| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted). Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
+| `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination. Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document |
 | `okf_log` | `ro` | Read the latest entries from `log.md` |
 | `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
@@ -54,6 +54,13 @@ Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `re
 - The default `rewrite_incoming=True` rewrites those relative links to the archived copy (`../_archive/<path>`), so they keep resolving and `okf_audit` stays free of `broken_links`; the rewritten files are listed in `incoming_files_updated`. Pass `rewrite_incoming=False` to leave the links untouched (they are still reported in `incoming_links`).
 - `replace_links_with="global/new-doc.md"` takes precedence over `rewrite_incoming` and points incoming links at that live document instead (useful when merging notes).
 - `okf_audit` classifies any link whose target only exists under `_archive/` — either rewritten to `_archive/...` or still pointing at the old active path — in `stale_links_to_archive` (`source`, `target`, `archived_path`) rather than `broken_links`, so post-archive links are distinguishable from genuine typos.
+
+### Search (`okf_search`)
+
+Each query token must match (AND); matching is per field with exact substring hits first (weights: title 8, tags 6, description 4, path 3, body 2).
+
+- **Finnish inflection / typos (`fuzzy=True`, default):** a token with *no* exact hit may still match when a document word starts with the token's first 6 characters (e.g. `työkaluja` → `Työkalut`, tokens of ≥ 5 chars) or when a word is within Levenshtein distance ≤ 2 (tokens of ≥ 7 chars). Fuzzy hits use clearly lower weights (4/3/2/1/1) and are flagged with `"match": "fuzzy"`; documents that matched every token exactly always rank first and keep their previous scores. Pass `fuzzy=False` for exact-substring-only matching.
+- **Pagination:** `limit` is clamped to 1..50. The response carries `count`, `total`, `offset`, `limit`, `has_more` and `next_offset`; call again with `offset=<next_offset>` while `has_more` is true to reach results past 50.
 
 ## Setup
 

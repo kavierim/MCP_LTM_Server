@@ -902,6 +902,189 @@ class TestOKFStore(unittest.TestCase):
         self.assertRegex(fm["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
         self.assertNotEqual(fm["updated_at"], fm["created_at"])
 
+    def test_search_finnish_inflection_prefix_match(self) -> None:
+        res = self.store.write(
+            "agent-a",
+            title="Welcome to OKF Memory",
+            content=("Täyte " * 30) + "Työkalut: `okf_bundles`, `okf_browse`, `okf_search`.",
+            doc_type="reference",
+            tags=["opas"],
+            description="Pikaopas",
+        )
+        self.assertEqual(res["path"], "welcome-to-okf-memory.md")
+
+        exact = self.store.search("työkalu")
+        inflected = self.store.search("työkaluja")
+        self.assertEqual(len(exact), 1)
+        self.assertEqual(len(inflected), 1)
+        self.assertEqual(exact[0]["path"], inflected[0]["path"])
+        self.assertEqual(exact[0]["match"], "exact")
+        self.assertEqual(inflected[0]["match"], "fuzzy")
+        # Exact body-only hit keeps the original weight (2); the prefix-stem hit is lower (1).
+        self.assertEqual(exact[0]["score"], 2)
+        self.assertEqual(inflected[0]["score"], 1)
+        self.assertGreater(exact[0]["score"], inflected[0]["score"])
+        # The fuzzy snippet is anchored on the shared stem, not on the start of the body.
+        self.assertIn("Työkalut", inflected[0]["snippet"])
+        self.assertNotIn("Welcome", inflected[0]["snippet"])
+        # fuzzy=False restores the original exact-substring-only matching.
+        self.assertEqual(self.store.search("työkaluja", fuzzy=False), [])
+        self.assertEqual(len(self.store.search("työkalu", fuzzy=False)), 1)
+
+    def test_search_exact_ranks_above_fuzzy_for_same_query(self) -> None:
+        # Title-only prefix hit: score 4 (title) + 1 (body heading) = 5, match "fuzzy"
+        self.store.write("agent-a", title="Työkalut", content="Lista.", slug="fuzzy-title")
+        # Literal inflected form in the body: score 2, match "exact"
+        self.store.write(
+            "agent-a",
+            title="Muistilista",
+            content="Näitä työkaluja tarvitaan päivittäin.",
+            slug="exact-body",
+        )
+        hits = self.store.search("työkaluja")
+        self.assertEqual([h["path"] for h in hits], ["exact-body.md", "fuzzy-title.md"])
+        self.assertEqual(hits[0]["match"], "exact")
+        self.assertEqual(hits[1]["match"], "fuzzy")
+        self.assertEqual(hits[0]["score"], 2)
+        self.assertEqual(hits[1]["score"], 5)
+        # Even though the fuzzy hit has the higher raw score, exact matches rank first.
+
+    def test_search_fuzzy_typo_edit_distance(self) -> None:
+        self.store.write(
+            "agent-a",
+            title="Komennot",
+            content="Työkalut: okf_search ja muut.",
+            slug="komennot",
+        )
+        # Edit inside the 6-char stem: not a prefix hit, but edit distance 1.
+        hits = self.store.search("työkelut")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["path"], "komennot.md")
+        self.assertEqual(hits[0]["match"], "fuzzy")
+        self.assertEqual(self.store.search("työkelut", fuzzy=False), [])
+        # Tokens of 6 chars or fewer never use edit-distance matching.
+        self.assertEqual(self.store.search("työkel"), [])
+
+    def test_search_mixed_exact_and_inflected_tokens(self) -> None:
+        self.store.write(
+            "agent-a",
+            title="Postilaatikko",
+            content="Sähköpostin arkistointi toimii automaattisesti.",
+            slug="arkisto",
+        )
+        self.assertEqual(len(self.store.search("arkistointi")), 1)
+        self.assertEqual(len(self.store.search("arkistoinnissa")), 1)
+        mixed = self.store.search("arkistoinnissa postilaatikko")
+        self.assertEqual(len(mixed), 1)
+        self.assertEqual(mixed[0]["path"], "arkisto.md")
+        self.assertEqual(mixed[0]["match"], "fuzzy")  # one token needed the stem match
+        # AND semantics are kept: an unmatched token still drops the document.
+        self.assertEqual(self.store.search("arkistoinnissa olematon"), [])
+
+    def test_search_filters_and_exact_results_unchanged(self) -> None:
+        self.store.write(
+            "agent-a",
+            title="OKF Memory perusteet",
+            content="okf_search ja okf_read.",
+            doc_type="concept",
+            tags=["okf"],
+            scope="perusteet",
+            slug="okf-perusteet",
+        )
+        self.store.write(
+            "agent-a",
+            title="OKF auditointi",
+            content="okf_audit työkalu.",
+            doc_type="howto",
+            tags=["okf", "audit"],
+            scope="perusteet",
+            slug="okf-audit",
+        )
+        self.store.write(
+            "agent-a",
+            title="OKF muistiinpano",
+            content="okf_search vinkki.",
+            doc_type="note",
+            tags=["muistio"],
+            scope="muut",
+            slug="okf-muistiinpano",
+        )
+
+        all_hits = self.store.search("okf")
+        self.assertEqual(len(all_hits), 3)
+        self.assertTrue(all(h["match"] == "exact" for h in all_hits))
+        by_path = {h["path"]: h for h in all_hits}
+        # Exact weights are unchanged: title 8 + tags 6 + path 3 + body 2.
+        self.assertEqual(by_path["perusteet/okf-audit.md"]["score"], 8 + 6 + 3 + 2)
+        self.assertEqual(by_path["muut/okf-muistiinpano.md"]["score"], 8 + 3 + 2)
+
+        self.assertEqual(
+            [h["path"] for h in self.store.search("okf", doc_type="howto")],
+            ["perusteet/okf-audit.md"],
+        )
+        self.assertEqual(
+            {h["path"] for h in self.store.search("okf", tags=["okf"])},
+            {"perusteet/okf-perusteet.md", "perusteet/okf-audit.md"},
+        )
+        self.assertEqual(
+            [h["path"] for h in self.store.search("okf", scope="muut")],
+            ["muut/okf-muistiinpano.md"],
+        )
+        # An empty query still lists everything (unchanged behaviour).
+        self.assertEqual(len(self.store.search("")), 3)
+
+    def test_search_offset_pagination(self) -> None:
+        for i in range(7):
+            self.store.write(
+                "agent-a",
+                title=f"Muistiinpano {i}",
+                content=f"Yhteinen aihe: sivutus testi numero {i}.",
+                scope="sivut",
+                slug=f"note-{i}",
+            )
+
+        page1 = self.store.search_page("yhteinen", limit=3)
+        self.assertEqual(page1["count"], 3)
+        self.assertEqual(page1["total"], 7)
+        self.assertEqual(page1["offset"], 0)
+        self.assertEqual(page1["limit"], 3)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["next_offset"], 3)
+
+        page2 = self.store.search_page("yhteinen", limit=3, offset=page1["next_offset"])
+        self.assertEqual(page2["count"], 3)
+        self.assertEqual(page2["offset"], 3)
+        self.assertTrue(page2["has_more"])
+        self.assertEqual(page2["next_offset"], 6)
+
+        page3 = self.store.search_page("yhteinen", limit=3, offset=page2["next_offset"])
+        self.assertEqual(page3["count"], 1)
+        self.assertFalse(page3["has_more"])
+        self.assertIsNone(page3["next_offset"])
+
+        seen = [h["path"] for p in (page1, page2, page3) for h in p["results"]]
+        self.assertEqual(len(seen), 7)
+        self.assertEqual(len(set(seen)), 7)
+        self.assertEqual(seen, [h["path"] for h in self.store.search("yhteinen", limit=50)])
+
+        # offset beyond the end yields an empty page instead of an error
+        beyond = self.store.search_page("yhteinen", limit=5, offset=100)
+        self.assertEqual(beyond["count"], 0)
+        self.assertEqual(beyond["total"], 7)
+        self.assertFalse(beyond["has_more"])
+        self.assertIsNone(beyond["next_offset"])
+
+        # limit keeps its 1..50 clamp and a negative offset is treated as 0
+        clamped = self.store.search_page("yhteinen", limit=999)
+        self.assertEqual(clamped["limit"], 50)
+        self.assertEqual(clamped["count"], 7)
+        self.assertFalse(clamped["has_more"])
+        self.assertEqual(self.store.search_page("yhteinen", offset=-5)["offset"], 0)
+        self.assertEqual(
+            [h["path"] for h in self.store.search("yhteinen", limit=2, offset=6)],
+            [seen[6]],
+        )
+
 
 class TestServerACLIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -1156,6 +1339,111 @@ agents:
                     server.okf_audit(bundle="standards", strict_frontmatter=False)
                 )
                 self.assertEqual(legacy["frontmatter_issues"], [])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+    def test_okf_search_fuzzy_inflection_and_offset_pagination(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                for i in range(4):
+                    written = server.okf_write(
+                        bundle="proj",
+                        title=f"Sivutusohje {i}",
+                        content=f"Yhteinen ohje: työkalut numero {i}.",
+                        scope="sivutus",
+                        slug=f"sivutus-{i}",
+                    )
+                    self.assertFalse(written.is_error)
+
+                # Inflected query finds the same documents via the shared stem.
+                exact = self._tool_payload(server.okf_search(query="työkalu", bundle="proj"))
+                inflected = self._tool_payload(server.okf_search(query="työkaluja", bundle="proj"))
+                self.assertEqual(exact["total"], 4)
+                self.assertEqual(inflected["total"], 4)
+                self.assertEqual(
+                    {r["path"] for r in inflected["results"]},
+                    {r["path"] for r in exact["results"]},
+                )
+                self.assertTrue(all(r["match"] == "fuzzy" for r in inflected["results"]))
+                self.assertGreater(
+                    min(r["score"] for r in exact["results"]),
+                    max(r["score"] for r in inflected["results"]),
+                )
+                self.assertEqual(inflected["count"], 4)
+                self.assertFalse(inflected["has_more"])
+                self.assertIsNone(inflected["next_offset"])
+
+                # fuzzy=False restores exact-substring-only behaviour.
+                strict = self._tool_payload(
+                    server.okf_search(query="työkaluja", bundle="proj", fuzzy=False)
+                )
+                self.assertEqual(strict["total"], 0)
+                self.assertEqual(strict["results"], [])
+
+                # offset/has_more/next_offset page through the ranked hits.
+                first = self._tool_payload(
+                    server.okf_search(query="työkalu", bundle="proj", limit=2)
+                )
+                self.assertEqual(first["count"], 2)
+                self.assertEqual(first["total"], 4)
+                self.assertEqual(first["offset"], 0)
+                self.assertTrue(first["has_more"])
+                self.assertEqual(first["next_offset"], 2)
+                second = self._tool_payload(
+                    server.okf_search(
+                        query="työkalu",
+                        bundle="proj",
+                        limit=2,
+                        offset=first["next_offset"],
+                    )
+                )
+                self.assertEqual(second["offset"], 2)
+                self.assertEqual(second["count"], 2)
+                self.assertFalse(second["has_more"])
+                self.assertIsNone(second["next_offset"])
+                paths = [r["path"] for r in first["results"] + second["results"]]
+                self.assertEqual(set(paths), {f"sivutus/sivutus-{i}.md" for i in range(4)})
+
+                # Multi-bundle search (bundle omitted) paginates the merged ranking.
+                merged_first = self._tool_payload(server.okf_search(query="työkalu", limit=3))
+                self.assertEqual(merged_first["total"], 4)
+                self.assertEqual(merged_first["count"], 3)
+                self.assertTrue(merged_first["has_more"])
+                self.assertEqual(merged_first["next_offset"], 3)
+                merged_second = self._tool_payload(
+                    server.okf_search(query="työkalu", limit=3, offset=merged_first["next_offset"])
+                )
+                self.assertEqual(merged_second["count"], 1)
+                self.assertFalse(merged_second["has_more"])
+                merged_paths = [
+                    r["path"] for r in merged_first["results"] + merged_second["results"]
+                ]
+                self.assertEqual(
+                    set(merged_paths), {f"sivutus/sivutus-{i}.md" for i in range(4)}
+                )
+
+                # limit keeps its 1..50 clamp.
+                clamped = self._tool_payload(
+                    server.okf_search(query="työkalu", bundle="proj", limit=999)
+                )
+                self.assertEqual(clamped["limit"], 50)
+                self.assertEqual(clamped["total"], 4)
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
