@@ -23,6 +23,7 @@ from okf_store import (
     OKFSecurityError,
     OKFStore,
     normalize_rel_path,
+    parse_document,
     rewrite_markdown_links,
     slugify,
 )
@@ -237,6 +238,82 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(self.store.read_log(limit=2), ["+ newest plus event", "* middle asterisk event"])
         # Lines without a bullet must still be ignored
         self.assertTrue(all(not e.startswith("#") for e in entries))
+
+    def test_new_log_has_no_frontmatter_and_today_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="Log Note", content="Body.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertFalse(log_txt.startswith("---"))
+        self.assertTrue(log_txt.startswith("# Change Log\n\n## 2026-12-26\n"))
+        self.assertIn("- 2026-12-26T10:00:00Z [agent-a] WRITE global/log-note.md", log_txt)
+        report = self.store.audit()
+        self.assertEqual([i for i in report["frontmatter_issues"] if i["path"] == "log.md"], [])
+
+    def test_log_append_same_day_reuses_today_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="First Note", content="One.", scope="global")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T11:30:00Z"):
+            self.store.write("agent-b", title="Second Note", content="Two.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertEqual(log_txt.count("## 2026-12-26"), 1)
+        heading_idx = log_txt.index("## 2026-12-26")
+        first_idx = log_txt.index("[agent-a] WRITE")
+        second_idx = log_txt.index("[agent-b] WRITE")
+        self.assertLess(heading_idx, first_idx)
+        self.assertLess(first_idx, second_idx)
+        self.assertEqual(
+            self.store.read_log(limit=5),
+            [
+                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note",
+                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note",
+            ],
+        )
+
+    def test_log_append_later_date_prepends_new_heading(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-25T09:00:00Z"):
+            self.store.write("agent-a", title="Old Note", content="Old.", scope="global")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="New Note", content="New.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("## 2026-12-25"))
+        self.assertLess(log_txt.index("## 2026-12-25"), log_txt.index("- 2026-12-25T09:00:00Z [agent-a] WRITE"))
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-26T09:00:00Z [agent-a] WRITE"))
+        entries = self.store.read_log(limit=10)
+        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note")
+        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note")
+
+    def test_log_append_on_legacy_flat_log_adds_today_heading(self) -> None:
+        self._write_log("- 2026-12-24T08:00:00Z [agent-a] WRITE global/legacy.md\n")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="Fresh Note", content="Fresh.", scope="global")
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-24T08:00:00Z"))
+        self.assertIn("- 2026-12-26T09:00:00Z [agent-a] WRITE global/fresh-note.md", log_txt)
+        # read_log still reads both the legacy flat entry and the new heading entry
+        self.assertEqual(len(self.store.read_log(limit=10)), 2)
+
+    def test_audit_flags_log_with_frontmatter_and_flat_entries(self) -> None:
+        self._write_log("- 2026-12-26T08:00:00Z [agent-a] WRITE global/flat.md\n")
+        report = self.store.audit()
+        log_issues = [i for i in report["frontmatter_issues"] if i["path"] == "log.md"]
+        codes = {i["issue"] for i in log_issues}
+        self.assertIn("log_has_frontmatter", codes)
+        self.assertIn("log_entries_outside_date_heading", codes)
+        for issue in log_issues:
+            self.assertEqual(issue["severity"], "warning")
+            self.assertTrue(issue["detail"])
+        self.assertTrue(
+            {
+                "bundle",
+                "document_count",
+                "broken_links",
+                "orphans",
+                "frontmatter_issues",
+                "duplicate_titles",
+                "empty_dirs",
+                "stale_documents",
+            }.issubset(report.keys())
+        )
 
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
@@ -817,6 +894,174 @@ class TestOKFStore(unittest.TestCase):
         with self.assertRaises(OKFSecurityError):
             self.store.delete("agent-a", rel_path="log.md")
 
+    def test_audit_reports_missing_timestamps_and_non_canonical_type(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        # Hand-written document with no frontmatter at all
+        (self.root / "welcome.md").write_text(
+            "# Tervetuloa\n\nHand-written body.\n", encoding="utf-8"
+        )
+        # Hand-written frontmatter without timestamps and with a capitalized type
+        (self.root / "generated.md").write_text(
+            "---\ntitle: Generated\ntype: Reference\n---\n\nGenerated body.\n",
+            encoding="utf-8",
+        )
+        # Frontmatter with only created_at -> only updated_at is missing
+        (self.root / "created-only.md").write_text(
+            "---\ntitle: Created Only\ntype: note\n"
+            "created_at: '2024-01-02T03:04:05Z'\n---\n\nCreated only body.\n",
+            encoding="utf-8",
+        )
+        # Document written through the MCP path: timestamps + canonical type
+        self.store.write("agent-a", title="MCP Note", content="Written via MCP.", scope="mcp")
+
+        report = self.store.audit()
+
+        welcome = [i for i in report["frontmatter_issues"] if i["path"] == "welcome.md"]
+        welcome_codes = [i["issue"] for i in welcome]
+        self.assertIn("Missing frontmatter field(s): title, type", welcome_codes)
+        self.assertIn("missing_created_at", welcome_codes)
+        self.assertIn("missing_updated_at", welcome_codes)
+        for issue in welcome:
+            if issue["issue"].startswith("missing_"):
+                self.assertEqual(issue["severity"], "warning")
+                self.assertTrue(issue["detail"])
+
+        generated = [i for i in report["frontmatter_issues"] if i["path"] == "generated.md"]
+        self.assertEqual(
+            sorted(i["issue"] for i in generated),
+            ["missing_created_at", "missing_updated_at", "non_canonical_doc_type"],
+        )
+        type_issue = [i for i in generated if i["issue"] == "non_canonical_doc_type"][0]
+        self.assertEqual(type_issue["severity"], "warning")
+        self.assertIn("'Reference'", type_issue["detail"])
+        self.assertIn("'reference'", type_issue["detail"])
+
+        created_only = [i for i in report["frontmatter_issues"] if i["path"] == "created-only.md"]
+        self.assertEqual([i["issue"] for i in created_only], ["missing_updated_at"])
+
+        # MCP-written documents stay clean (existing behaviour unchanged)
+        self.assertEqual(
+            [i for i in report["frontmatter_issues"] if i["path"] == "mcp/mcp-note.md"], []
+        )
+
+        # strict_frontmatter=False restores the legacy, timestamp-blind report
+        legacy = self.store.audit(strict_frontmatter=False)
+        legacy_codes = {
+            (i["path"], i["issue"]) for i in legacy["frontmatter_issues"]
+        }
+        self.assertEqual(
+            legacy_codes, {("welcome.md", "Missing frontmatter field(s): title, type")}
+        )
+        self.assertTrue(all("severity" not in i for i in legacy["frontmatter_issues"]))
+        # Other report sections keep their existing shape
+        self.assertEqual(
+            sorted(legacy.keys()),
+            [
+                "broken_links",
+                "bundle",
+                "document_count",
+                "duplicate_titles",
+                "empty_dirs",
+                "frontmatter_issues",
+                "index_missing_markers",
+                "index_stale",
+                "orphans",
+                "stale_documents",
+                "stale_links_to_archive",
+                "unindexed_documents",
+            ],
+        )
+
+    def test_search_updated_at_falls_back_to_mtime(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        legacy = self.root / "welcome.md"
+        legacy.write_text("# Tervetuloa\n\nKumiankka legacy body.\n", encoding="utf-8")
+        os.utime(legacy, (1700000000, 1700000000))  # 2023-11-14T22:13:20Z
+        (self.root / "created-only.md").write_text(
+            "---\ntitle: Created Only\ntype: note\n"
+            "created_at: '2024-01-02T03:04:05Z'\n---\n\nKumiankka created only.\n",
+            encoding="utf-8",
+        )
+        self.store.write("agent-a", title="MCP Note", content="Kumiankka via MCP.", scope="mcp")
+
+        hits = {h["path"]: h for h in self.store.search("kumiankka")}
+        self.assertEqual(set(hits), {"welcome.md", "created-only.md", "mcp/mcp-note.md"})
+
+        # Legacy doc without timestamps: falls back to file mtime, never ""
+        self.assertEqual(hits["welcome.md"]["updated_at"], "2023-11-14T22:13:20Z")
+        self.assertEqual(hits["welcome.md"]["updated_at_source"], "mtime")
+
+        # created_at used as fallback from frontmatter
+        self.assertEqual(hits["created-only.md"]["updated_at"], "2024-01-02T03:04:05Z")
+        self.assertEqual(hits["created-only.md"]["updated_at_source"], "frontmatter")
+
+        # MCP-written doc: unchanged frontmatter value
+        fm_mcp = self.store.read("mcp/mcp-note.md")["frontmatter"]
+        self.assertEqual(hits["mcp/mcp-note.md"]["updated_at"], fm_mcp["updated_at"])
+        self.assertEqual(hits["mcp/mcp-note.md"]["updated_at_source"], "frontmatter")
+
+        # Every hit has a non-empty timestamp and recency sorting is deterministic
+        all_hits = self.store.search("")
+        self.assertEqual(len(all_hits), 3)
+        for hit in all_hits:
+            self.assertNotEqual(hit["updated_at"], "")
+            self.assertRegex(hit["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        # Newest (mtime fallback vs frontmatter) first; tie on score
+        self.assertEqual(
+            [h["path"] for h in all_hits],
+            ["mcp/mcp-note.md", "created-only.md", "welcome.md"],
+        )
+
+    def test_archive_backfills_timestamps_for_legacy_documents(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        legacy = self.root / "legacy.md"
+        legacy.write_text("# Legacy\n\nOld hand-written doc.\n", encoding="utf-8")
+        os.utime(legacy, (1700000000, 1700000000))
+        archive_ts = "2026-12-26T11:27:26Z"
+
+        with mock.patch("okf_store._utc_now_iso", return_value=archive_ts):
+            res = self.store.delete("agent-a", rel_path="legacy.md", mode="archive", reason="cleanup")
+        self.assertEqual(res["archived_to"], "_archive/legacy.md")
+        archived_fm = parse_document(
+            (self.root / "_archive/legacy.md").read_text(encoding="utf-8")
+        ).frontmatter
+        self.assertEqual(archived_fm["status"], "archived")
+        self.assertEqual(archived_fm["archived_at"], archive_ts)
+        # #12: missing created_at is backfilled from the file's mtime
+        self.assertEqual(archived_fm["created_at"], "2023-11-14T22:13:20Z")
+        # #9 wins in archive: updated_at is the archive moment (== archived_at)
+        self.assertEqual(archived_fm["updated_at"], archive_ts)
+
+        hits = self.store.search("Old hand-written", include_archived=True)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["updated_at"], archive_ts)
+
+        # Archiving an MCP-written document keeps created_at and bumps updated_at (#9)
+        write_ts = "2026-01-01T10:00:00Z"
+        with mock.patch("okf_store._utc_now_iso", return_value=write_ts):
+            self.store.write("agent-a", title="MCP Archive", content="Archived via MCP.", scope="mcp")
+        before = self.store.read("mcp/mcp-archive.md")["frontmatter"]
+        with mock.patch("okf_store._utc_now_iso", return_value=archive_ts):
+            self.store.delete("agent-a", rel_path="mcp/mcp-archive.md", mode="archive")
+        after = parse_document(
+            (self.root / "_archive/mcp/mcp-archive.md").read_text(encoding="utf-8")
+        ).frontmatter
+        self.assertEqual(after["created_at"], before["created_at"])
+        self.assertEqual(after["created_at"], write_ts)
+        self.assertEqual(after["updated_at"], archive_ts)
+
+    def test_update_backfills_created_at_from_mtime(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        legacy = self.root / "raw.md"
+        legacy.write_text("# Raaka dokumentti\n\nBody.\n", encoding="utf-8")
+        os.utime(legacy, (1700000000, 1700000000))
+
+        self.store.update("agent-a", rel_path="raw.md", content="Lisäys.", mode="append")
+        fm = self.store.read("raw.md")["frontmatter"]
+        self.assertEqual(fm["created_at"], "2023-11-14T22:13:20Z")
+        self.assertRegex(fm["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertNotEqual(fm["updated_at"], fm["created_at"])
+
 
 class TestServerACLIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -1040,6 +1285,40 @@ agents:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
 
+    def test_okf_audit_strict_frontmatter_toggle(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                # standards/coding.md has no created_at/updated_at timestamps
+                strict = self._tool_payload(server.okf_audit(bundle="standards"))
+                issues = [i for i in strict["frontmatter_issues"] if i["path"] == "coding.md"]
+                self.assertEqual(
+                    sorted(i["issue"] for i in issues),
+                    ["missing_created_at", "missing_updated_at"],
+                )
+                self.assertTrue(all(i["severity"] == "warning" for i in issues))
+
+                legacy = self._tool_payload(
+                    server.okf_audit(bundle="standards", strict_frontmatter=False)
+                )
+                self.assertEqual(legacy["frontmatter_issues"], [])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
 
     def test_streamable_http_initialize_and_tools_list(self) -> None:
         import importlib
