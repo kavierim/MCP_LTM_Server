@@ -533,7 +533,13 @@ class TestOKFStore(unittest.TestCase):
 
         report = self.store.audit()
         self.assertTrue(any(b["target"] == "nope.md" for b in report["broken_links"]))
-        self.assertTrue(any(i["path"] == "broken.md" for i in report["frontmatter_issues"]))
+        bad_yaml_issues = [i for i in report["frontmatter_issues"] if i["path"] == "broken.md"]
+        self.assertEqual(len(bad_yaml_issues), 1)
+        self.assertTrue(bad_yaml_issues[0]["issue"].startswith("Invalid YAML frontmatter"))
+        self.assertEqual(bad_yaml_issues[0]["severity"], "error")
+        self.assertTrue(bad_yaml_issues[0]["detail"])
+        for issue in report["frontmatter_issues"]:
+            self.assertEqual(set(issue), {"path", "issue", "severity", "detail"})
         self.assertTrue(any(d["normalized_title"] == "new-doc" for d in report["duplicate_titles"]))
         self.assertIn("empty-dir", report["empty_dirs"])
         self.assertIn("broken.md", report["orphans"])
@@ -647,10 +653,17 @@ class TestOKFStore(unittest.TestCase):
         )
 
         report = self.store.audit()
-        self.assertIn(
-            {"path": "references/index.md", "issue": "subdirectory_index_has_frontmatter"},
-            report["frontmatter_issues"],
+        subdir_issues = [
+            i for i in report["frontmatter_issues"] if i["path"] == "references/index.md"
+        ]
+        self.assertEqual(
+            [i["issue"] for i in subdir_issues],
+            ["subdirectory_index_has_frontmatter"],
         )
+        for issue in subdir_issues:
+            self.assertEqual(set(issue), {"path", "issue", "severity", "detail"})
+            self.assertEqual(issue["severity"], "warning")
+            self.assertTrue(issue["detail"])
         # Bundle-root index.md with frontmatter is allowed
         self.assertTrue((self.root / "index.md").read_text(encoding="utf-8").startswith("---\n"))
         self.assertFalse(any(i["path"] == "index.md" for i in report["frontmatter_issues"]))
@@ -918,11 +931,20 @@ class TestOKFStore(unittest.TestCase):
 
         report = self.store.audit()
 
+        # Every frontmatter_issues entry has the uniform {path, issue, severity, detail} shape
+        for issue in report["frontmatter_issues"]:
+            self.assertEqual(set(issue), {"path", "issue", "severity", "detail"})
+            self.assertIn(issue["severity"], {"warning", "error"})
+            self.assertTrue(issue["detail"])
+
         welcome = [i for i in report["frontmatter_issues"] if i["path"] == "welcome.md"]
         welcome_codes = [i["issue"] for i in welcome]
         self.assertIn("Missing frontmatter field(s): title, type", welcome_codes)
         self.assertIn("missing_created_at", welcome_codes)
         self.assertIn("missing_updated_at", welcome_codes)
+        missing_fm = [i for i in welcome if i["issue"].startswith("Missing frontmatter")][0]
+        self.assertEqual(missing_fm["severity"], "warning")
+        self.assertIn("title, type", missing_fm["detail"])
         for issue in welcome:
             if issue["issue"].startswith("missing_"):
                 self.assertEqual(issue["severity"], "warning")
@@ -954,7 +976,11 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(
             legacy_codes, {("welcome.md", "Missing frontmatter field(s): title, type")}
         )
-        self.assertTrue(all("severity" not in i for i in legacy["frontmatter_issues"]))
+        # Legacy mode drops timestamp warnings but keeps the uniform entry shape
+        for issue in legacy["frontmatter_issues"]:
+            self.assertEqual(set(issue), {"path", "issue", "severity", "detail"})
+            self.assertEqual(issue["severity"], "warning")
+            self.assertTrue(issue["detail"])
         # Other report sections keep their existing shape
         self.assertEqual(
             sorted(legacy.keys()),

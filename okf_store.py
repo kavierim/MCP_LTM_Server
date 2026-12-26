@@ -1263,9 +1263,15 @@ class OKFStore:
         With ``strict_frontmatter=True`` (default) ``frontmatter_issues`` also carries
         warning entries: ``missing_created_at`` / ``missing_updated_at`` for documents
         whose frontmatter lacks the timestamp fields, and ``non_canonical_doc_type``
-        when ``type`` is not written in its lowercase canonical form.  Those entries
-        include ``severity: "warning"`` and a human-readable ``detail``.  Pass
+        when ``type`` is not written in its lowercase canonical form.  Pass
         ``strict_frontmatter=False`` for the legacy (timestamp-blind) report.
+
+        Every ``frontmatter_issues`` entry has the same shape:
+        ``{"path", "issue", "severity", "detail"}``.  ``severity`` is ``"error"`` when
+        the document cannot be read or its frontmatter is not valid YAML/mapping, and
+        ``"warning"`` for lint findings on otherwise readable documents (missing
+        required fields, non-canonical type, log.md / subdirectory index layout).
+        ``detail`` is a human-readable sentence; ``issue`` strings are stable codes.
         """
         docs = self._iter_docs(include_archived=False)
         existing_lower = {rel.lower(): rel for rel, _ in docs}
@@ -1341,7 +1347,15 @@ class OKFStore:
                         base, has_fm = _strip_frontmatter(txt)
                         if has_fm:
                             frontmatter_issues.append(
-                                {"path": idx_rel, "issue": "subdirectory_index_has_frontmatter"}
+                                {
+                                    "path": idx_rel,
+                                    "issue": "subdirectory_index_has_frontmatter",
+                                    "severity": "warning",
+                                    "detail": (
+                                        "Only the bundle-root index.md may have frontmatter "
+                                        "(OKF v0.3 §8); subdirectory index.md files must not."
+                                    ),
+                                }
                             )
                     if (
                         AUTO_START in base
@@ -1417,11 +1431,25 @@ class OKFStore:
             try:
                 parsed = parse_document(self._read_text_limited(full))
             except OKFError as exc:
-                frontmatter_issues.append({"path": rel, "issue": str(exc)})
+                frontmatter_issues.append(
+                    {
+                        "path": rel,
+                        "issue": str(exc),
+                        "severity": "error",
+                        "detail": f"Document could not be read: {exc}",
+                    }
+                )
                 continue
 
             if parsed.fm_error:
-                frontmatter_issues.append({"path": rel, "issue": parsed.fm_error})
+                frontmatter_issues.append(
+                    {
+                        "path": rel,
+                        "issue": parsed.fm_error,
+                        "severity": "error",
+                        "detail": f"Frontmatter is invalid: {parsed.fm_error}",
+                    }
+                )
             else:
                 missing: List[str] = []
                 if not parsed.frontmatter.get("title"):
@@ -1430,7 +1458,14 @@ class OKFStore:
                     missing.append("type")
                 if missing:
                     frontmatter_issues.append(
-                        {"path": rel, "issue": f"Missing frontmatter field(s): {', '.join(missing)}"}
+                        {
+                            "path": rel,
+                            "issue": f"Missing frontmatter field(s): {', '.join(missing)}",
+                            "severity": "warning",
+                            "detail": (
+                                f"Frontmatter is missing required field(s): {', '.join(missing)}."
+                            ),
+                        }
                     )
                 if strict_frontmatter:
                     for field in ("created_at", "updated_at"):

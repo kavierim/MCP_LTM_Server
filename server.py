@@ -511,6 +511,9 @@ def okf_audit(
     With strict_frontmatter=True (default) frontmatter_issues also reports warnings for
     missing created_at/updated_at timestamps and non-canonical (not lowercase) doc types;
     pass strict_frontmatter=False for the legacy timestamp-blind report.
+    Every frontmatter_issues entry has the same shape: path, issue, severity
+    ("error" for unreadable documents or invalid YAML frontmatter, "warning" for lint
+    findings) and detail (human-readable sentence).
     """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
