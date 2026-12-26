@@ -65,8 +65,15 @@ Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `re
    ```bash
    uv run uvicorn server:app --host 0.0.0.0 --port 8765
    ```
+   Verify it is up with the unauthenticated health endpoint:
+   ```bash
+   curl http://127.0.0.1:8765/health
+   ```
+   ```json
+   {"status":"online","transport":"streamable-http","storage":"okf","okf_version":"0.3"}
+   ```
 
-5. Connect your MCP client (the server speaks **Streamable HTTP** at `/mcp`; the legacy SSE transport has been removed):
+5. Connect your MCP client (the server speaks **Streamable HTTP** at `/mcp` with Bearer token auth; the legacy SSE transport has been removed):
    ```json
    {
      "servers": {
@@ -110,9 +117,9 @@ uv run python -m unittest discover -s test -v
 ## Notes
 
 - **Rollback / Backup:** Keep your OKF bundle directories in Git for full version history and easy diffs/rollbacks.
-- **Legacy SQLite:** The previous SQLite-backed implementation has been replaced; existing `ltm_store.db` and `user_tokens.json` files are ignored by Git and unused by the OKF server.
+- **Legacy SQLite:** The previous SQLite-backed implementation has been replaced; `ltm_store.db` is ignored by Git and unused by the OKF server. The tracked `user_tokens.json` file is a leftover placeholder from the SQLite era and is not read by the server.
 - **License:** MIT (see [LICENSE](LICENSE)).
 
 ## Linux & macOS Setup Notes
-- Default binding: `config.py` resolves `server.host` with fallback `MCP_HOST` or `0.0.0.0` (matching `config.example.yaml` and the `uvicorn` command above), so all interfaces are exposed unless restricted.
-- Local client examples use `http://127.0.0.1:8000/mcp/sse`; for LAN, VPN, or remote hosts, restrict exposure with a host firewall (such as `ufw` on Linux or macOS firewall rules) and authentication.
+- Default binding: `config.py` resolves `server.host` with fallback `MCP_HOST` or `0.0.0.0` (matching `config.example.yaml` and the `uvicorn` command above), so all interfaces are exposed unless restricted. `server.port` falls back to `MCP_PORT` or `8000`; `config.example.yaml` sets `port: 8765` to match the examples above, and the `uvicorn` command overrides it with `--port 8765`.
+- Local client examples use `http://127.0.0.1:8765/mcp` (Streamable HTTP, Bearer token required); `GET /health` is unauthenticated and reports server status. For LAN, VPN, or remote hosts, restrict exposure with a host firewall (such as `ufw` on Linux or macOS firewall rules) and authentication.

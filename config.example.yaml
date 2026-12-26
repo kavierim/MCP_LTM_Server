@@ -3,7 +3,7 @@
 
 server:
   host: "0.0.0.0"
-  port: 8000
+  port: 8765  # matches README examples; MCP_PORT env is the fallback when omitted (code default: 8000)
   max_file_bytes: 524288  # 512 KB per document
 
 # Named OKF v0.3 bundles. Paths may be absolute (e.g. inside an Obsidian vault)
