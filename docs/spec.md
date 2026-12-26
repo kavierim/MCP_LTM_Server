@@ -1,6 +1,6 @@
 # Architectural Blueprint for a Networked Long-Term Memory (LTM) System via Model Context Protocol (MCP)
 
-> **⚠️ Historical / outdated document.** This is the original architecture blueprint (SSE transport, FastMCP, SQLite storage, `user_key`/`repo_id` multi-tenant schema). It is kept for background only and does **not** describe the current implementation. The current server uses **Streamable HTTP** at `/mcp` (Bearer token auth, `GET /health`) with plain **OKF v0.3** Markdown bundles on the filesystem — no SSE, no SQLite. See [README.md](../README.md) for the current setup, tools, and configuration.
+> **⚠️ Historical / outdated document.** This is the original architecture blueprint (SSE transport, FastMCP, SQLite storage, `user_key`/`repo_id` multi-tenant schema). It is kept for background only and does **not** describe the current implementation. The current server uses **Streamable HTTP** at `/mcp` (Bearer token auth, `GET /health`) with plain **OKF v0.3** Markdown bundles on the filesystem — no SSE, no SQLite. See [README.md](../README.md) for the current setup, tools, and configuration, and [quick-reference.md](quick-reference.md) for the current OKF document format.
 
 **Principal Architect:** Kari Vierimaa
 

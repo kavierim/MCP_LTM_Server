@@ -4,6 +4,8 @@ A single-user, multi-bundle **Model Context Protocol (MCP)** memory server backe
 
 Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md`, `log.md`, and **relative Markdown links**—immediately readable and editable in **Obsidian**, **VS Code / Cursor**, **Git**, or any other AI tool.
 
+**Quick links:** [First 5 minutes](#first-5-minutes-quickstart) · [Troubleshooting & error codes](#troubleshooting--error-codes) · [Deploying safely](#deploying-safely) · [OKF v0.3 quick reference](docs/quick-reference.md)
+
 ## Key Features
 
 - **Multiple Named OKF Bundles:** Point each bundle to any directory on disk (e.g., inside an Obsidian vault or a repository `docs/` folder).
@@ -51,7 +53,7 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard |
 | `okf_reindex` | `rw` | Rebuild auto-index blocks (dry-run lists `would_add` / `would_remove` entries) and prune empty dirs (`dry_run=True` by default) |
 
-Recommended `doc_type` values: `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`.
+Recommended `doc_type` values (canonical lowercase): `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`. See [docs/quick-reference.md](docs/quick-reference.md) for the OKF v0.3 document format: frontmatter fields, reserved files, `_archive/`, auto-index markers, and relative-link rules.
 
 ### Archiving and incoming links
 
@@ -90,6 +92,15 @@ Each query token must match (AND); matching is per field with exact substring hi
 ## Setup
 
 1. Create a virtual environment and install dependencies:
+
+   **Linux / macOS**
+   ```bash
+   uv venv
+   source .venv/bin/activate
+   uv pip install -r requirements.txt
+   ```
+
+   **Windows (PowerShell)**
    ```powershell
    uv venv
    .\.venv\Scripts\Activate.ps1
@@ -98,12 +109,14 @@ Each query token must match (AND); matching is per field with exact substring hi
 
 2. Copy `.env.example` → `.env` and `config.example.yaml` → `config.yaml`.
 
-3. Define strong random tokens in `.env` and configure your bundle paths & per-agent `ro`/`rw` grants in `config.yaml`. Changes to `config.yaml` hot-reload automatically on the next request.
+3. Define strong random tokens in `.env` and configure your bundle paths & per-agent `ro`/`rw` grants in `config.yaml`. Changes to `config.yaml` hot-reload automatically on the next request; `.env` values are read at server startup, so restart the server after changing tokens.
 
 4. Start the server:
    ```bash
    uv run uvicorn server:app --host 0.0.0.0 --port 8765
    ```
+   Use `--host 127.0.0.1` for local-only access (see [Deploying safely](#deploying-safely)). `uv run python server.py` uses `server.host` / `server.port` from `config.yaml` instead of these command-line values.
+
    Verify it is up with the unauthenticated health endpoint:
    ```bash
    curl http://127.0.0.1:8765/health
@@ -147,19 +160,158 @@ Each query token must match (AND); matching is per field with exact substring hi
 
    `POST /mcp` carries JSON-RPC requests and notifications, `GET /mcp` opens the optional server-to-client event stream, and `DELETE /mcp` terminates the session. The old SSE endpoint (`/mcp/sse`) no longer exists.
 
+## First 5 minutes (Quickstart)
+
+A minimal one-bundle, one-agent path from an empty checkout to the first document.
+
+1. Put one token in `.env` (copied from `.env.example`):
+   ```dotenv
+   OKF_CONFIG_PATH=config.yaml
+   OKF_TOKEN_AGENT_A=YOUR_AGENT_TOKEN
+   ```
+   Replace `YOUR_AGENT_TOKEN` with a long random secret (for example from a password manager or `openssl rand -hex 32`); never commit `.env`.
+
+2. Put this minimal `config.yaml` in the project root:
+   ```yaml
+   server:
+     host: "127.0.0.1"
+     port: 8765
+   bundles:
+     notes:
+       path: "./vault/notes"
+       description: "Personal notes and decisions"
+   agents:
+     agent-a:
+       token: "${OKF_TOKEN_AGENT_A}"
+       default_bundle: "notes"
+       bundles:
+         notes: "rw"
+   ```
+   `./vault/notes` does not have to exist yet: the bundle directory is created on the first write, together with the root `index.md` and `log.md`. Before that, `okf_browse` returns `exists: false` with an explanatory `index` note instead of an error.
+
+3. Start the server and check health:
+   ```bash
+   uv run uvicorn server:app --host 127.0.0.1 --port 8765
+   ```
+   ```bash
+   curl http://127.0.0.1:8765/health
+   # {"status":"online","transport":"streamable-http","storage":"okf","okf_version":"0.3"}
+   ```
+
+4. Connect your MCP client to `http://127.0.0.1:8765/mcp` with your token:
+   ```json
+   {
+     "servers": {
+       "okf-memory": {
+         "type": "http",
+         "url": "http://127.0.0.1:8765/mcp",
+         "headers": {
+           "Authorization": "Bearer YOUR_AGENT_TOKEN"
+         }
+       }
+     }
+   }
+   ```
+   Other client formats (including Hermes Agent) are shown in [Setup](#setup).
+
+5. Exercise the core calls. `bundle` can be omitted for `okf_write` and `okf_audit` here because `agent-a` has `default_bundle: "notes"`; `okf_read` takes `bundle` explicitly.
+
+   Write a document:
+   ```
+   okf_write(title="Deployment checklist", content="1. Pull\n2. Run tests", doc_type="howto", tags=["ops"])
+   ```
+   ```json
+   {
+     "bundle": "notes",
+     "path": "deployment-checklist.md",
+     "action": "write",
+     "title": "Deployment checklist",
+     "type": "howto",
+     "etag": "sha256:0123456789abcdef",
+     "updated_at": "2026-01-01T12:00:00Z",
+     "index_updated": true,
+     "index_warning": null
+   }
+   ```
+   `path` is derived from `title` (or `slug`). `index_updated: true` means the auto-index block in `index.md` was created/refreshed; `index_warning` names hand-written indexes that were skipped. Keep `etag` / `updated_at` as the version handle for `expected_etag` / `expected_updated_at` on later concurrent edits.
+
+   Read it back:
+   ```
+   okf_read(bundle="notes", path="deployment-checklist.md")
+   ```
+   Expect `frontmatter` (`type`, `title`, `tags`, `created_at`, `updated_at`), `body` (containing the `# Deployment checklist` heading), `links`, and the same `etag` / `updated_at`.
+
+   Audit the bundle:
+   ```
+   okf_audit()
+   ```
+   Expect `document_count: 1` and empty finding lists (`broken_links`, `stale_links_to_archive`, `orphans`, `unindexed_documents`, `index_missing_markers`, `index_stale`, `frontmatter_issues`, `duplicate_titles`, `empty_dirs`, `stale_documents`).
+
 ## Testing
 
-```powershell
+With the project virtual environment active (or via `uv run`):
+
+```bash
 uv run python -m unittest discover -s test -v
 ```
 
+Directly from the virtual environment:
+
+```bash
+.venv/bin/python -m unittest discover -s test -v        # Linux / macOS
+.venv\Scripts\python -m unittest discover -s test -v    # Windows (PowerShell or cmd)
+```
+
+## Troubleshooting & error codes
+
+### HTTP (transport) errors
+
+| Status | Response `detail` | Cause | Fix |
+| :--- | :--- | :--- | :--- |
+| `401` | `Missing Bearer token`, `Invalid Authorization scheme`, `Token missing`, `Invalid header encoding` | `/mcp` request without a usable `Authorization: Bearer <token>` header | Send `Authorization: Bearer YOUR_AGENT_TOKEN`; check header spelling and that the token is not blank. |
+| `403` | `Invalid credentials` | Bearer token does not match any active agent profile | Check the token in `.env` and in the client. After editing `.env`, restart the server (`.env` is read at startup). Check server logs for `Agent '...' skipped` (unresolved `${VAR}` reference or empty token). |
+| `404` | (FastAPI default) | Unknown path, including the removed legacy SSE endpoint `/mcp/sse` | Use Streamable HTTP at `POST /mcp` (plus `GET`/`DELETE /mcp`); there is no SSE transport anymore. |
+| `503` | `Server configuration error` | `config.yaml` is missing or invalid when an authenticated request arrives | Fix `config.yaml` or restore the previous version; the server log contains the `ConfigError` message. `/health` still returns 200. |
+
+### MCP tool errors
+
+When a tool fails it returns an MCP error result (`isError: true`) whose payload is `{"error": {"code": "...", "message": "..."}}`:
+
+| Code | Typical cause | Fix |
+| :--- | :--- | :--- |
+| `access_denied` | Write-class tool (`okf_write`, `okf_update`, `okf_move`, `okf_delete`, `okf_reindex`) on a bundle granted `ro`; targeting reserved paths (`index.md`, `log.md`, anything under `_archive/`), including `okf_browse` on `_archive/`; path traversal, absolute path, hidden path segment, Windows-reserved name, or symlink escaping the bundle | Use a bundle granted `rw`, or ask for `rw` in `config.yaml`. Never target reserved paths. Pass bundle-relative POSIX paths (no leading `/`, no `..`, no `.hidden` segments). Use `okf_search(include_archived=True)` to inspect archived notes and `okf_reindex` to manage indexes. |
+| `not_found` | Unknown bundle name, or a bundle not granted to this agent; document, scope, or `replace_links_with` target does not exist | Call `okf_bundles` to list granted bundles and access modes. Check the path in `okf_browse`/`okf_search`; remember `.md` extension and case-insensitive filenames. Archived documents can still be read at `_archive/<original-path>`. |
+| `exists` | `okf_write` target filename (from `title` or `slug`, case-insensitive) already exists and `overwrite` is false | Use `okf_update` to modify the existing document, pass `overwrite=true` to replace it, or choose a different `slug`/title. |
+| `conflict` | `okf_move` destination already exists (case-insensitive) | Choose a different `to_path`, or move/delete the existing destination first. |
+| `validation` | Invalid arguments: `mode` not `replace`/`append` (update) or `archive`/`delete` (delete); empty title; identical source/destination in `okf_move`; `replace_links_with` pointing at the document being removed; unreadable YAML frontmatter in the document being updated; content or file over `server.max_file_bytes` (`Content exceeds size limit ...`, default 512 KB); omitting `bundle` when the agent has no `default_bundle` and cannot infer one | Fix the argument. Split large documents or raise `server.max_file_bytes` in `config.yaml`. Repair broken YAML by hand (tools refuse to update unreadable frontmatter). Set `default_bundle` on the agent or pass `bundle` explicitly. |
+| `stale_version` | `expected_etag` and/or `expected_updated_at` passed to `okf_update`, `okf_move`, or `okf_delete` no longer matches the stored document (another agent changed it) | Nothing was written. Re-read with `okf_read` and retry with the fresh `etag` / `updated_at` (or omit both parameters to return to last-write-wins). |
+
+### Recovering from `okf_audit` findings
+
+| Finding | Meaning | Fix |
+| :--- | :--- | :--- |
+| `index_stale` | An `index.md` auto-index marker block no longer matches the folder's contents | Preview with `okf_reindex(dry_run=true)` (`would_add` / `would_remove`), then apply with `okf_reindex(dry_run=false)`. Any write to that scope also refreshes the block. |
+| `unindexed_documents` | Documents in a scope are missing from that scope's `index.md` | If the index has markers, `okf_reindex(dry_run=false)` (or any write in that scope) updates it. If it is hand-written, add the entry by hand or convert it with `okf_reindex(add_markers=true)`; `index.md` is reserved and cannot be edited with `okf_update`. |
+| `index_missing_markers` | An `index.md` lacks the `<!-- okf:auto-index:start -->` / `<!-- okf:auto-index:end -->` block (or markers are out of order) | Preview with `okf_reindex(add_markers=true, dry_run=true)`, then apply with `okf_reindex(add_markers=true, dry_run=false)`. The block is appended after existing content, so remove any leftover manual list by hand. |
+| `broken_links` | Relative link target does not exist and there is no `_archive/` copy | Fix or replace the link (for `## Related`, `okf_update(links=[...])` rewrites it) or create/restore the target. |
+| `stale_links_to_archive` | Link points at a document that now lives only under `_archive/` | Expected after archiving the target. Repoint the link if you want a clean audit; links are reported with `source`, `target`, and `archived_path`. |
+| `orphans` | Live document with no incoming relative links | Link to it from another document or from its `index.md` entry. |
+| `frontmatter_issues` | `severity: "error"` means unreadable document or invalid YAML frontmatter; `severity: "warning"` covers missing `title`/`type`/`created_at`/`updated_at`, `non_canonical_doc_type`, frontmatter on `log.md` or a subdirectory `index.md`, and `log.md` entries outside `## YYYY-MM-DD` headings | Fix errors first (repair YAML by hand). Update metadata via `okf_update` (`title`, `doc_type`, `description`, `tags`) or by hand; `okf_reindex` never rewrites document frontmatter. Pass `strict_frontmatter=false` to hide only the timestamp and canonical-type warnings. |
+| `duplicate_titles` / `empty_dirs` / `stale_documents` | Same normalized title used by several documents; empty subdirectories; documents older than `older_than_days` | Rename or merge duplicate titles. Preview pruning with `okf_reindex(prune_empty=true, dry_run=true)` then apply (`okf_move`/`okf_delete` also prune empty dirs). Refresh or archive stale notes. |
+
+## Deploying safely
+
+- **Bind address and port.** `server.host` defaults to `0.0.0.0` when omitted (code fallback `MCP_HOST`, then `0.0.0.0`) and `server.port` falls back to `MCP_PORT` or `8000`; `config.example.yaml` sets `host: "0.0.0.0"` and `port: 8765` to match the examples above. `python server.py` uses the config values while `uvicorn server:app --host ... --port ...` overrides them on the command line. Bind `127.0.0.1` for local-only use; `0.0.0.0` exposes every network interface.
+- **Authentication, no built-in TLS.** `/mcp` requires a per-agent Bearer token (`Authorization: Bearer <token>`); tokens are the only auth and the server itself speaks plain HTTP. `/health` is unauthenticated and reports only status/version. Token comparison is constant-time; duplicate tokens fail config validation, and unresolved `${VAR}` references skip the agent with a warning in the logs.
+- **Network exposure.** For LAN or remote use, restrict the port with a host firewall (e.g. `ufw` on Linux or macOS firewall rules) and connect over a VPN/mesh network (Tailscale, WireGuard) or an SSH tunnel. If clients connect over the internet, put a TLS-terminating reverse proxy (nginx, Caddy, ...) in front of it that forwards `/mcp` and the `Authorization` header. Never expose `0.0.0.0` directly to the public internet.
+- **Secrets stay out of Git.** `.env`, `config.yaml`, `vault/`, `*.db*` and `user_tokens.json` are already in `.gitignore`. Commit only `.env.example`, `config.example.yaml`, and documentation; generate long random tokens and keep them in `.env`, referenced from `config.yaml` as `${ENV_VAR}`.
+- **Config hot-reload vs. token rotation.** Edits to `config.yaml` (bundles, per-agent `ro`/`rw` grants, `${VAR}` references, `max_file_bytes`) hot-reload on the next request; an invalid `config.yaml` makes authenticated requests fail with HTTP 503 until fixed. `.env` is loaded into the process environment at startup, so changing token values or adding a variable in `.env` requires a restart. Changes to `server.host`/`server.port` also take effect only after a restart.
+- **Rollback.** Keep bundle directories in Git (or another versioned backup) so notes can be diffed and rolled back alongside configuration.
+
 ## Notes
 
+- **Documentation:** [docs/quick-reference.md](docs/quick-reference.md) covers the OKF v0.3 document format this server writes and expects (frontmatter, canonical `doc_type` values, reserved files, auto-index markers, link rules). [docs/spec.md](docs/spec.md) is the original architecture blueprint kept for background only — it is **historical / outdated** (SSE transport, SQLite storage) and does not describe the current server.
 - **Timestamps:** Documents written via MCP always carry `created_at`/`updated_at`. For legacy or hand-written documents without them, `okf_search` falls back to the file's `mtime` (and reports which via `updated_at_source`), `okf_update` backfills a missing `created_at` from the file's `mtime` rather than the call time, and `okf_delete(mode="archive")` backfills a missing `created_at` from `mtime` and sets `updated_at` to the archive time (`archived_at`). `okf_reindex` never rewrites document frontmatter — use `okf_audit` to find documents that still need timestamps.
 - **Rollback / Backup:** Keep your OKF bundle directories in Git for full version history and easy diffs/rollbacks.
 - **Legacy SQLite:** The previous SQLite-backed implementation has been replaced; `ltm_store.db` is ignored by Git and unused by the OKF server. The tracked `user_tokens.json` file is a leftover placeholder from the SQLite era and is not read by the server.
 - **License:** MIT (see [LICENSE](LICENSE)).
-
-## Linux & macOS Setup Notes
-- Default binding: `config.py` resolves `server.host` with fallback `MCP_HOST` or `0.0.0.0` (matching `config.example.yaml` and the `uvicorn` command above), so all interfaces are exposed unless restricted. `server.port` falls back to `MCP_PORT` or `8000`; `config.example.yaml` sets `port: 8765` to match the examples above, and the `uvicorn` command overrides it with `--port 8765`.
-- Local client examples use `http://127.0.0.1:8765/mcp` (Streamable HTTP, Bearer token required); `GET /health` is unauthenticated and reports server status. For LAN, VPN, or remote hosts, restrict exposure with a host firewall (such as `ufw` on Linux or macOS firewall rules) and authentication.
