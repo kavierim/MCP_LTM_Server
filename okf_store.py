@@ -1349,8 +1349,10 @@ class OKFStore:
                     archive_abs = self._safe_abs(archive_rel)
                 if not parsed.fm_error:
                     fm = dict(parsed.frontmatter)
+                    now = _utc_now_iso()
                     fm["status"] = "archived"
-                    fm["archived_at"] = _utc_now_iso()
+                    fm["archived_at"] = now
+                    fm["updated_at"] = now
                     if reason:
                         fm["archived_reason"] = reason.strip()
                     if redirect_rel:

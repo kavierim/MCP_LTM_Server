@@ -394,7 +394,8 @@ def okf_delete(
 ) -> CallToolResult:
     """
     Archive (default, safe) or permanently delete a document in an 'rw' bundle.
-    When archiving, the file is moved under '_archive/' with status='archived'.
+    When archiving, the file is moved under '_archive/' with status='archived';
+    'archived_at' and 'updated_at' are both set to the archive timestamp (and 'archived_reason' when given).
     Optionally rewrite all incoming relative links to point to 'replace_links_with' (useful when merging notes).
     """
     try:

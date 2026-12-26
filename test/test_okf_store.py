@@ -336,6 +336,43 @@ class TestOKFStore(unittest.TestCase):
         self.assertIn("empty-dir", report["empty_dirs"])
         self.assertIn("broken.md", report["orphans"])
 
+    def test_archive_bumps_updated_at_and_sets_archive_fields(self) -> None:
+        write_ts = "2026-01-01T10:00:00Z"
+        archive_ts = "2026-06-15T12:34:56Z"
+        with mock.patch("okf_store._utc_now_iso", return_value=write_ts):
+            self.store.write("agent-a", title="Old Doc", content="Legacy.", scope="old")
+
+        with mock.patch("okf_store._utc_now_iso", return_value=archive_ts):
+            res = self.store.delete(
+                "agent-a",
+                rel_path="old/old-doc.md",
+                mode="archive",
+                reason="Superseded by new doc",
+            )
+
+        self.assertEqual(res["archived_to"], "_archive/old/old-doc.md")
+        fm = self.store.read("_archive/old/old-doc.md")["frontmatter"]
+        self.assertEqual(fm["status"], "archived")
+        self.assertEqual(fm["archived_at"], archive_ts)
+        self.assertEqual(fm["archived_reason"], "Superseded by new doc")
+        self.assertEqual(fm["created_at"], write_ts)
+        # updated_at reflects the archive moment (consistent with archived_at)
+        self.assertEqual(fm["updated_at"], archive_ts)
+        self.assertNotEqual(fm["updated_at"], write_ts)
+
+    def test_archive_without_reason_leaves_no_archived_reason(self) -> None:
+        archive_ts = "2026-06-15T12:34:56Z"
+        self.store.write("agent-a", title="Old Doc", content="Legacy.", scope="old")
+
+        with mock.patch("okf_store._utc_now_iso", return_value=archive_ts):
+            self.store.delete("agent-a", rel_path="old/old-doc.md", mode="archive")
+
+        fm = self.store.read("_archive/old/old-doc.md")["frontmatter"]
+        self.assertEqual(fm["status"], "archived")
+        self.assertEqual(fm["archived_at"], archive_ts)
+        self.assertEqual(fm["updated_at"], archive_ts)
+        self.assertNotIn("archived_reason", fm)
+
     def test_manual_index_preserved_and_reindex_dry_run(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         manual_idx = self.root / "index.md"
