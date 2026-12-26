@@ -908,7 +908,11 @@ class OKFStore:
         if not log_path.is_file():
             return []
         raw = self._read_text_limited(log_path)
-        entries = [line.strip() for line in raw.splitlines() if line.strip().startswith("- ")]
+        entries = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip().startswith(("- ", "* ", "+ "))
+        ]
         return list(reversed(entries[-clamped:]))
 
     def audit(self, older_than_days: Optional[int] = None) -> Dict[str, Any]:
