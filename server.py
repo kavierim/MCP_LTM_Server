@@ -431,15 +431,24 @@ def okf_log(bundle: Optional[str] = None, limit: int = 20) -> CallToolResult:
 
 
 @mcp.tool()
-def okf_audit(bundle: Optional[str] = None, older_than_days: Optional[int] = None) -> CallToolResult:
+def okf_audit(
+    bundle: Optional[str] = None,
+    older_than_days: Optional[int] = None,
+    strict_frontmatter: bool = True,
+) -> CallToolResult:
     """
     Inspect a bundle for maintenance opportunities: broken relative links, stale links whose
     target only exists under '_archive/' ('stale_links_to_archive'), orphan notes,
     missing/invalid frontmatter, duplicate titles, empty folders, and stale documents.
+    With strict_frontmatter=True (default) frontmatter_issues also reports warnings for
+    missing created_at/updated_at timestamps and non-canonical (not lowercase) doc types;
+    pass strict_frontmatter=False for the legacy timestamp-blind report.
     """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-        return _ok_result(store.audit(older_than_days=older_than_days))
+        return _ok_result(
+            store.audit(older_than_days=older_than_days, strict_frontmatter=strict_frontmatter)
+        )
     except OKFError as exc:
         return _error_result(exc)
 
