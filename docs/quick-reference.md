@@ -100,7 +100,7 @@ Custom lowercase kebab-case types are accepted; the list above is what `okf_writ
 | `index.md` (bundle root) | May carry frontmatter with `okf_version`, `title`, `description`. Its auto-index block lists folders/documents and is maintained by the server inside the markers. |
 | `<folder>/index.md` | Must **not** have frontmatter (audit warns `subdirectory_index_has_frontmatter`; the server strips it when updating). Created automatically when a document is written in a new folder. |
 | `log.md` | No frontmatter. Format: `# Change Log`, then `## YYYY-MM-DD` headings (newest date first) with entries `- <ISO timestamp> [<agent>] <ACTION> <summary>`. The server appends entries for writes, updates, moves, deletes/archives, restores, and reindexing. Audit warns `log_has_frontmatter` and `log_entries_outside_date_heading`. |
-| `_archive/` | Reserved directory holding archived documents at `_archive/<original-path>`. Excluded from default `okf_search`, `okf_audit`, `okf_browse`, and auto-index entries; pass `include_archived=True` to `okf_search` to search it. Never write into `_archive/` directly; bring documents back with `okf_restore`. |
+| `_archive/` | Reserved directory holding archived documents at `_archive/<original-path>`. Excluded from default `okf_search`, `okf_audit`, `okf_browse`, and auto-index entries; pass `include_archived=True` to `okf_search` to search it. Never write into `_archive/` directly; bring documents back with `okf_restore`. Revision snapshots live under `_archive/revisions/<path>/<ts>_<sha8>.snapshot` (+ `.json` sidecar) and are not documents (`okf_history` lists them; `okf_restore(path=…, revision=…)` restores one). |
 | `index.md`, `log.md` in general | Reserved: `okf_update`, `okf_move`, and `okf_delete` reject them; `okf_write` avoids the names by renaming the slug to `<slug>-note.md`; `_archive/...` targets are rejected too (`okf_restore` only reads its source there, never writes into it). Edit them by hand or use `okf_reindex`. |
 
 Hidden directories and files (leading `.`) are ignored, never indexed, and rejected in tool paths.
@@ -168,9 +168,9 @@ Recovery workflow:
 `okf_write`, `okf_update`, `okf_move` and `okf_delete` accept `dry_run: bool = false` (default `false`, fully backward compatible). With `dry_run=true` the call does all the computation of a real call and writes nothing — no document, `index.md`, `log.md`, `_archive/` copy, directory pruning or link rewrite — and returns the same payload with `dry_run: true`:
 
 - `okf_write`: `path`, `action` (`write` / `overwrite`), `title`, `type`, `etag`, `updated_at`, `index_updated`, `index_warning`;
-- `okf_update`: `path`, `title`, `mode`, `etag`, `updated_at`, `index_updated`, `index_warning`;
+- `okf_update`: `path`, `title`, `mode`, `changed`, `snapshot`, `etag`, `updated_at`, `index_updated`, `index_warning`;
 - `okf_move`: `from_path`, `to_path`, `outgoing_links_rewritten`, `incoming_files_updated`, `pruned_dirs`, `etag`, `updated_at`, `index_updated`, `index_warning`;
-- `okf_delete`: `path`, `mode`, `archived_to`, `rewrite_incoming`, `links_redirected_to`, `incoming_rewrite_target`, `incoming_links`, `incoming_files_updated`, `pruned_dirs`, `index_updated`, `index_warning`.
+- `okf_delete`: `path`, `mode`, `archived_to`, `snapshot`, `rewrite_incoming`, `links_redirected_to`, `incoming_rewrite_target`, `incoming_links`, `incoming_files_updated`, `pruned_dirs`, `index_updated`, `index_warning`.
 
 Validation and preconditions are identical to a real call: `exists`, `conflict`, `stale_version` (`expected_etag` / `expected_updated_at`), `not_found`, `access_denied` / reserved paths and size limits fail the same way, and a preview that succeeds predicts exactly what the real call would do. `index_updated` / `index_warning` are computed from the would-be document set (auto-index refresh for the affected scope chain; hand-written `index.md` files are still skipped with a warning), and `pruned_dirs` lists the empty directories that would be removed. Real responses carry `"dry_run": false`, so callers see the same keys either way. `okf_reindex` keeps its own default `dry_run=true` and `would_*` action list; `okf_import` / `okf_import_revert` also default to `dry_run=true`; `okf_restore` does not accept `dry_run` (yet).
 
@@ -183,8 +183,18 @@ Validation and preconditions are identical to a real call: `exists`, `conflict`,
   - `rewrite_incoming=false`: links are reported but left untouched;
   - `replace_links_with="other/live.md"`: takes precedence and redirects incoming links to that live document instead (useful when merging notes).
 - Archived documents remain readable at their archived path, log entries remain, and `okf_audit` classifies any link whose target exists only under `_archive/` as `stale_links_to_archive` (with `source`, `target`, `archived_path`) rather than `broken_links`.
-- `okf_delete(mode="delete")` permanently removes the file (no archive copy).
+- `okf_delete(mode="delete")` permanently removes the file (no archive copy); the removed content is snapshotted first under `_archive/revisions/` (`snapshot` in the response).
 - `okf_restore(path="_archive/<original-path>")` undoes an archive: the file moves back to its original path (or `to_path`), `status` / `archived_at` / `archived_reason` / `replaced_by` are removed, `created_at` is kept and `updated_at` is bumped. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. Live links still pointing at `_archive/<path>` are rewritten back to the restored path by default (`rewritten_back`, `incoming_files_updated`; `rewrite_incoming=false` only reports `incoming_links`), auto-index files are refreshed and a `RESTORE` entry is logged under today's date heading. Optional `expected_etag` / `expected_updated_at` guard against a stale archived copy (`stale_version`).
+
+## Revision snapshots (`okf_history` / `okf_restore(revision=…)`)
+
+- Destructive writes snapshot the previous document bytes first, inside the bundle lock: `okf_update(mode="replace" | "append")`, `okf_delete(mode="delete")` and an `okf_restore(revision=…)` overwrite. Layout: `_archive/revisions/<path>/<ts>_<sha8>.snapshot` (raw previous bytes) + `<ts>_<sha8>.json` sidecar `{path, ts, size, sha256, agent, etag, reason}` with `reason` in `update-replace` / `update-append` / `delete-permanent` / `restore-overwrite`.
+- Snapshots are not documents (`.snapshot` / `.json`): they never appear in `document_count`, `archived_count`, `okf_search`, `okf_browse` or `okf_audit`.
+- No-op guard: an `okf_update` whose effective content (frontmatter without server timestamps + body) equals the current document writes nothing (no snapshot, no log line, no `updated_at` bump) and returns `changed: false`.
+- Retention: `server.revisions_keep` snapshots per path (default `5`; `0` disables) plus a bundle-level cap of 500 snapshots / 100 MB, pruning the oldest by sidecar `ts`.
+- `okf_history(path, bundle=None, limit=20)` (`ro`) lists snapshots newest first: `{revision, revision_path, ts, size, sha256, etag, agent, reason, path}`; empty list for never-updated documents.
+- `okf_restore(path=<live path>, revision=<id|revision_path|"latest">, overwrite=false, expected_etag=…)`: writes the snapshot back with restore semantics (archive markers stripped, `created_at` kept, `updated_at` bumped), snapshots the overwritten content first (`reason: restore-overwrite`), refreshes indexes and logs `RESTORE <revision_path> -> <path> — revision <id> [size=N sha256=<hex>]`. An existing destination requires `overwrite=true` or a matching `expected_etag` / `expected_updated_at`; without either it fails with `conflict` (stale expectation → `stale_version`).
+- Log entries: `SNAPSHOT <path> -> <revision_path> — <reason> [size=N sha256=<hex>]` and the revision `RESTORE` line carry the snapshot/written-document fingerprint.
 
 ## Relative link rules
 

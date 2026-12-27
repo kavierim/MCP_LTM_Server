@@ -21,6 +21,14 @@ from config import BundleConfig
 
 OKF_VERSION = "0.3"
 ARCHIVE_DIR = "_archive"
+# Revision snapshots of destructive writes live under _archive/revisions/<path>/<id>.md
+# (with a JSON sidecar per snapshot). Keeping them under _archive/ excludes them from
+# document counts, default search and audit, like archived documents.
+REVISIONS_DIR = f"{ARCHIVE_DIR}/revisions"
+DEFAULT_REVISIONS_KEEP = 5
+REVISIONS_BUNDLE_MAX_COUNT = 500
+REVISIONS_BUNDLE_MAX_BYTES = 100 * 1024 * 1024
+REVISION_SNAPSHOT_SUFFIX = ".snapshot"
 AUTO_START = "<!-- okf:auto-index:start -->"
 AUTO_END = "<!-- okf:auto-index:end -->"
 RELATED_HEADING = "## Related"
@@ -112,6 +120,9 @@ LOG_INTEGRITY_GAP_SCAN_LIMIT = 100_000
 _LOG_FILTER_TS_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
 )
+# Structured fingerprint suffix on SNAPSHOT / RESTORE log lines: [size=N sha256=<64 hex>].
+_LOG_FINGERPRINT_RE = re.compile(r"[ \t]+\[size=(\d+) sha256=([0-9a-f]{64})\][ \t]*$")
+_REVISION_ID_RE = re.compile(r"^(\d{8}T\d{6}Z)_([0-9a-f]{8})$")
 
 
 class OKFError(Exception):
@@ -334,16 +345,29 @@ def _split_log_reason(text: str) -> Tuple[str, Optional[str]]:
 
 def _fill_log_summary_fields(record: Dict[str, Any], summary: str) -> None:
     """Populate path/from_path/to_path/reason on a structured log record."""
-    text = (summary or "").strip()
+    # SNAPSHOT / RESTORE revision lines end with a ``[size=N sha256=...]`` fingerprint;
+    # strip it before parsing the human-readable fields (it stays in ``raw``).
+    text = _LOG_FINGERPRINT_RE.sub("", (summary or "").strip()).strip()
     action = record.get("action") or ""
     if action in ("MOVE", "RESTORE"):
-        if " -> " in text:
-            src, dst = text.split(" -> ", 1)
+        main, reason = _split_log_reason(text)
+        record["reason"] = reason
+        if " -> " in main:
+            src, dst = main.split(" -> ", 1)
             record["from_path"] = src.strip() or None
             record["to_path"] = dst.strip() or None
             record["path"] = record["to_path"]
         else:
-            record["path"] = text or None
+            record["path"] = main or None
+    elif action == "SNAPSHOT":
+        main, reason = _split_log_reason(text)
+        record["reason"] = reason
+        if " -> " in main:
+            src, dst = main.split(" -> ", 1)
+            record["path"] = src.strip() or None
+            record["to_path"] = dst.strip() or None
+        else:
+            record["path"] = main or None
     elif action in ("ARCHIVE", "DELETE"):
         main, reason = _split_log_reason(text)
         record["reason"] = reason
@@ -672,6 +696,19 @@ def normalize_rel_path(rel_path: str, *, allow_empty: bool = False, expect_md: b
 def _is_archived_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").strip("/")
     return norm.split("/", 1)[0] == ARCHIVE_DIR
+
+
+def _is_revision_path(rel_path: str) -> bool:
+    """True for paths under ``_archive/revisions/`` (revision snapshots, not archived docs)."""
+    norm = rel_path.replace("\\", "/").strip("/").lower()
+    prefix = REVISIONS_DIR.lower()
+    return norm == prefix or norm.startswith(prefix + "/")
+
+
+def _text_fingerprint(text: str) -> Tuple[int, str]:
+    """``(size, sha256 hex)`` of a text payload's UTF-8 bytes (same rule as files)."""
+    data = text.encode("utf-8")
+    return (len(data), hashlib.sha256(data).hexdigest())
 
 
 def _is_reserved_doc_path(rel_path: str) -> bool:
@@ -1165,12 +1202,23 @@ def _upsert_related_section(body: str, link_entries: Sequence[Tuple[str, str]]) 
 
 
 class OKFStore:
-    """Filesystem-backed Open Knowledge Format (v0.3) engine."""
+    """Document operations for one OKF bundle."""
 
-    def __init__(self, bundle: BundleConfig, max_file_bytes: int = 512 * 1024):
+    def __init__(
+        self,
+        bundle: BundleConfig,
+        max_file_bytes: int = 512 * 1024,
+        revisions_keep: int = DEFAULT_REVISIONS_KEEP,
+    ):
         self.bundle = bundle
         self.root = bundle.path.resolve()
         self.max_file_bytes = max_file_bytes
+        # Number of revision snapshots kept per document path (0 disables snapshots).
+        try:
+            keep = int(revisions_keep)
+        except (TypeError, ValueError):
+            keep = DEFAULT_REVISIONS_KEEP
+        self.revisions_keep = max(0, keep)
 
     def _safe_abs(self, rel_path: str) -> Path:
         candidate = self.root / rel_path
@@ -1974,6 +2022,305 @@ class OKFStore:
                 + ". The document changed since it was read: re-read it (okf_read) and retry with the current 'etag' / 'updated_at'."
             )
 
+    # --- Revision snapshots (#49) -------------------------------------------------
+
+    def _revision_dir_rel(self, rel_path: str) -> str:
+        return f"{REVISIONS_DIR}/{rel_path}"
+
+    @staticmethod
+    def _ts_from_revision_id(rev_id: str) -> str:
+        m = _REVISION_ID_RE.match(rev_id)
+        if not m:
+            return rev_id
+        base = m.group(1)
+        return (
+            f"{base[0:4]}-{base[4:6]}-{base[6:8]}T{base[9:11]}:{base[11:13]}:{base[13:15]}Z"
+        )
+
+    @staticmethod
+    def _revision_sidecar_for(snapshot_abs: Path) -> Path:
+        return snapshot_abs.with_name(
+            snapshot_abs.name[: -len(REVISION_SNAPSHOT_SUFFIX)] + ".json"
+        )
+
+    def _plan_revision_snapshot(
+        self,
+        agent_name: str,
+        rel_path: str,
+        raw_text: str,
+        *,
+        reason: str,
+        ts: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Deterministic metadata for the snapshot of ``raw_text`` (nothing written).
+
+        Content-addressed naming (``<ts>_<sha8>.snapshot``) makes the plan and the
+        real snapshot identical, so dry-run previews can report the would-be
+        snapshot with the same payload shape as the real call.
+        """
+        if self.revisions_keep <= 0 or not raw_text:
+            return None
+        size, sha256 = _text_fingerprint(raw_text)
+        rev_id = f"{re.sub(r'[-:]', '', ts)}_{sha256[:8]}"
+        return {
+            "revision": rev_id,
+            "revision_path": f"{self._revision_dir_rel(rel_path)}/{rev_id}{REVISION_SNAPSHOT_SUFFIX}",
+            "ts": ts,
+            "size": size,
+            "sha256": sha256,
+            "etag": document_etag(raw_text),
+            "agent": agent_name,
+            "reason": reason,
+        }
+
+    def _create_revision_snapshot(
+        self,
+        agent_name: str,
+        rel_path: str,
+        raw_text: str,
+        *,
+        reason: str,
+        ts: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Snapshot ``raw_text`` under ``_archive/revisions/<path>/`` before a destructive write.
+
+        Writes the raw snapshot bytes (``.snapshot``) plus a ``.json`` sidecar with
+        ``{path, ts, size, sha256, agent, etag, reason}``, prunes retention (per-path
+        N newest + bundle-level count/byte caps) and appends a ``SNAPSHOT`` log entry
+        carrying ``[size=N sha256=...]``. Caller must hold the bundle lock.
+        """
+        snapshot_ts = ts or _utc_now_iso()
+        item = self._plan_revision_snapshot(
+            agent_name, rel_path, raw_text, reason=reason, ts=snapshot_ts
+        )
+        if item is None:
+            return None
+        snapshot_abs = self._safe_abs(item["revision_path"])
+        if not snapshot_abs.is_file():
+            _atomic_write_text(snapshot_abs, raw_text)
+        sidecar = {
+            "path": rel_path,
+            "ts": snapshot_ts,
+            "size": item["size"],
+            "sha256": item["sha256"],
+            "agent": agent_name,
+            "etag": item["etag"],
+            "reason": reason,
+        }
+        _atomic_write_text(
+            self._revision_sidecar_for(snapshot_abs),
+            json.dumps(sidecar, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        )
+        self._prune_revisions(rel_path, keep_item=item)
+        self._append_log(
+            agent_name,
+            "SNAPSHOT",
+            f"{rel_path} -> {item['revision_path']} — {reason} "
+            f"[size={item['size']} sha256={item['sha256']}]",
+        )
+        return dict(item)
+
+    def _delete_revision_item(self, revision_path: str) -> None:
+        snap_abs = self._safe_abs(revision_path)
+        for path in (snap_abs, self._revision_sidecar_for(snap_abs)):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        rev_root = (self.root / REVISIONS_DIR).resolve()
+        cur = snap_abs.parent
+        while cur != rev_root and cur != self.root and self.root in cur.parents:
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
+
+    def _revision_files(self, rel_path: str) -> List[Tuple[str, Path]]:
+        rev_dir = self.root / self._revision_dir_rel(rel_path)
+        if not rev_dir.is_dir():
+            return []
+        found: List[Tuple[str, Path]] = []
+        for entry in rev_dir.iterdir():
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            if not entry.name.lower().endswith(REVISION_SNAPSHOT_SUFFIX):
+                continue
+            try:
+                _assert_inside_root(self.root, entry)
+            except OKFSecurityError:
+                continue
+            rev_id = entry.name[: -len(REVISION_SNAPSHOT_SUFFIX)]
+            found.append((rev_id, entry.resolve()))
+        return found
+
+    def _read_revision_item(
+        self, rel_path: str, rev_id: str, snapshot_abs: Path
+    ) -> Dict[str, Any]:
+        """History entry for one snapshot: sidecar metadata + real content fingerprint."""
+        sidecar = self._revision_sidecar_for(snapshot_abs)
+        data: Dict[str, Any] = {}
+        if sidecar.is_file():
+            try:
+                loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict):
+                data = loaded
+        size, sha256 = content_fingerprint(snapshot_abs)
+        try:
+            mtime_ns = snapshot_abs.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        return {
+            "revision": rev_id,
+            "revision_path": snapshot_abs.relative_to(self.root).as_posix(),
+            "ts": str(data.get("ts") or self._ts_from_revision_id(rev_id)),
+            "size": data.get("size") if isinstance(data.get("size"), int) else size,
+            "sha256": str(data.get("sha256") or sha256),
+            "etag": str(data.get("etag") or f"sha256:{sha256[:16]}"),
+            "agent": data.get("agent"),
+            "reason": data.get("reason"),
+            "path": rel_path,
+            "_mtime_ns": mtime_ns,
+        }
+
+    @staticmethod
+    def _revision_sort_key(item: Dict[str, Any]) -> Tuple[str, int, str]:
+        return (
+            str(item.get("ts") or ""),
+            int(item.get("_mtime_ns") or 0),
+            str(item.get("revision") or ""),
+        )
+
+    def _list_revisions(self, rel_path: str) -> List[Dict[str, Any]]:
+        """All snapshots for ``rel_path``, newest first."""
+        items = [
+            self._read_revision_item(rel_path, rev_id, snapshot_abs)
+            for rev_id, snapshot_abs in self._revision_files(rel_path)
+        ]
+        items.sort(key=self._revision_sort_key, reverse=True)
+        return items
+
+    def _all_revisions(self) -> List[Dict[str, Any]]:
+        """Every snapshot in the bundle, newest first (bundle-level retention)."""
+        rev_root = self.root / REVISIONS_DIR
+        if not rev_root.is_dir():
+            return []
+        items: List[Dict[str, Any]] = []
+        for dirpath, dirnames, filenames in os.walk(rev_root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith(".") or not fname.lower().endswith(REVISION_SNAPSHOT_SUFFIX):
+                    continue
+                snap = cur / fname
+                try:
+                    _assert_inside_root(self.root, snap)
+                except OKFSecurityError:
+                    continue
+                rel_path = snap.parent.relative_to(rev_root).as_posix()
+                rev_id = fname[: -len(REVISION_SNAPSHOT_SUFFIX)]
+                items.append(self._read_revision_item(rel_path, rev_id, snap.resolve()))
+        items.sort(key=self._revision_sort_key, reverse=True)
+        return items
+
+    def _prune_revisions(
+        self, rel_path: str, *, keep_item: Optional[Dict[str, Any]] = None
+    ) -> List[str]:
+        """Apply retention: N newest per path, then bundle count/byte caps (oldest first)."""
+        removed: List[str] = []
+        keep_id = (keep_item or {}).get("revision")
+        items = self._list_revisions(rel_path)
+        # Per-path retention: the just-written snapshot always survives; the N-1
+        # newest older snapshots fill the rest of the per-path budget.
+        others = [item for item in items if item["revision"] != keep_id]
+        keep_others = max(0, self.revisions_keep - (1 if keep_item else 0))
+        for item in others[keep_others:]:
+            self._delete_revision_item(item["revision_path"])
+            removed.append(item["revision_path"])
+        # Bundle-level caps across all paths, pruning oldest by sidecar ts.
+        all_items = self._all_revisions()
+        total_bytes = sum(int(item.get("size") or 0) for item in all_items)
+        excess_count = len(all_items) - REVISIONS_BUNDLE_MAX_COUNT
+        keep_rel = (keep_item or {}).get("revision_path")
+        for item in reversed(all_items):  # oldest first
+            if excess_count <= 0 and total_bytes <= REVISIONS_BUNDLE_MAX_BYTES:
+                break
+            if keep_rel and item["revision_path"] == keep_rel:
+                continue
+            self._delete_revision_item(item["revision_path"])
+            removed.append(item["revision_path"])
+            total_bytes -= int(item.get("size") or 0)
+            excess_count -= 1
+        return removed
+
+    @staticmethod
+    def _public_revision_item(item: Dict[str, Any]) -> Dict[str, Any]:
+        return {key: value for key, value in item.items() if not key.startswith("_")}
+
+    def _find_revision(self, rel_path: str, revision: str) -> Dict[str, Any]:
+        want = (revision or "").strip()
+        if not want:
+            raise OKFError(
+                "Invalid 'revision': expected a revision id, a revision_path, or 'latest'."
+            )
+        items = self._list_revisions(rel_path)
+        if not items:
+            raise OKFNotFoundError(
+                f"No revision snapshots for '{rel_path}' in bundle '{self.bundle.name}'."
+            )
+        if want.lower() == "latest":
+            return items[0]
+        want_norm = want.replace("\\", "/")
+        if want_norm.startswith("./"):
+            want_norm = want_norm[2:]
+        want_low = want_norm.lower()
+        compact = re.sub(r"[^0-9a-zA-Z]", "", want).lower()
+        for item in items:
+            rel_low = item["revision_path"].lower()
+            if want_low in (rel_low, item["revision"].lower()):
+                return item
+            if compact and compact in (
+                re.sub(r"[^0-9a-zA-Z]", "", item["revision"]).lower(),
+                item["revision"].split("_", 1)[0].lower(),
+            ):
+                return item
+        raise OKFNotFoundError(
+            f"Revision '{want}' not found for '{rel_path}' in bundle '{self.bundle.name}'."
+        )
+
+    def history(self, rel_path: str, *, limit: int = 20) -> Dict[str, Any]:
+        """List revision snapshots of a live document path, newest first.
+
+        Reads the ``.json`` sidecars under ``_archive/revisions/<path>/`` (and the
+        real snapshot fingerprint) without parsing snapshot content. Returns
+        ``{bundle, path, count, total, limit, revisions}`` where each revision is
+        ``{revision, revision_path, ts, size, sha256, etag, agent, reason, path}``.
+        A document that was never destructively updated returns an empty list.
+        """
+        norm_path = normalize_rel_path(rel_path)
+        if _is_archived_path(norm_path) or _is_revision_path(norm_path):
+            raise OKFError("okf_history expects a live document path, not a path under _archive/.")
+        try:
+            requested = int(limit)
+        except (TypeError, ValueError):
+            raise OKFError("Invalid 'limit': expected an integer.") from None
+        clamped = max(1, min(requested, 100))
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            items = self._list_revisions(norm_path)
+        public = [self._public_revision_item(item) for item in items]
+        page = public[:clamped]
+        return {
+            "bundle": self.bundle.name,
+            "path": norm_path,
+            "count": len(page),
+            "total": len(public),
+            "limit": clamped,
+            "revisions": page,
+        }
+
     def read(self, rel_path: str) -> Dict[str, Any]:
         """Read a document plus its version handle.
 
@@ -2300,7 +2647,7 @@ class OKFStore:
         with ``seq > since_seq``; ``path_prefix`` matches ``path``, ``from_path``
         or ``to_path`` (so both sides of a MOVE/RESTORE match); ``action`` is a
         case-insensitive action name (WRITE, OVERWRITE, UPDATE, MOVE, ARCHIVE,
-        DELETE, RESTORE, REINDEX, INDEX, LINKS, IMPORT, REVERT_IMPORT,
+        DELETE, RESTORE, SNAPSHOT, REINDEX, INDEX, LINKS, IMPORT, REVERT_IMPORT,
         BASELINE).
 
         Paging fields: ``total`` (matched entries), ``count`` (this page),
@@ -3225,12 +3572,55 @@ class OKFStore:
             rendered = dump_document(fm, body)
             self._check_write_size(rendered)
             scope_rel = posixpath.dirname(norm_path)
+
+            # No-op guard (#49): a replace whose effective content (frontmatter
+            # without server timestamps + body) equals the current document is a
+            # true no-op: no snapshot, no log line, no updated_at bump, changed=false.
+            _ignored_keys = ("updated_at", "created_at", "generated")
+
+            def _effective_body(text: str) -> str:
+                clean = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n")
+                if clean and not clean.endswith("\n"):
+                    clean += "\n"
+                return clean
+
+            current_effective = (
+                {k: v for k, v in parsed.frontmatter.items() if k not in _ignored_keys},
+                _effective_body(parsed.body),
+            )
+            new_effective = (
+                {k: v for k, v in fm.items() if k not in _ignored_keys},
+                _effective_body(body),
+            )
+            if current_effective == new_effective:
+                current_version = self._document_version(abs_path, raw)
+                return {
+                    "bundle": self.bundle.name,
+                    "dry_run": bool(dry_run),
+                    "path": norm_path,
+                    "title": new_title,
+                    "mode": mode,
+                    "changed": False,
+                    "snapshot": None,
+                    "etag": current_version["etag"],
+                    "updated_at": current_version["updated_at"],
+                    **self._index_result_fields(False, []),
+                }
+
+            snapshot_reason = "update-replace" if mode == "replace" else "update-append"
+            snapshot: Optional[Dict[str, Any]] = None
             if dry_run:
+                snapshot = self._plan_revision_snapshot(
+                    agent_name, norm_path, raw, reason=snapshot_reason, ts=now
+                )
                 overlay = _DryRunOverlay()
                 overlay.add(norm_path, _index_row_meta(fm, body, norm_path))
                 idx_result = self._predict_scope_chain_indexes(scope_rel, overlay)
             else:
                 bump_bundle_generation(self.bundle)
+                snapshot = self._create_revision_snapshot(
+                    agent_name, norm_path, raw, reason=snapshot_reason, ts=now
+                )
                 _atomic_write_text(abs_path, rendered)
                 idx_result = self._update_scope_chain_indexes(scope_rel)
                 self._append_operation_log(
@@ -3247,6 +3637,8 @@ class OKFStore:
                 "path": norm_path,
                 "title": new_title,
                 "mode": mode,
+                "changed": True,
+                "snapshot": snapshot,
                 "etag": document_etag(rendered),
                 "updated_at": now,
                 **self._index_result_fields(
@@ -3509,6 +3901,7 @@ class OKFStore:
 
             updated_files = [rel_str for _path_obj, rel_str, _text_val in pending_updates]
             archived_to: Optional[str] = None
+            snapshot_meta: Optional[Dict[str, Any]] = None
             if mode == "archive":
                 parsed = parse_document(raw)
                 if not parsed.fm_error:
@@ -3538,6 +3931,10 @@ class OKFStore:
                     _atomic_write_text(archive_abs, archived_text)
                     abs_path.unlink()
             elif not dry_run:
+                # Permanent delete destroys the document: snapshot it first (#49).
+                snapshot_meta = self._create_revision_snapshot(
+                    agent_name, norm_path, raw, reason="delete-permanent"
+                )
                 abs_path.unlink()
 
             index_updated = False
@@ -3545,6 +3942,10 @@ class OKFStore:
             pruned_dirs: List[str] = []
             old_scope = posixpath.dirname(norm_path)
             if dry_run:
+                if mode == "delete":
+                    snapshot_meta = self._plan_revision_snapshot(
+                        agent_name, norm_path, raw, reason="delete-permanent", ts=_utc_now_iso()
+                    )
                 overlay = _DryRunOverlay()
                 overlay.remove(norm_path)
                 if prune_empty:
@@ -3594,6 +3995,7 @@ class OKFStore:
                 "path": norm_path,
                 "mode": mode,
                 "archived_to": archived_to,
+                "snapshot": snapshot_meta,
                 "rewrite_incoming": bool(rewrite_incoming),
                 "links_redirected_to": redirect_rel,
                 "incoming_rewrite_target": rewrite_target,
@@ -3644,6 +4046,12 @@ class OKFStore:
         if not _is_archived_path(src_rel):
             raise OKFError(
                 f"okf_restore requires a path under '{ARCHIVE_DIR}/': '{src_rel}'."
+            )
+        if _is_revision_path(src_rel):
+            raise OKFError(
+                "Revision snapshots under "
+                f"'{REVISIONS_DIR}/' are restored with okf_restore(path=<live path>, revision=<id|latest>), "
+                "not as archived documents."
             )
         rel_under_archive = src_rel[len(ARCHIVE_DIR) + 1 :]
         if not rel_under_archive:
@@ -3764,6 +4172,151 @@ class OKFStore:
                 "incoming_files_updated": updated_files,
                 "etag": restored_etag,
                 "updated_at": now,
+                **self._index_result_fields(
+                    idx_result["index_updated"], idx_result["manual_indexes"]
+                ),
+            }
+
+    def restore_revision(
+        self,
+        agent_name: str,
+        *,
+        rel_path: str,
+        revision: str,
+        overwrite: bool = False,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Write a revision snapshot back as the live document (#49).
+
+        ``revision`` is a revision id, a ``revision_path`` or ``"latest"``. The
+        snapshot bytes are restored with #30 restore semantics: archive marker
+        frontmatter fields are stripped, ``created_at`` is kept and ``updated_at``
+        is bumped to the restore time. The current live content is snapshotted
+        first (reason ``restore-overwrite``) when the document exists.
+
+        Replacing an existing document requires an explicit guard: either
+        ``overwrite=True`` or ``expected_etag`` / ``expected_updated_at`` matching
+        the current live document. Without either, an existing destination raises
+        ``OKFConflictError`` (code ``conflict``); a stale expectation raises
+        ``OKFStaleVersionError`` (code ``stale_version``) and nothing is written.
+        Auto-index files are refreshed and a ``RESTORE`` log entry carrying
+        ``[size=... sha256=...]`` of the restored document is appended.
+        """
+        norm_path = normalize_rel_path(rel_path)
+        if _is_archived_path(norm_path) or _is_revision_path(norm_path):
+            raise OKFError(
+                "okf_restore(revision=...) expects a live document path; archived "
+                "documents are restored without 'revision'."
+            )
+        if _is_reserved_doc_path(norm_path):
+            raise OKFSecurityError(
+                f"Reserved path cannot be restored from a revision: '{norm_path}'."
+            )
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            rev_item = self._find_revision(norm_path, revision)
+            rev_id = str(rev_item["revision"])
+            rev_rel = str(rev_item["revision_path"])
+            snap_abs = self._safe_abs(rev_rel)
+            if not snap_abs.is_file():
+                raise OKFNotFoundError(
+                    f"Revision snapshot '{rev_rel}' not found in bundle '{self.bundle.name}'."
+                )
+            try:
+                raw = snap_abs.read_bytes().decode("utf-8")
+            except OSError as exc:
+                raise OKFError(f"Revision snapshot could not be read: {exc}") from None
+            except UnicodeDecodeError:
+                raise OKFError(
+                    f"Revision snapshot '{rev_rel}' is not valid UTF-8."
+                ) from None
+
+            dst_abs = self._safe_abs(norm_path)
+            exists = dst_abs.is_file()
+            current_raw: Optional[str] = None
+            if exists:
+                current_raw = self._read_text_limited(dst_abs)
+                has_guard = bool(
+                    (expected_etag or "").strip() or (expected_updated_at or "").strip()
+                )
+                if has_guard:
+                    self._check_expected_version(
+                        norm_path,
+                        dst_abs,
+                        current_raw,
+                        expected_etag=expected_etag,
+                        expected_updated_at=expected_updated_at,
+                    )
+                elif not overwrite:
+                    raise OKFConflictError(
+                        f"Destination already exists: '{norm_path}'. Pass overwrite=True or "
+                        "expected_etag / expected_updated_at to replace it with a revision snapshot."
+                    )
+            elif (expected_etag or "").strip() or (expected_updated_at or "").strip():
+                # The document is gone: an expectation cannot be satisfied.
+                raise OKFStaleVersionError(
+                    f"Stale version for '{norm_path}': document does not exist, so "
+                    "expected_etag / expected_updated_at cannot match."
+                )
+
+            parsed = parse_document(raw)
+            now = _utc_now_iso()
+            if not parsed.fm_error:
+                fm = dict(parsed.frontmatter)
+                for archived_key in ARCHIVE_MARKER_FIELDS:
+                    fm.pop(archived_key, None)
+                fm.update(_server_owned_frontmatter(updated_at=now))
+                restored_text = dump_document(fm, parsed.body)
+            else:
+                restored_text = raw
+            self._check_write_size(restored_text)
+            restored_etag = document_etag(restored_text)
+            restored_size, restored_sha = _text_fingerprint(restored_text)
+
+            # Snapshot the content being overwritten before writing (#49).
+            snapshot_meta: Optional[Dict[str, Any]] = None
+            if exists and current_raw:
+                snapshot_meta = self._create_revision_snapshot(
+                    agent_name,
+                    norm_path,
+                    current_raw,
+                    reason="restore-overwrite",
+                    ts=now,
+                )
+
+            bump_bundle_generation(self.bundle)
+            _atomic_write_text(dst_abs, restored_text)
+            idx_result = self._update_scope_chain_indexes(posixpath.dirname(norm_path))
+            # The fingerprint suffix is carried inline by the RESTORE summary (#49);
+            # index rewrites are logged as INDEX entries so the #47 audit keeps
+            # tracking the rewritten index.md files.
+            self._append_operation_log(
+                agent_name,
+                "RESTORE",
+                f"{rev_rel} -> {norm_path} — revision {rev_id} "
+                f"[size={restored_size} sha256={restored_sha}]",
+                fingerprint_path=None,
+                index_changes=idx_result["index_files"],
+            )
+
+            return {
+                "bundle": self.bundle.name,
+                "action": "restore_revision",
+                "path": norm_path,
+                "to_path": norm_path,
+                "from_path": rev_rel,
+                "revision": rev_id,
+                "revision_path": rev_rel,
+                "revision_etag": rev_item.get("etag"),
+                "revision_sha256": rev_item.get("sha256"),
+                "overwritten": exists,
+                "snapshot": snapshot_meta,
+                "etag": restored_etag,
+                "updated_at": now,
+                "size": restored_size,
+                "sha256": restored_sha,
                 **self._index_result_fields(
                     idx_result["index_updated"], idx_result["manual_indexes"]
                 ),
