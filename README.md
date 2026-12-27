@@ -41,7 +41,7 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 
 | Tool | Access | Purpose |
 | :--- | :---: | :--- |
-| `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
+| `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) plus per-bundle stats: `document_count` (live documents, same count as `okf_audit`), `archived_count` (documents under `_archive/`), `last_updated` (newest timestamp in the bundle log; `null` when none, never a file-mtime guess) and `log_truncated` (true when the log scan hit its byte budget). Stats come from one memoized, ACL-scoped `bundle_stats()` shared with `okf_audit` |
 | `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope |
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination. Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document, plus its version handle (`etag`, `updated_at`) |
@@ -109,6 +109,8 @@ Each query token must match (AND); matching is per field with exact substring hi
    uv pip install -r requirements.txt
    ```
 
+   `pyproject.toml` (`[project]`) is the single source of truth for the version, `requires-python` (`>=3.11`) and dependencies. `requirements.txt` is kept in sync as a compatibility file for the commands above; a unit test parses both files and fails if their dependency sets drift. `[tool.uv] package = false` means `uv run ...` works directly from the checkout without building or installing the project.
+
 2. Copy `.env.example` → `.env` and `config.example.yaml` → `config.yaml`.
 
 3. Define strong random tokens in `.env` and configure your bundle paths & per-agent `ro`/`rw` grants in `config.yaml`. Changes to `config.yaml` hot-reload automatically on the next request; `.env` values are read at server startup, so restart the server after changing tokens.
@@ -124,8 +126,15 @@ Each query token must match (AND); matching is per field with exact substring hi
    curl http://127.0.0.1:8765/health
    ```
    ```json
-   {"status":"online","transport":"streamable-http","storage":"okf","okf_version":"0.3"}
+   {"status":"online","transport":"streamable-http","storage":"okf","okf_version":"0.3","server_version":"0.4.0","started_at":"2026-12-27T15:00:00Z","schema_hash":"sha256:d87dd79a6e7d76d6","contract_hash":"sha256:e2c7eba053673e5d"}
    ```
+   `GET /health` stays unauthenticated and returns only server-level scalars/ids (no bundle paths or document names). The four historical keys keep their exact values; the new fields are:
+   - `server_version` — public release number read from `pyproject.toml` (`[project].version`) at startup; also sent as the MCP `initialize` `serverInfo.version`.
+   - `started_at` — process start time, ISO 8601 UTC (one startup boundary shared with the hashes).
+   - `schema_hash` — `sha256:` + first 16 hex of the canonical JSON (`sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False`, UTF-8) of the sorted `tools/list` entries projected to `{name, description, inputSchema}`. Compute the same hash from your cached `tools/list` and compare it with one call to detect a stale client tool cache.
+   - `contract_hash` — the same canonical form on `{name, inputSchema}` only: a breaking-change signal that ignores description edits.
+
+   Both hashes are computed once at startup (values change whenever the tool list changes; the example shows the 12-tool server). Set `HEALTH_DETAIL=full` to additionally return `git_sha`, `git_branch` and `build_date`; by default those build details are omitted.
 
 5. Connect your MCP client (the server speaks **Streamable HTTP** at `/mcp` with Bearer token auth; the legacy SSE transport has been removed):
    ```json
@@ -197,8 +206,9 @@ A minimal one-bundle, one-agent path from an empty checkout to the first documen
    ```
    ```bash
    curl http://127.0.0.1:8765/health
-   # {"status":"online","transport":"streamable-http","storage":"okf","okf_version":"0.3"}
+   # {"status":"online","transport":"streamable-http","storage":"okf","okf_version":"0.3","server_version":"0.4.0","started_at":"2026-12-27T15:00:00Z","schema_hash":"sha256:d87dd79a6e7d76d6","contract_hash":"sha256:e2c7eba053673e5d"}
    ```
+   The health payload is documented in [Setup](#setup); `schema_hash`/`contract_hash` let a client tell whether its cached tool list is stale without a full `tools/list` round-trip.
 
 4. Connect your MCP client to `http://127.0.0.1:8765/mcp` with your token:
    ```json
@@ -322,7 +332,7 @@ When a tool fails it returns an MCP error result (`isError: true`) whose payload
 ## Deploying safely
 
 - **Bind address and port.** `server.host` defaults to `0.0.0.0` when omitted (code fallback `MCP_HOST`, then `0.0.0.0`) and `server.port` falls back to `MCP_PORT` or `8000`; `config.example.yaml` sets `host: "0.0.0.0"` and `port: 8765` to match the examples above. `python server.py` uses the config values while `uvicorn server:app --host ... --port ...` overrides them on the command line. Bind `127.0.0.1` for local-only use; `0.0.0.0` exposes every network interface.
-- **Authentication, no built-in TLS.** `/mcp` requires a per-agent Bearer token (`Authorization: Bearer <token>`); tokens are the only auth and the server itself speaks plain HTTP. `/health` is unauthenticated and reports only status/version. Token comparison is constant-time; duplicate tokens fail config validation, and unresolved `${VAR}` references skip the agent with a warning in the logs.
+- **Authentication, no built-in TLS.** `/mcp` requires a per-agent Bearer token (`Authorization: Bearer <token>`); tokens are the only auth and the server itself speaks plain HTTP. `/health` is unauthenticated by design (startup checks, reverse-proxy probes) and reports only server-level scalars/ids — status, versions, `started_at` and the tool-schema hashes, never bundle paths or document names. Set `HEALTH_DETAIL=full` to include git build details. Token comparison is constant-time; duplicate tokens fail config validation, and unresolved `${VAR}` references skip the agent with a warning in the logs.
 - **Network exposure.** For LAN or remote use, restrict the port with a host firewall (e.g. `ufw` on Linux or macOS firewall rules) and connect over a VPN/mesh network (Tailscale, WireGuard) or an SSH tunnel. If clients connect over the internet, put a TLS-terminating reverse proxy (nginx, Caddy, ...) in front of it that forwards `/mcp` and the `Authorization` header. Never expose `0.0.0.0` directly to the public internet.
 - **Secrets stay out of Git.** `.env`, `config.yaml`, `vault/`, `*.db*` and `user_tokens.json` are already in `.gitignore`. Commit only `.env.example`, `config.example.yaml`, and documentation; generate long random tokens and keep them in `.env`, referenced from `config.yaml` as `${ENV_VAR}`.
 - **Config hot-reload vs. token rotation.** Edits to `config.yaml` (bundles, per-agent `ro`/`rw` grants, `${VAR}` references, `max_file_bytes`) hot-reload on the next request; an invalid `config.yaml` makes authenticated requests fail with HTTP 503 until fixed. `.env` is loaded into the process environment at startup, so changing token values or adding a variable in `.env` requires a restart. Changes to `server.host`/`server.port` also take effect only after a restart.

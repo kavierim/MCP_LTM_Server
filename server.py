@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import logging
 import os
+import subprocess
+import tomllib
 from contextlib import asynccontextmanager
-from typing import List, Optional, Tuple
+from datetime import datetime, timezone
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import uvicorn
 from dotenv import load_dotenv
@@ -28,6 +34,67 @@ from okf_store import (
 )
 
 load_dotenv()
+
+_REPO_ROOT = Path(__file__).resolve().parent
+_PYPROJECT_PATH = _REPO_ROOT / "pyproject.toml"
+_PACKAGE_NAME = "okf-mcp-server"
+
+
+def read_project_version(pyproject_path: Path = _PYPROJECT_PATH) -> str:
+    """Read ``[project].version`` from pyproject.toml (single source of truth).
+
+    Falls back to installed package metadata when the checkout file is not
+    readable, and to ``"unknown"`` when neither yields a version.
+    """
+    try:
+        with Path(pyproject_path).open("rb") as fh:
+            data = tomllib.load(fh)
+        version = str(data.get("project", {}).get("version", "")).strip()
+        if version:
+            return version
+    except (OSError, tomllib.TOMLDecodeError, ValueError, AttributeError):
+        pass
+    try:
+        return importlib_metadata.version(_PACKAGE_NAME)
+    except importlib_metadata.PackageNotFoundError:
+        return "unknown"
+
+
+# Public release number exposed as /health.server_version and MCP
+# initialize serverInfo.version. Bump only in pyproject.toml.
+__version__ = read_project_version()
+# Process start time: one boundary for started_at and the tool-schema hashes.
+SERVER_STARTED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+HEALTH_DETAIL_FULL = os.getenv("HEALTH_DETAIL", "").strip().lower() == "full"
+
+
+def _git_output(args: List[str]) -> str:
+    """Run a read-only git command in the repo checkout; '' on any failure."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(_REPO_ROOT), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def collect_build_details() -> Dict[str, str]:
+    """Build details exposed only behind HEALTH_DETAIL=full (never by default)."""
+    if not (_REPO_ROOT / ".git").exists():
+        return {"git_sha": "", "git_branch": "", "build_date": ""}
+    return {
+        "git_sha": _git_output(["rev-parse", "--short", "HEAD"]),
+        "git_branch": _git_output(["rev-parse", "--abbrev-ref", "HEAD"]),
+        "build_date": _git_output(["log", "-1", "--format=%cI"]),
+    }
+
+
+_BUILD_DETAILS: Dict[str, str] = collect_build_details() if HEALTH_DETAIL_FULL else {}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -186,6 +253,7 @@ class AuthContextMiddleware:
 
 mcp = MCPServer(
     "OKF-Memory",
+    version=__version__,
     instructions=(
         "Single-user multi-bundle Open Knowledge Format (OKF v0.3) memory server. "
         "Start by calling okf_bundles to see which bundles are accessible ('ro' or 'rw'), "
@@ -199,17 +267,30 @@ mcp = MCPServer(
 @mcp.tool()
 def okf_bundles() -> CallToolResult:
     """List OKF bundles accessible to this agent with purpose and access mode ('ro' or 'rw')."""
+    # Each bundle entry also carries stats from the canonical bundle_stats()
+    # memo: document_count (live documents, same count as okf_audit),
+    # archived_count (documents under _archive/), last_updated (newest
+    # timestamp in the bundle log; null when none) and log_truncated (true when
+    # the log scan hit its byte budget). Only granted bundles are listed.
     try:
         agent, cfg = _get_ctx()
-        items = [
-            {
-                "name": name,
-                "access": mode,
-                "default": name == agent.default_bundle,
-                "description": cfg.bundles[name].description,
-            }
-            for name, mode in sorted(agent.bundles.items())
-        ]
+        items = []
+        for name, mode in sorted(agent.bundles.items()):
+            bundle_cfg = cfg.bundles[name]
+            store = OKFStore(bundle_cfg, max_file_bytes=cfg.max_file_bytes)
+            stats = store.bundle_stats()
+            items.append(
+                {
+                    "name": name,
+                    "access": mode,
+                    "default": name == agent.default_bundle,
+                    "description": bundle_cfg.description,
+                    "document_count": stats["document_count"],
+                    "archived_count": stats["archived_count"],
+                    "last_updated": stats["last_updated"],
+                    "log_truncated": stats["log_truncated"],
+                }
+            )
         return _ok_result({"agent": agent.name, "okf_version": OKF_VERSION, "bundles": items})
     except OKFError as exc:
         return _error_result(exc)
@@ -725,14 +806,81 @@ app.add_middleware(AuthMiddleware)
 app.mount("/mcp", streamable)
 
 
-@app.get("/health")
-def health_check():
-    return {
+def tools_schema_hashes(mcp_server: MCPServer) -> Tuple[str, str]:
+    """Return ``(schema_hash, contract_hash)`` for the registered tools.
+
+    Fixed projection (documented in README): every tool entry is exactly
+    ``{"name", "description", "inputSchema"}`` - today that is already what
+    ``tools/list`` returns, so the projection is the identity. Entries are
+    sorted by ``name`` and serialized as canonical JSON (``sort_keys=True``,
+    ``separators=(",", ":")``, ``ensure_ascii=False``, UTF-8) before sha256; the
+    exposed value is ``"sha256:" + first 16 hex``. ``contract_hash`` uses the
+    same canonical form on ``{"name", "inputSchema"}`` only (a breaking-change
+    signal; description edits do not move it).
+    """
+    entries: List[Dict[str, Any]] = []
+    for tool in mcp_server._tool_manager.list_tools():
+        entries.append(
+            {
+                "name": str(tool.name),
+                "description": tool.description or "",
+                "inputSchema": tool.parameters or {},
+            }
+        )
+    entries.sort(key=lambda item: item["name"])
+
+    def _hash(items: List[Dict[str, Any]]) -> str:
+        blob = json.dumps(
+            items, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        return "sha256:" + hashlib.sha256(blob).hexdigest()[:16]
+
+    contract = [
+        {"name": item["name"], "inputSchema": item["inputSchema"]} for item in entries
+    ]
+    return _hash(entries), _hash(contract)
+
+
+# Computed once at startup (same boundary as started_at): tools/list only
+# changes on restart, so /health never hashes per request.
+TOOLS_SCHEMA_HASH, TOOLS_CONTRACT_HASH = tools_schema_hashes(mcp)
+
+
+def build_health_payload(
+    *,
+    detail: bool = False,
+    build_details: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Payload for GET /health: server-level scalars/ids only, no paths or names.
+
+    Default keys are the historical four (status/transport/storage/okf_version)
+    plus server_version, started_at and the two tool-schema hashes. git sha /
+    branch / build date are added only when ``detail`` is True
+    (HEALTH_DETAIL=full).
+    """
+    payload: Dict[str, Any] = {
         "status": "online",
         "transport": "streamable-http",
         "storage": "okf",
         "okf_version": OKF_VERSION,
+        "server_version": __version__,
+        "started_at": SERVER_STARTED_AT,
+        "schema_hash": TOOLS_SCHEMA_HASH,
+        "contract_hash": TOOLS_CONTRACT_HASH,
     }
+    if detail:
+        details = build_details if build_details is not None else collect_build_details()
+        for key in ("git_sha", "git_branch", "build_date"):
+            payload[key] = details.get(key, "")
+    return payload
+
+
+@app.get("/health")
+def health_check():
+    return build_health_payload(
+        detail=HEALTH_DETAIL_FULL,
+        build_details=_BUILD_DETAILS if HEALTH_DETAIL_FULL else None,
+    )
 
 
 if __name__ == "__main__":
