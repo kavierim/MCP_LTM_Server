@@ -58,6 +58,9 @@ class ServerConfig:
     bundles: Dict[str, BundleConfig]
     agents: Dict[str, AgentProfile]
     max_file_bytes: int = 512 * 1024
+    # Extra directories that okf_import may read from (the bundle root itself
+    # is always allowed). Configured via server.import_roots in config.yaml.
+    import_roots: Tuple[Path, ...] = ()
 
     def authenticate(self, raw_token: str) -> Optional[AgentProfile]:
         """Constant-time lookup across all valid agent tokens."""
@@ -158,6 +161,21 @@ def load_config(config_path: str | Path) -> ServerConfig:
         raise ConfigError("'bundles' must be a non-empty mapping.")
 
     base_dir = path.resolve().parent
+
+    import_roots_raw = server_raw.get("import_roots") or []
+    if not isinstance(import_roots_raw, list):
+        raise ConfigError("'server.import_roots' must be a list of directory paths.")
+    import_roots: list[Path] = []
+    for item in import_roots_raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError("'server.import_roots' entries must be non-empty path strings.")
+        raw_root = Path(os.path.expandvars(item)).expanduser()
+        resolved_root = (
+            (base_dir / raw_root).resolve() if not raw_root.is_absolute() else raw_root.resolve()
+        )
+        if resolved_root not in import_roots:
+            import_roots.append(resolved_root)
+
     bundles: Dict[str, BundleConfig] = {}
     for name, cfg in bundles_raw.items():
         if not isinstance(name, str) or not _BUNDLE_NAME_RE.match(name):
@@ -232,6 +250,7 @@ def load_config(config_path: str | Path) -> ServerConfig:
         bundles=bundles,
         agents=agents,
         max_file_bytes=max_file_bytes,
+        import_roots=tuple(import_roots),
     )
 
 

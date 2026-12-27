@@ -551,6 +551,53 @@ def okf_reindex(
         return _error_result(exc)
 
 
+@mcp.tool()
+def okf_import(
+    source_dir: str = "",
+    bundle: Optional[str] = None,
+    scope: str = "",
+    doc_type: str = "note",
+    overwrite: bool = False,
+    dry_run: bool = True,
+) -> CallToolResult:
+    """
+    Bulk-import a plain Markdown folder (e.g. an Obsidian vault or docs/ tree) into
+    an OKF bundle as valid documents (requires 'rw' access).
+
+    'source_dir' is relative to the bundle root ('' = the bundle root itself); an
+    absolute path must resolve inside the bundle root or one of the directories
+    listed in server.import_roots. The folder structure is mirrored under 'scope'.
+
+    Per Markdown file: 'title' from the first H1 (fallback: filename), 'type' from
+    'doc_type' (default note) unless already set, 'description' from the first
+    paragraph, 'created_at'/'updated_at' from the file's mtime (UTC ISO-8601);
+    existing frontmatter keys are preserved. Hidden folders (.obsidian, .git),
+    _archive/, reserved names (index.md, log.md), and non-Markdown files are skipped.
+
+    Dry run is the default: 'would_create' / 'would_overwrite' / 'would_skip'
+    report the plan without writing. Existing destination documents are never
+    overwritten unless overwrite=True (which preserves created_at and bumps
+    updated_at); collisions are reported in 'would_skip' / 'skipped'. A real run
+    writes the documents, refreshes the auto-index blocks for every touched scope
+    (and parent scopes), and appends IMPORT entries to log.md.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        _agent, cfg = _get_ctx()
+        result = store.import_markdown_folder(
+            agent.name,
+            source_dir=source_dir,
+            scope=scope,
+            doc_type=doc_type,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            allowed_roots=cfg.import_roots,
+        )
+        return _ok_result(result)
+    except OKFError as exc:
+        return _error_result(exc)
+
+
 # --- FastAPI & Auth Middleware ---
 
 # Streamable HTTP transport. Built with path "/" so that mounting it at "/mcp"

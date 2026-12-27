@@ -371,6 +371,41 @@ def _extract_title(frontmatter: Dict[str, Any], body: str, rel_path: str) -> str
     return stem.replace("-", " ").replace("_", " ").strip() or rel_path
 
 
+def _extract_first_paragraph(body: str, max_len: int = 200) -> str:
+    """Return a one-line description from the first prose paragraph of a Markdown body.
+
+    Leading headings, HTML comments, code fences, and blank lines are skipped;
+    the first block of consecutive prose lines is joined with single spaces.
+    """
+    if not body:
+        return ""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    para: List[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            if para:
+                break
+            continue
+        if in_fence:
+            continue
+        if not stripped:
+            if para:
+                break
+            continue
+        if stripped.startswith("#") or stripped.startswith("<!--"):
+            if para:
+                break
+            continue
+        para.append(stripped)
+    text = re.sub(r"\s+", " ", " ".join(para)).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
 def _relative_link(from_rel_path: str, to_rel_path: str) -> str:
     """Compute a POSIX relative link path from one bundle file to another."""
     from_dir = posixpath.dirname(from_rel_path) or "."
@@ -648,15 +683,24 @@ class OKFStore:
         return entries
 
     def _append_log(self, agent_name: str, action: str, summary: str) -> None:
-        """Append an entry to ``log.md`` under its ISO date heading (OKF v0.3 §9).
+        """Append one entry to ``log.md`` under its ISO date heading (OKF v0.3 §9)."""
+        self._append_log_entries(agent_name, action, [summary])
+
+    def _append_log_entries(self, agent_name: str, action: str, summaries: Sequence[str]) -> None:
+        """Append several entries at once to ``log.md`` under its ISO date heading.
 
         ``log.md`` carries no frontmatter; entries sit under ``## YYYY-MM-DD``
         headings with newest dates first.  Legacy files are appended to in place.
+        Bulk operations (import) use this to rewrite ``log.md`` once per run.
         """
+        if not summaries:
+            return
         log_path = self._safe_abs("log.md")
         ts = _utc_now_iso()
         today = ts[:10]
-        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip()
+        entry = "\n".join(
+            f"- {ts} [{agent_name}] {action} {summary}".rstrip() for summary in summaries
+        )
         if not log_path.is_file():
             _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
             return
@@ -2176,6 +2220,273 @@ class OKFStore:
                 "dry_run": dry_run,
                 "actions": actions,
                 "pruned_dirs": sorted(pruned_dirs),
+            }
+
+    # --- Bulk Import ---
+
+    def _resolve_import_source(
+        self, source_dir: str, allowed_roots: Sequence[Path]
+    ) -> Path:
+        """Resolve an import source folder inside the bundle root or an allowed import root.
+
+        Relative paths are resolved against the bundle root. Absolute paths must
+        resolve inside the bundle root or one of ``allowed_roots`` (configured via
+        ``server.import_roots``); anything else raises ``OKFSecurityError`` after
+        the same symlink/escape checks used everywhere else.
+        """
+        raw = (source_dir or "").strip()
+        if not raw:
+            return self.root
+        candidate = Path(os.path.expanduser(raw))
+        if candidate.is_absolute() or re.match(r"^[a-zA-Z]:", raw):
+            try:
+                return _assert_inside_root(self.root, candidate)
+            except OKFSecurityError:
+                for allowed in allowed_roots:
+                    try:
+                        return _assert_inside_root(Path(allowed), candidate)
+                    except OKFSecurityError:
+                        continue
+            raise OKFSecurityError(
+                f"Import source '{source_dir}' is outside the bundle root and not in an allowed import root."
+            )
+        norm_rel = normalize_rel_path(raw, allow_empty=True)
+        if _is_archived_path(norm_rel):
+            raise OKFSecurityError("Cannot import from _archive/.")
+        return self._safe_abs(norm_rel)
+
+    def _scan_import_source(self, source_root: Path) -> List[Tuple[str, Path]]:
+        """List Markdown files under a source folder: hidden dirs, _archive and non-md are skipped."""
+        files: List[Tuple[str, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(source_root):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d != ARCHIVE_DIR
+            )
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith(".") or not fname.lower().endswith(".md"):
+                    continue
+                full = cur / fname
+                try:
+                    resolved = _assert_inside_root(source_root, full)
+                except OKFSecurityError:
+                    continue  # symlink escaping the source root
+                rel_src = full.relative_to(source_root).as_posix()
+                files.append((rel_src, resolved))
+        files.sort(key=lambda pair: pair[0].lower())
+        return files
+
+    def import_markdown_folder(
+        self,
+        agent_name: str,
+        *,
+        source_dir: str = "",
+        scope: str = "",
+        doc_type: str = "note",
+        overwrite: bool = False,
+        dry_run: bool = True,
+        allowed_roots: Sequence[Path] = (),
+    ) -> Dict[str, Any]:
+        """Bulk-import a plain Markdown folder into the bundle as OKF documents.
+
+        One import call touches the whole tree in a single lock: per Markdown
+        file it derives a valid OKF frontmatter while preserving existing keys
+        (``title`` from the first H1 or the filename, ``type`` from
+        ``doc_type`` unless already set, ``description`` from the first prose
+        paragraph, ``created_at``/``updated_at`` from the file's mtime in UTC
+        ISO-8601). Hidden folders (``.obsidian``, ``.git``), ``_archive/``, and
+        non-Markdown files are skipped. Destination paths mirror the source
+        tree under ``scope``.
+
+        Collisions with existing documents are skipped and reported
+        (``would_skip`` with ``reason: "exists"``) unless ``overwrite=True``;
+        overwriting preserves the existing document's ``created_at`` and bumps
+        ``updated_at`` to the import time. Reserved names (``index.md``,
+        ``log.md``) and files with invalid YAML frontmatter are skipped too.
+
+        ``dry_run=True`` (default) only reports the plan (``would_create`` /
+        ``would_overwrite`` / ``would_skip``) and writes nothing. A real run
+        writes the documents, builds auto-index blocks for every touched scope
+        (and parent scopes), and appends one ``IMPORT`` entry per document to
+        ``log.md``.
+        """
+        norm_scope = normalize_rel_path(scope, allow_empty=True)
+        if _is_archived_path(norm_scope):
+            raise OKFSecurityError("Cannot import into _archive/.")
+        norm_type = normalize_type(doc_type)
+        source_root = self._resolve_import_source(source_dir, allowed_roots)
+        if not source_root.is_dir():
+            raise OKFNotFoundError(
+                f"Import source directory not found in bundle '{self.bundle.name}': '{source_dir or '.'}'."
+            )
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            source_files = self._scan_import_source(source_root)
+            would_create: List[Dict[str, str]] = []
+            would_overwrite: List[Dict[str, str]] = []
+            would_skip: List[Dict[str, str]] = []
+            created: List[Dict[str, str]] = []
+            overwritten: List[Dict[str, str]] = []
+            skipped: List[Dict[str, str]] = []
+            touched_targets: List[str] = []
+            log_summaries: List[str] = []
+            planned_targets: set[str] = set()
+            now = _utc_now_iso()
+
+            def _record_skip(source: str, target: str, reason: str) -> None:
+                entry = {"source": source, "path": target, "reason": reason}
+                would_skip.append(entry)
+                if not dry_run:
+                    skipped.append(entry)
+
+            for rel_src, src_abs in source_files:
+                try:
+                    rel_target = normalize_rel_path(
+                        f"{norm_scope}/{rel_src}" if norm_scope else rel_src,
+                        expect_md=True,
+                    )
+                except OKFSecurityError as exc:
+                    _record_skip(rel_src, rel_src, f"invalid_path: {exc}")
+                    continue
+                if _is_reserved_doc_path(rel_target):
+                    _record_skip(rel_src, rel_target, "reserved_name")
+                    continue
+                target_key = rel_target.lower()
+                if target_key in planned_targets:
+                    _record_skip(rel_src, rel_target, "duplicate_target")
+                    continue
+                abs_target = self._safe_abs(rel_target)
+                existing = _resolve_existing_ci_collision(
+                    abs_target.parent, posixpath.basename(rel_target)
+                )
+                if existing is not None and not overwrite:
+                    _record_skip(rel_src, rel_target, "exists")
+                    continue
+
+                try:
+                    raw = self._read_text_limited(src_abs)
+                except OKFError as exc:
+                    _record_skip(rel_src, rel_target, f"unreadable: {exc}")
+                    continue
+                parsed = parse_document(raw)
+                if parsed.fm_error:
+                    _record_skip(rel_src, rel_target, f"invalid_frontmatter: {parsed.fm_error}")
+                    continue
+
+                body = parsed.body.replace("\r\n", "\n").replace("\r", "\n")
+                title = _extract_title(parsed.frontmatter, body, rel_src)
+                source_mtime = _iso_from_mtime(src_abs)
+
+                existing_fm: Dict[str, Any] = {}
+                if existing is not None and existing.is_file():
+                    try:
+                        ex_parsed = parse_document(self._read_text_limited(existing))
+                        if not ex_parsed.fm_error:
+                            existing_fm = ex_parsed.frontmatter
+                    except OKFError:
+                        existing_fm = {}
+
+                fm: Dict[str, Any] = dict(parsed.frontmatter)
+                if not fm:
+                    fm["type"] = norm_type
+                    fm["title"] = title
+                    desc = _extract_first_paragraph(body)
+                    if desc:
+                        fm["description"] = desc
+                else:
+                    if not str(fm.get("title") or "").strip():
+                        fm["title"] = title
+                    if not str(fm.get("type") or "").strip():
+                        fm["type"] = norm_type
+                    elif isinstance(fm.get("type"), str):
+                        fm["type"] = normalize_type(fm["type"])
+                    if not str(fm.get("description") or "").strip():
+                        desc = _extract_first_paragraph(body)
+                        if desc:
+                            fm["description"] = desc
+
+                if not str(fm.get("created_at") or "").strip():
+                    created_existing = str(existing_fm.get("created_at") or "").strip()
+                    fm["created_at"] = created_existing or source_mtime or now
+                if existing is not None:
+                    # Overwriting an existing document is a modification event.
+                    fm["updated_at"] = now
+                elif not str(fm.get("updated_at") or "").strip():
+                    fm["updated_at"] = source_mtime or now
+
+                rendered = dump_document(fm, body)
+                try:
+                    self._check_write_size(rendered)
+                except OKFError as exc:
+                    _record_skip(rel_src, rel_target, f"too_large: {exc}")
+                    continue
+
+                entry = {"source": rel_src, "path": rel_target, "title": title}
+                if existing is not None:
+                    would_overwrite.append(entry)
+                else:
+                    would_create.append(entry)
+                planned_targets.add(target_key)
+
+                if dry_run:
+                    continue
+
+                _atomic_write_text(abs_target, rendered)
+                touched_targets.append(rel_target)
+                if existing is not None:
+                    overwritten.append(entry)
+                    log_summaries.append(f"{rel_target} — {title} (overwrite)")
+                else:
+                    created.append(entry)
+                    log_summaries.append(f"{rel_target} — {title}")
+
+            index_updated = False
+            manual_indexes: List[str] = []
+            log_appended = 0
+            if not dry_run and touched_targets:
+                scopes: set[str] = set()
+                for rel_target in touched_targets:
+                    cur = posixpath.dirname(rel_target)
+                    while True:
+                        scopes.add(cur)
+                        if not cur:
+                            break
+                        cur = posixpath.dirname(cur)
+                for sc in sorted(scopes, key=lambda s: (s.count("/"), s)):
+                    if sc and not self._safe_abs(sc).is_dir():
+                        continue
+                    changed, status = self._update_index_for_scope(sc, allow_add_markers=False)
+                    if changed:
+                        index_updated = True
+                    if status == "skipped_manual_index":
+                        manual_indexes.append("index.md" if not sc else f"{sc}/index.md")
+                self._append_log_entries(agent_name, "IMPORT", log_summaries)
+                log_appended = len(log_summaries)
+
+            try:
+                display_source = source_root.relative_to(self.root).as_posix()
+                if display_source == ".":
+                    display_source = ""
+            except ValueError:
+                display_source = str(source_root)
+
+            return {
+                "bundle": self.bundle.name,
+                "source_dir": display_source,
+                "scope": norm_scope,
+                "doc_type": norm_type,
+                "dry_run": bool(dry_run),
+                "overwrite": bool(overwrite),
+                "would_create": would_create,
+                "would_overwrite": would_overwrite,
+                "would_skip": would_skip,
+                "created": created,
+                "overwritten": overwritten,
+                "skipped": skipped,
+                "index_updated": index_updated,
+                "index_warning": self._index_manual_warning(manual_indexes),
+                "log_entries": log_appended,
             }
 
 

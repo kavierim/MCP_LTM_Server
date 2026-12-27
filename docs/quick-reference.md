@@ -133,6 +133,17 @@ Recovery workflow:
 3. Apply normal maintenance with `okf_reindex(dry_run=false)` (it also prunes empty subdirectories by default; preview that with `okf_reindex(dry_run=true)`).
 4. `okf_reindex` never rewrites document frontmatter; it only creates/updates index blocks and prunes empty directories.
 
+## Bulk import (`okf_import`)
+
+`okf_import(source_dir, bundle=None, scope="", doc_type="note", overwrite=False, dry_run=True)` imports a plain Markdown folder tree (Obsidian vault, `docs/`) into an `rw` bundle:
+
+- `source_dir` is relative to the bundle root (`""` = bundle root) or absolute inside the bundle root / a `server.import_roots` directory.
+- Destination paths mirror the source tree under `scope`.
+- Per file: existing frontmatter keys are preserved; missing `title` (first H1, else filename), `type` (`doc_type` or existing, normalized lowercase), `description` (first paragraph), `created_at` / `updated_at` (file mtime, UTC ISO-8601) are added. Body stays verbatim.
+- Hidden dirs (`.obsidian/`, `.git/`), `_archive/`, `index.md`, `log.md`, and non-Markdown files are skipped. Files with invalid YAML frontmatter are reported in `would_skip` / `skipped` with `reason: "invalid_frontmatter"`.
+- Existing destination documents are skipped (`reason: "exists"`) unless `overwrite=true`; overwriting keeps the existing `created_at` and bumps `updated_at`.
+- `dry_run=true` (default) writes nothing and returns `would_create` / `would_overwrite` / `would_skip`. A real run returns `created` / `overwritten` / `skipped`, refreshes auto-index blocks for every touched folder and parent scope, and appends `IMPORT` entries to `log.md`.
+
 ## `_archive/` and archiving
 
 - `okf_delete(path)` defaults to `mode="archive"`: the file is moved to `_archive/<original-path>`. If that path is already occupied, the archive copy gets a `-YYYYMMDDTHHMMSSZ` suffix before `.md`.

@@ -37,7 +37,7 @@ Managed sections in `index.md` sit between `<!-- okf:auto-index:start -->` and `
 
 Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 
-## MCP Tools (11)
+## MCP Tools (12)
 
 | Tool | Access | Purpose |
 | :--- | :---: | :--- |
@@ -52,6 +52,7 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard for the source document; returns the moved document's `etag` / `updated_at` |
 | `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard |
 | `okf_reindex` | `rw` | Rebuild auto-index blocks (dry-run lists `would_add` / `would_remove` entries) and prune empty dirs (`dry_run=True` by default) |
+| `okf_import` | `rw` | Bulk-import a plain Markdown folder (Obsidian vault, `docs/`) into a scope: adds OKF frontmatter (title from first H1/filename, type, description from first paragraph, timestamps from mtime) while preserving existing keys; refreshes auto-index blocks and `log.md`; dry-run by default (`would_create` / `would_overwrite` / `would_skip`) |
 
 Recommended `doc_type` values (canonical lowercase): `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`. See [docs/quick-reference.md](docs/quick-reference.md) for the OKF v0.3 document format: frontmatter fields, reserved files, `_archive/`, auto-index markers, and relative-link rules.
 
@@ -88,6 +89,17 @@ Each query token must match (AND); matching is per field with exact substring hi
 
 - **Finnish inflection / typos (`fuzzy=True`, default):** a token with *no* exact hit may still match when a document word starts with the token's first 6 characters (e.g. `työkaluja` → `Työkalut`, tokens of ≥ 5 chars) or when a word is within Levenshtein distance ≤ 2 (tokens of ≥ 7 chars). Fuzzy hits use clearly lower weights (4/3/2/1/1) and are flagged with `"match": "fuzzy"`; documents that matched every token exactly always rank first and keep their previous scores. Pass `fuzzy=False` for exact-substring-only matching.
 - **Pagination:** `limit` is clamped to 1..50. The response carries `count`, `total`, `offset`, `limit`, `has_more` and `next_offset`; call again with `offset=<next_offset>` while `has_more` is true to reach results past 50.
+
+### Bulk import (`okf_import`)
+
+`okf_import(source_dir, bundle=None, scope="", doc_type="note", overwrite=False, dry_run=True)` converts an existing Markdown tree (Obsidian vault, `docs/` folder) into OKF documents in one call:
+
+- **Source path:** relative paths resolve inside the bundle root (`""` = the bundle root itself). An absolute path must resolve inside the bundle root or inside one of the directories listed in `server.import_roots` in `config.yaml`; anything else fails with `access_denied`. Hidden folders (`.obsidian/`, `.git/`), `_archive/`, reserved names (`index.md`, `log.md`), non-Markdown files, and symlinks escaping the source tree are skipped.
+- **Destination:** the source folder structure is mirrored under `scope` (e.g. `scope="notes"` + `vault/daily/2026-01-01.md` → `notes/daily/2026-01-01.md`).
+- **Per file:** existing frontmatter keys (tags, aliases, custom fields) are preserved; missing fields are derived — `title` from the first H1 or the filename, `type` from `doc_type` (default `note`, existing types normalized to canonical lowercase), `description` from the first prose paragraph, `created_at` / `updated_at` from the file's mtime in UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`). The body is kept verbatim.
+- **Collisions:** existing destination documents are skipped and reported (`reason: "exists"`) unless `overwrite=True`; overwriting keeps the existing document's `created_at` and bumps `updated_at` to the import time. Files with invalid YAML frontmatter are skipped (`invalid_frontmatter`) rather than rewritten.
+- **Dry run (default):** reports `would_create` / `would_overwrite` / `would_skip` (each entry has `source`, `path`, and `title` or `reason`) and writes nothing. A real run (`dry_run=False`) returns `created` / `overwritten` / `skipped`, refreshes the auto-index block of every touched folder (and parent scopes), and appends one `IMPORT` entry per document to `log.md` (`log_entries`).
+- **Typical onboarding:** put the vault path in `server.import_roots`, run `okf_import(source_dir="<vault>", scope="", dry_run=True)`, review the plan, then call it again with `dry_run=False`. The resulting bundle has indexed documents, timestamps, and no `okf_audit` frontmatter/timestamp warnings.
 
 ## Setup
 
@@ -279,7 +291,7 @@ When a tool fails it returns an MCP error result (`isError: true`) whose payload
 
 | Code | Typical cause | Fix |
 | :--- | :--- | :--- |
-| `access_denied` | Write-class tool (`okf_write`, `okf_update`, `okf_move`, `okf_delete`, `okf_reindex`) on a bundle granted `ro`; targeting reserved paths (`index.md`, `log.md`, anything under `_archive/`), including `okf_browse` on `_archive/`; path traversal, absolute path, hidden path segment, Windows-reserved name, or symlink escaping the bundle | Use a bundle granted `rw`, or ask for `rw` in `config.yaml`. Never target reserved paths. Pass bundle-relative POSIX paths (no leading `/`, no `..`, no `.hidden` segments). Use `okf_search(include_archived=True)` to inspect archived notes and `okf_reindex` to manage indexes. |
+| `access_denied` | Write-class tool (`okf_write`, `okf_update`, `okf_move`, `okf_delete`, `okf_reindex`, `okf_import`) on a bundle granted `ro`; targeting reserved paths (`index.md`, `log.md`, anything under `_archive/`), including `okf_browse` on `_archive/`; path traversal, absolute path, hidden path segment, Windows-reserved name, or symlink escaping the bundle; `okf_import` source outside the bundle root and not in `server.import_roots` | Use a bundle granted `rw`, or ask for `rw` in `config.yaml`. Never target reserved paths. Pass bundle-relative POSIX paths (no leading `/`, no `..`, no `.hidden` segments). For `okf_import`, pass a relative path inside the bundle root or add the vault directory to `server.import_roots`. Use `okf_search(include_archived=True)` to inspect archived notes and `okf_reindex` to manage indexes. |
 | `not_found` | Unknown bundle name, or a bundle not granted to this agent; document, scope, or `replace_links_with` target does not exist | Call `okf_bundles` to list granted bundles and access modes. Check the path in `okf_browse`/`okf_search`; remember `.md` extension and case-insensitive filenames. Archived documents can still be read at `_archive/<original-path>`. |
 | `exists` | `okf_write` target filename (from `title` or `slug`, case-insensitive) already exists and `overwrite` is false | Use `okf_update` to modify the existing document, pass `overwrite=true` to replace it, or choose a different `slug`/title. |
 | `conflict` | `okf_move` destination already exists (case-insensitive) | Choose a different `to_path`, or move/delete the existing destination first. |
@@ -305,7 +317,7 @@ When a tool fails it returns an MCP error result (`isError: true`) whose payload
 - **Authentication, no built-in TLS.** `/mcp` requires a per-agent Bearer token (`Authorization: Bearer <token>`); tokens are the only auth and the server itself speaks plain HTTP. `/health` is unauthenticated and reports only status/version. Token comparison is constant-time; duplicate tokens fail config validation, and unresolved `${VAR}` references skip the agent with a warning in the logs.
 - **Network exposure.** For LAN or remote use, restrict the port with a host firewall (e.g. `ufw` on Linux or macOS firewall rules) and connect over a VPN/mesh network (Tailscale, WireGuard) or an SSH tunnel. If clients connect over the internet, put a TLS-terminating reverse proxy (nginx, Caddy, ...) in front of it that forwards `/mcp` and the `Authorization` header. Never expose `0.0.0.0` directly to the public internet.
 - **Secrets stay out of Git.** `.env`, `config.yaml`, `vault/`, `*.db*` and `user_tokens.json` are already in `.gitignore`. Commit only `.env.example`, `config.example.yaml`, and documentation; generate long random tokens and keep them in `.env`, referenced from `config.yaml` as `${ENV_VAR}`.
-- **Config hot-reload vs. token rotation.** Edits to `config.yaml` (bundles, per-agent `ro`/`rw` grants, `${VAR}` references, `max_file_bytes`) hot-reload on the next request; an invalid `config.yaml` makes authenticated requests fail with HTTP 503 until fixed. `.env` is loaded into the process environment at startup, so changing token values or adding a variable in `.env` requires a restart. Changes to `server.host`/`server.port` also take effect only after a restart.
+- **Config hot-reload vs. token rotation.** Edits to `config.yaml` (bundles, per-agent `ro`/`rw` grants, `${VAR}` references, `max_file_bytes`, `import_roots`) hot-reload on the next request; an invalid `config.yaml` makes authenticated requests fail with HTTP 503 until fixed. `.env` is loaded into the process environment at startup, so changing token values or adding a variable in `.env` requires a restart. Changes to `server.host`/`server.port` also take effect only after a restart.
 - **Rollback.** Keep bundle directories in Git (or another versioned backup) so notes can be diffed and rolled back alongside configuration.
 
 ## Notes
