@@ -986,9 +986,12 @@ async def battery() -> None:
         acts = {a["path"]: a for a in rdry["actions"]}
         check(
             acts.get("index.md", {}).get("status") == "would_append_markers"
-            and "would_add" in acts.get("index.md", {}),
-            "reindex dry_run lists would_add for manual index",
-            str(acts),
+            and "would_add" in acts.get("index.md", {})
+            and isinstance(acts.get("index.md", {}).get("would_add_markers"), list)
+            and acts["index.md"]["would_add_markers"] == acts["index.md"]["would_add"]
+            and isinstance(acts.get("index.md", {}).get("would_remove_manual"), list),
+            "reindex dry_run lists would_add for manual index + would_add_markers/would_remove_manual",
+            str(acts)[:300],
         )
         rreal = await T.ok("okf_reindex", bundle="manual", dry_run=False, add_markers=True)
         check(
@@ -1249,6 +1252,109 @@ async def battery() -> None:
             )
         finally:
             alpha_log_path.write_text(alpha_log_before, encoding="utf-8")
+
+        # ---------------- unlogged changes (#47): fingerprints, baseline, reserved files
+        shared_dir = root / "shared"
+        await T.ok(
+            "okf_write",
+            title="Fingerprinted",
+            content="Original.\n",
+            bundle="shared",
+            slug="fingerprinted",
+        )
+        lgf = await T.ok("okf_log", bundle="shared", limit=50, path_prefix="fingerprinted.md")
+        check(
+            any(it["action"] == "WRITE" and it.get("fingerprint") for it in lgf["items"]),
+            "okf_log WRITE item carries a fingerprint",
+            str(lgf["items"])[:300],
+        )
+        a1 = await T.ok("okf_audit", bundle="shared")
+        check(
+            isinstance(a1.get("log_integrity"), dict)
+            and "baseline_present" in a1["log_integrity"]
+            and isinstance(a1.get("unlogged_changes"), list),
+            "okf_audit reports unlogged_changes + log_integrity",
+            str({k: a1.get(k) for k in ("unlogged_audit_skipped", "log_integrity")})[:300],
+        )
+        if a1.get("unlogged_audit_skipped"):
+            check(
+                a1.get("unlogged_audit_skipped_reason") == "baseline_initialized"
+                and a1.get("unlogged_baseline_written", 0) > 0
+                and a1["unlogged_changes"] == [],
+                "first audit writes the baseline and skips the comparison",
+                str(a1)[:300],
+            )
+        a2 = await T.ok("okf_audit", bundle="shared")
+        check(
+            a2.get("unlogged_audit_skipped") is False and a2["unlogged_changes"] == [],
+            "audit is clean after baseline and server writes",
+            str(a2["unlogged_changes"])[:300],
+        )
+        check(
+            a2["log_integrity"]["malformed"] == []
+            and a2["log_integrity"]["duplicate_seq"] == []
+            and a2["log_integrity"]["seq_gaps"] == []
+            and a2["log_integrity"]["baseline_present"] is True,
+            "log_integrity clean on the live log",
+            str(a2["log_integrity"])[:300],
+        )
+        # hand edit of a tracked document -> hand_edited
+        fp_doc = shared_dir / "fingerprinted.md"
+        fp_original = fp_doc.read_text(encoding="utf-8")
+        fp_doc.write_text(fp_original + "\nKäsin lisätty rivi.\n", encoding="utf-8")
+        a3 = await T.ok("okf_audit", bundle="shared")
+        check(
+            {"path": "fingerprinted.md", "reason": "hand_edited"} in a3["unlogged_changes"],
+            "audit flags hand_edited document",
+            str(a3["unlogged_changes"])[:300],
+        )
+        fp_doc.write_text(fp_original, encoding="utf-8")
+        # hand edit of the reserved index.md (row removed from the auto block) -> reserved_file
+        idx_shared = shared_dir / "index.md"
+        idx_before = idx_shared.read_text(encoding="utf-8")
+        idx_stripped = "\n".join(
+            l for l in idx_before.splitlines() if "fingerprinted.md" not in l
+        ) + "\n"
+        idx_shared.write_text(idx_stripped, encoding="utf-8")
+        a4 = await T.ok("okf_audit", bundle="shared")
+        check(
+            {"path": "index.md", "reason": "reserved_file"} in a4["unlogged_changes"],
+            "audit flags reserved index.md edit",
+            str(a4["unlogged_changes"])[:300],
+        )
+        # okf_reindex restores the row, logs an INDEX entry with the new fingerprint,
+        # and the next audit no longer reports the index as unlogged.
+        await T.ok("okf_reindex", bundle="shared", dry_run=False)
+        a5 = await T.ok("okf_audit", bundle="shared")
+        check(
+            not any(c["path"] == "index.md" for c in a5["unlogged_changes"]),
+            "reindex write makes index.md logged again",
+            str(a5["unlogged_changes"])[:300],
+        )
+        # A document dropped in by hand has no logged fingerprint -> never_logged.
+        dropped = shared_dir / "hand-dropped.md"
+        dropped.write_text("---\ntype: note\ntitle: Hand dropped\n---\n\nDropped.\n", encoding="utf-8")
+        a6 = await T.ok("okf_audit", bundle="shared")
+        check(
+            {"path": "hand-dropped.md", "reason": "never_logged"} in a6["unlogged_changes"],
+            "audit flags never_logged document",
+            str(a6["unlogged_changes"])[:300],
+        )
+        dropped.unlink()
+        # log.md itself is excluded from the comparison (documented exception).
+        shared_log = shared_dir / "log.md"
+        shared_log_before = shared_log.read_text(encoding="utf-8")
+        shared_log.write_text(
+            shared_log_before + "- 2026-12-27T22:00:00Z [human] WRITE ghost.md — Ghost\n",
+            encoding="utf-8",
+        )
+        a7 = await T.ok("okf_audit", bundle="shared")
+        check(
+            not any(c["path"] == "log.md" for c in a7["unlogged_changes"]),
+            "log.md excluded from unlogged_changes",
+            str(a7["unlogged_changes"])[:300],
+        )
+        shared_log.write_text(shared_log_before, encoding="utf-8")
 
         # ---------------- guest ACL
         bg = await G.ok("okf_bundles")

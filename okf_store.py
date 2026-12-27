@@ -25,6 +25,9 @@ AUTO_START = "<!-- okf:auto-index:start -->"
 AUTO_END = "<!-- okf:auto-index:end -->"
 RELATED_HEADING = "## Related"
 RESERVED_FILENAMES = frozenset({"index.md", "log.md"})
+# Sentinel summary for the BASELINE log entry written when a bundle has no
+# candidate paths to fingerprint (empty bundle): the baseline still exists.
+EMPTY_BASELINE_SUMMARY = "(empty bundle)"
 # Reserved names in the OKF layout: reserved files plus the archive directory.
 # Single source of truth reused by write/update/move/delete/restore/reindex/import.
 RESERVED_NAMES = RESERVED_FILENAMES | frozenset({ARCHIVE_DIR})
@@ -96,6 +99,16 @@ _LOG_TS_PREFIX_RE = re.compile(
 )
 _LOG_AGENT_ACTION_RE = re.compile(r"^\[([^\]]+)\][ \t]+([A-Za-z]+)(?:[ \t]+(.*))?$")
 _LOG_SEQ_SUFFIX_RE = re.compile(r"[ \t]+\[seq=(\d+)\][ \t]*$")
+# Additive fingerprint suffix on new log lines (#47): ``[size=123 sha256=<hex>]``
+# always sits directly BEFORE the anchored ``[seq=N]`` suffix so legacy parsing
+# (which strips ``[seq=N]`` from the end) keeps working.  Parsing accepts an
+# abbreviated hash (16..64 hex chars) so older/shorter forms stay readable.
+LOG_FINGERPRINT_SUFFIX_RE = re.compile(
+    r"[ \t]+\[size=(\d+)[ \t]+sha256=([0-9a-f]{16,64})\][ \t]*$"
+)
+# Upper bound for walking the retained seq window when reporting gaps, so a
+# corrupt ``[seq=99999999999]`` line cannot make okf_audit iterate forever.
+LOG_INTEGRITY_GAP_SCAN_LIMIT = 100_000
 _LOG_FILTER_TS_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
 )
@@ -340,8 +353,16 @@ def _fill_log_summary_fields(record: Dict[str, Any], summary: str) -> None:
             record["to_path"] = dst.strip() or None
         else:
             record["path"] = main or None
-    elif action in ("WRITE", "OVERWRITE"):
+    elif action in ("WRITE", "OVERWRITE", "LINKS"):
         record["path"] = text.split(" — ", 1)[0].strip() or None
+    elif action == "BASELINE":
+        # Baseline lines carry just the fingerprinted path; the empty-bundle
+        # sentinel "(empty bundle)" has no path.
+        if text and text != EMPTY_BASELINE_SUMMARY:
+            record["path"] = text.split(" — ", 1)[0].strip() or None
+    elif action == "INDEX":
+        match = re.match(r"^(?P<path>.*?)[ \t]+\((?:created|updated|markers_appended)\)$", text)
+        record["path"] = ((match.group("path") if match else text).strip()) or None
     elif action == "UPDATE":
         match = re.match(r"^(?P<path>.*?)[ \t]+\((?:replace|append)\)$", text)
         record["path"] = ((match.group("path") if match else text).strip()) or None
@@ -367,10 +388,17 @@ def _parse_log_records(raw_text: str) -> List[Dict[str, Any]]:
     """Parse ``log.md`` into structured records (newest-last file order preserved).
 
     Every bullet entry becomes ``{seq, ts, agent, action, path, from_path, to_path,
-    reason, raw}`` plus internal ``_order``. Missing structured fields are ``None``;
-    ``ts`` falls back to the surrounding ``## YYYY-MM-DD`` heading date. Explicit
-    ``[seq=N]`` suffixes written by ``_append_log`` are kept, legacy entries get
-    sequential numbers derived from their chronological position.
+    reason, fingerprint, raw}`` plus internal ``_order`` / ``_explicit_seq``.
+    Missing structured fields are ``None``; ``ts`` falls back to the surrounding
+    ``## YYYY-MM-DD`` heading date. Explicit ``[seq=N]`` suffixes written by
+    ``_append_log`` are kept, legacy entries get sequential numbers derived from
+    their chronological position.
+
+    ``fingerprint`` is the optional ``{"size": int, "sha256": str}`` parsed from
+    the additive ``[size=N sha256=<hex>]`` suffix that sits directly before
+    ``[seq=N]`` on newer lines (#47); legacy lines yield ``None``. ``_explicit_seq``
+    records whether the ``[seq=N]`` suffix was actually present in the file (as
+    opposed to a synthetic number assigned by ``_assign_log_seqs``).
     """
     body, _ = _strip_frontmatter(raw_text)
     records: List[Dict[str, Any]] = []
@@ -394,6 +422,11 @@ def _parse_log_records(raw_text: str) -> List[Dict[str, Any]]:
         if m_seq:
             seq = int(m_seq.group(1))
             parse_src = stripped[: m_seq.start()].rstrip()
+        fingerprint: Optional[Dict[str, Any]] = None
+        m_fp = LOG_FINGERPRINT_SUFFIX_RE.search(parse_src)
+        if m_fp:
+            fingerprint = {"size": int(m_fp.group(1)), "sha256": m_fp.group(2)}
+            parse_src = parse_src[: m_fp.start()].rstrip()
         record: Dict[str, Any] = {
             "seq": seq,
             "ts": None,
@@ -403,8 +436,10 @@ def _parse_log_records(raw_text: str) -> List[Dict[str, Any]]:
             "from_path": None,
             "to_path": None,
             "reason": None,
+            "fingerprint": fingerprint,
             "raw": stripped,
             "_order": order,
+            "_explicit_seq": m_seq is not None,
         }
         m_ts = _LOG_TS_PREFIX_RE.match(parse_src)
         if m_ts:
@@ -428,6 +463,110 @@ def _next_log_seq(raw_text: str) -> int:
     return max((int(r["seq"]) for r in records), default=0) + 1
 
 
+def _content_fingerprint_matches(disk: Tuple[int, str], logged: Dict[str, Any]) -> bool:
+    """True when a logged ``{"size", "sha256"}`` matches a disk ``(size, sha256)``.
+
+    Compares both size and content hash (no mtime heuristics); the logged hash
+    may be abbreviated, the disk hash is the full SHA-256 of the file bytes.
+    """
+    try:
+        size = int(logged.get("size"))
+    except (TypeError, ValueError):
+        return False
+    sha = str(logged.get("sha256") or "").lower()
+    if size != disk[0] or not sha:
+        return False
+    return disk[1].lower().startswith(sha)
+
+
+def _log_integrity(
+    records: Sequence[Dict[str, Any]], *, log_truncated: bool
+) -> Dict[str, Any]:
+    """Structural integrity summary of the parsed log (``okf_audit.log_integrity``).
+
+    Additive, read-only view built from ``_parse_log_records`` (#47). Fields:
+
+    - ``total_records``: parsed bullet entries (legacy hand-written bullets included).
+    - ``explicit_seq_count``: entries that physically carry ``[seq=N]`` in the file.
+      Legacy entries get a synthetic ``seq`` from ``_assign_log_seqs`` on every
+      parse, so a mixed log commonly has fewer explicit seqs than records.
+    - ``max_seq``: highest seq in the merged set; ``window_min_seq``: lowest. When
+      ``window_min_seq > 1`` the retained history starts above seq 1 (the log was
+      trimmed/rotated), and numbers below it are not reported as gaps.
+    - ``seq_gaps``: numbers in ``window_min_seq..max_seq`` missing from the merged set;
+      ``seq_gaps_truncated`` is true (and ``seq_gaps`` empty) when that span exceeds
+      ``LOG_INTEGRITY_GAP_SCAN_LIMIT`` (corrupt huge seq).
+    - ``seq_missing_count``: ``max_seq - window_min_seq + 1 - len(records)``, i.e.
+      how many numbers in the retained window have no entry.
+    - ``duplicate_seq``: seq numbers used by more than one entry.
+    - ``malformed``: raw bullet lines carrying ``[seq=`` that do not parse as
+      ``<ts> [agent] ACTION ... [seq=N]`` (strict format).
+    - ``hand_edited``: raw bullet lines that carry an inline ISO timestamp but no
+      ``[agent] ACTION`` (hand-written server-style lines). Legacy bullets under a
+      ``## YYYY-MM-DD`` heading (no inline timestamp) are not counted here.
+    - ``log_truncated``: the stats log scan hit its byte budget / the log could not
+      be read.
+    - ``baseline_present``: a ``BASELINE`` entry exists in the retained window.
+
+    Deletion signal: for a **mixed** log (legacy entries without explicit
+    ``[seq=N]`` alongside explicit ones) ``seq_gaps`` is unreliable, because the
+    synthetic numbers are recomputed per parse and fill the lowest free slots.
+    The reliable signal there is ``max_seq > total_records`` (equivalently
+    ``seq_missing_count > 0``): a removed line shifts a synthetic number into a
+    gap or lowers the count relative to the persisted counter. For a fully
+    explicit log both signals agree. Deleting only the newest entry/entries is
+    not detectable from the log alone. Numbers below ``window_min_seq`` are
+    treated as rotated away (``log_truncated`` damping), not as deletions.
+    """
+    total = len(records)
+    seqs = [int(r["seq"]) for r in records if r.get("seq") is not None]
+    counts: Dict[int, int] = {}
+    for seq in seqs:
+        counts[seq] = counts.get(seq, 0) + 1
+    max_seq = max(seqs) if seqs else 0
+    window_min_seq = min(seqs) if seqs else 0
+    duplicates = sorted(seq for seq, count in counts.items() if count > 1)
+    gaps: List[int] = []
+    gaps_truncated = False
+    if seqs and max_seq >= window_min_seq:
+        span = max_seq - window_min_seq + 1
+        if span <= LOG_INTEGRITY_GAP_SCAN_LIMIT:
+            gaps = [n for n in range(window_min_seq, max_seq + 1) if n not in counts]
+        else:
+            gaps_truncated = True
+    missing_count = max(0, (max_seq - window_min_seq + 1) - len(seqs)) if seqs else 0
+    malformed: List[str] = []
+    hand_edited: List[str] = []
+    for record in records:
+        raw = str(record.get("raw") or "")
+        if "[seq=" in raw and (
+            not record.get("_explicit_seq")
+            or record.get("action") is None
+            or record.get("ts") is None
+        ):
+            malformed.append(raw)
+        if _LOG_TS_PREFIX_RE.match(raw) and (
+            record.get("agent") is None or record.get("action") is None
+        ):
+            hand_edited.append(raw)
+    return {
+        "total_records": total,
+        "explicit_seq_count": sum(1 for r in records if r.get("_explicit_seq")),
+        "max_seq": max_seq,
+        "window_min_seq": window_min_seq,
+        "seq_gaps": gaps,
+        "seq_gaps_truncated": gaps_truncated,
+        "seq_missing_count": missing_count,
+        "duplicate_seq": duplicates,
+        "malformed": malformed,
+        "hand_edited": hand_edited,
+        "log_truncated": bool(log_truncated),
+        "baseline_present": any(
+            str(r.get("action") or "").upper() == "BASELINE" for r in records
+        ),
+    }
+
+
 def _public_log_item(record: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "seq": record["seq"],
@@ -438,6 +577,7 @@ def _public_log_item(record: Dict[str, Any]) -> Dict[str, Any]:
         "from_path": record["from_path"],
         "to_path": record["to_path"],
         "reason": record["reason"],
+        "fingerprint": record.get("fingerprint"),
         "raw": record["raw"],
     }
 
@@ -703,6 +843,38 @@ def _diff_index_block_entries(
     added = [e for e in new_entries if e not in old_set]
     removed = [e for e in old_entries if e not in new_set]
     return added, removed
+
+
+def _manual_index_rows_to_remove(text: str, marker_rows: Sequence[str]) -> List[str]:
+    """Hand-written index rows that the appended marker block would duplicate.
+
+    Used by ``okf_reindex(add_markers=true, dry_run=true)``: the marker block is
+    appended *after* existing content, so a manual row identical to one the
+    block will render becomes a duplicate the operator should delete by hand.
+    Rows are compared on their stripped line text and returned in file order.
+    """
+    wanted = set(marker_rows)
+    rows: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped in wanted and stripped not in rows:
+            rows.append(stripped)
+    return rows
+
+
+# Statuses ``_update_index_for_scope`` / ``_index_update_plan`` return when the
+# index file was actually (re)written; only those get an ``INDEX`` log entry.
+INDEX_WRITE_STATUSES = ("created", "updated", "markers_appended")
+
+
+def _dedupe_index_changes(changes: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Collapse repeated ``(path, status)`` index rewrites, keeping the first one."""
+    seen: Dict[str, Tuple[str, str]] = {}
+    for rel, status in changes:
+        key = rel.lower()
+        if key not in seen:
+            seen[key] = (rel, status)
+    return list(seen.values())
 
 
 def _extract_title(frontmatter: Dict[str, Any], body: str, rel_path: str) -> str:
@@ -1095,11 +1267,52 @@ class OKFStore:
             entries.append((title, rel_url))
         return entries
 
-    def _append_log(self, agent_name: str, action: str, summary: str) -> None:
-        """Append one entry to ``log.md`` under its ISO date heading (OKF v0.3 §9)."""
-        self._append_log_entries(agent_name, action, [summary])
+    def _log_fingerprint_suffix(self, rel_path: Optional[str]) -> str:
+        """``[size=N sha256=<hex>]`` suffix for ``rel_path`` (``''`` when absent).
 
-    def _append_log_entries(self, agent_name: str, action: str, summaries: Sequence[str]) -> None:
+        Computed from disk inside the bundle lock, after the document/index
+        write the log entry describes, so the recorded fingerprint is the
+        file's post-write state. Missing or unreadable files yield no suffix
+        (an entry never claims a fingerprint it could not read).
+        """
+        if not rel_path:
+            return ""
+        try:
+            abs_path = self._safe_abs(rel_path)
+        except OKFError:
+            return ""
+        if not abs_path.is_file():
+            return ""
+        size, sha = content_fingerprint(abs_path)
+        if size < 0 or not sha:
+            return ""
+        return f"[size={size} sha256={sha}]"
+
+    def _append_log(
+        self,
+        agent_name: str,
+        action: str,
+        summary: str,
+        *,
+        fingerprint_path: Optional[str] = None,
+    ) -> None:
+        """Append one entry to ``log.md`` under its ISO date heading (OKF v0.3 §9)."""
+        self._append_log_entries(
+            agent_name,
+            action,
+            [summary],
+            fingerprint_paths=[fingerprint_path] if fingerprint_path else None,
+        )
+
+    def _append_log_entries(
+        self,
+        agent_name: str,
+        action: str,
+        summaries: Sequence[str],
+        *,
+        actions: Optional[Sequence[str]] = None,
+        fingerprint_paths: Optional[Sequence[Optional[str]]] = None,
+    ) -> None:
         """Append several entries at once to ``log.md`` under its ISO date heading.
 
         ``log.md`` carries no frontmatter; entries sit under ``## YYYY-MM-DD``
@@ -1107,29 +1320,46 @@ class OKFStore:
         Every new line ends with ``[seq=N]``: a per-bundle monotonically increasing
         counter derived from the existing log under the bundle lock, so it survives
         restarts and gives clients a stable incremental cursor (``since_seq``).
-        Bulk operations (import) use this to rewrite ``log.md`` once per run.
+        Bulk operations (import, baseline) use this to rewrite ``log.md`` once per run.
+
+        ``actions`` optionally gives each entry its own action (default ``action``);
+        ``fingerprint_paths`` optionally names, per entry, the bundle-relative file
+        whose ``[size=N sha256=<hex>]`` suffix is recorded (the suffix sits directly
+        before ``[seq=N]``, see ``LOG_FINGERPRINT_SUFFIX_RE``). Both sequences must
+        match ``summaries`` in length.
         """
         if not summaries:
             return
+        if actions is not None and len(actions) != len(summaries):
+            raise OKFError("actions and summaries must have the same length.")
+        if fingerprint_paths is not None and len(fingerprint_paths) != len(summaries):
+            raise OKFError("fingerprint_paths and summaries must have the same length.")
         lock = get_bundle_lock(self.bundle)
         with lock:
             log_path = self._safe_abs("log.md")
             ts = _utc_now_iso()
             today = ts[:10]
+
+            def _render(start_seq: int) -> str:
+                lines: List[str] = []
+                for i, summary in enumerate(summaries):
+                    entry_action = actions[i] if actions is not None else action
+                    base = f"- {ts} [{agent_name}] {entry_action} {summary}".rstrip()
+                    if fingerprint_paths is not None:
+                        suffix = self._log_fingerprint_suffix(fingerprint_paths[i])
+                        if suffix:
+                            base = f"{base} {suffix}"
+                    lines.append(f"{base} [seq={start_seq + i}]")
+                return "\n".join(lines)
+
             if not log_path.is_file():
-                entry = "\n".join(
-                    f"- {ts} [{agent_name}] {action} {summary}".rstrip() + f" [seq={i + 1}]"
-                    for i, summary in enumerate(summaries)
-                )
+                entry = _render(1)
                 _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
                 return
 
             existing = self._read_text_limited(log_path)
             seq = _next_log_seq(existing)
-            entry = "\n".join(
-                f"- {ts} [{agent_name}] {action} {summary}".rstrip() + f" [seq={seq + i}]"
-                for i, summary in enumerate(summaries)
-            )
+            entry = _render(seq)
             headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
             today_heading = next((m for m in headings if m.group(1) == today), None)
             if today_heading is not None:
@@ -1177,6 +1407,51 @@ class OKFStore:
             if after:
                 updated += "\n" + after
             _atomic_write_text(log_path, updated)
+
+    def _rel_is_file(self, rel_path: str) -> bool:
+        """True when ``rel_path`` resolves inside the bundle and is an existing file."""
+        try:
+            return self._safe_abs(rel_path).is_file()
+        except OKFError:
+            return False
+
+    def _append_operation_log(
+        self,
+        agent_name: str,
+        action: str,
+        summary: str,
+        *,
+        fingerprint_path: Optional[str] = None,
+        index_changes: Sequence[Tuple[str, str]] = (),
+        link_paths: Sequence[str] = (),
+    ) -> None:
+        """Log one operation in a single batch: main entry + INDEX + LINKS entries.
+
+        Order of the appended lines: the main entry, then one ``INDEX <path>
+        (<status>)`` entry per index.md the operation rewrote, then one ``LINKS
+        <path>`` entry per document whose links the operation rewrote. Every
+        entry that names a file on disk carries that file's ``[size=N
+        sha256=<hex>]`` fingerprint so ``okf_audit`` can tell server writes from
+        out-of-band edits per path (#47). An index that this same operation
+        pruned again (empty-directory cleanup) gets no ``INDEX`` entry: there is
+        no file left to fingerprint.
+        """
+        actions: List[str] = [action]
+        summaries: List[str] = [summary]
+        fps: List[Optional[str]] = [fingerprint_path]
+        for rel, status in index_changes:
+            if not self._rel_is_file(rel):
+                continue
+            actions.append("INDEX")
+            summaries.append(f"{rel} ({status})")
+            fps.append(rel)
+        for rel in link_paths:
+            actions.append("LINKS")
+            summaries.append(rel)
+            fps.append(rel)
+        self._append_log_entries(
+            agent_name, action, summaries, actions=actions, fingerprint_paths=fps
+        )
 
     def _dir_has_live_md(self, dir_path: Path, overlay: Optional["_DryRunOverlay"] = None) -> bool:
         """True when a directory holds (or would hold, per overlay) a live .md document."""
@@ -1371,11 +1646,16 @@ class OKFStore:
     def _update_scope_chain_indexes(self, scope_rel: str) -> Dict[str, Any]:
         """Update index.md for scope_rel and all parent scopes up to root.
 
-        Returns {"index_updated": bool, "manual_indexes": [rel, ...]} where
-        manual_indexes lists hand-written index.md files that were left untouched.
+        Returns ``{"index_updated": bool, "manual_indexes": [rel, ...],
+        "index_files": [(rel, status), ...]}`` where manual_indexes lists
+        hand-written index.md files that were left untouched and index_files
+        lists every index.md this call actually rewrote (status ``created`` /
+        ``updated`` / ``markers_appended``) — the caller logs them as ``INDEX``
+        entries so the audit's fingerprint ledger stays in sync (#47).
         """
         index_updated = False
         manual_indexes: List[str] = []
+        index_files: List[Tuple[str, str]] = []
         cur = scope_rel.strip("/")
         while True:
             scope_dir = self.root if not cur else self._safe_abs(cur)
@@ -1383,12 +1663,17 @@ class OKFStore:
                 changed, status = self._update_index_for_scope(cur, allow_add_markers=False)
                 if changed:
                     index_updated = True
+                    index_files.append(("index.md" if not cur else f"{cur}/index.md", status))
                 if status == "skipped_manual_index":
                     manual_indexes.append("index.md" if not cur else f"{cur}/index.md")
             if not cur:
                 break
             cur = posixpath.dirname(cur)
-        return {"index_updated": index_updated, "manual_indexes": manual_indexes}
+        return {
+            "index_updated": index_updated,
+            "manual_indexes": manual_indexes,
+            "index_files": index_files,
+        }
 
     def _predict_scope_chain_indexes(
         self, scope_rel: str, overlay: _DryRunOverlay
@@ -2005,7 +2290,9 @@ class OKFStore:
 
         Returns both the raw ``entries`` list (existing shape) and structured
         ``items`` carrying ``{seq, ts, agent, action, path, from_path, to_path,
-        reason, raw}``. Entries are newest first.
+        reason, fingerprint, raw}``. ``fingerprint`` is ``{size, sha256}`` parsed
+        from the additive ``[size=N sha256=<hex>]`` suffix (``None`` on legacy
+        lines, #47). Entries are newest first.
 
         ``since`` / ``until`` are inclusive ISO-8601 bounds compared against the
         entry timestamp (falling back to its ``## YYYY-MM-DD`` heading date; a
@@ -2013,7 +2300,8 @@ class OKFStore:
         with ``seq > since_seq``; ``path_prefix`` matches ``path``, ``from_path``
         or ``to_path`` (so both sides of a MOVE/RESTORE match); ``action`` is a
         case-insensitive action name (WRITE, OVERWRITE, UPDATE, MOVE, ARCHIVE,
-        DELETE, RESTORE, REINDEX).
+        DELETE, RESTORE, REINDEX, INDEX, LINKS, IMPORT, REVERT_IMPORT,
+        BASELINE).
 
         Paging fields: ``total`` (matched entries), ``count`` (this page),
         ``offset``, ``limit`` (clamped 1..100), ``has_more`` and ``next_offset``.
@@ -2273,6 +2561,8 @@ class OKFStore:
         older_than_days: Optional[int] = None,
         *,
         strict_frontmatter: bool = True,
+        baseline_write: bool = True,
+        agent_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Audit a bundle for maintenance issues.
 
@@ -2288,6 +2578,23 @@ class OKFStore:
         ``"warning"`` for lint findings on otherwise readable documents (missing
         required fields, non-canonical type, log.md / subdirectory index layout).
         ``detail`` is a human-readable sentence; ``issue`` strings are stable codes.
+
+        Out-of-band edit detection (#47, additive): ``unlogged_changes`` lists
+        ``{"path", "reason"}`` for live documents and ``index.md`` files whose disk
+        ``content_fingerprint`` ``(size, content_sha256)`` differs from the newest
+        ``[size=N sha256=<hex>]`` fingerprint logged for that path — no mtime
+        heuristics.  Reasons: ``hand_edited`` (document edited outside the server),
+        ``reserved_file`` (a reserved ``index.md`` edited outside the server) and
+        ``never_logged`` (no logged fingerprint for the path).
+        ``log.md`` itself is excluded (an entry cannot fingerprint the file it is
+        appended to) and so is ``_archive/``.  Without a ``BASELINE`` entry in the
+        retained log the comparison is skipped: ``unlogged_audit_skipped: true``
+        plus ``unlogged_audit_skipped_reason`` (``baseline_initialized`` /
+        ``no_baseline`` / ``no_baseline_in_window`` / ``log_truncated``); with
+        ``baseline_write=True`` (rw bundles) the first call writes one ``BASELINE``
+        entry per path under the bundle lock (``unlogged_baseline_written``).
+        ``log_integrity`` is the structural seq/baseline summary documented on
+        ``_log_integrity``.
         """
         docs = self._iter_docs(include_archived=False)
         existing_lower = {rel.lower(): rel for rel, _ in docs}
@@ -2326,6 +2633,7 @@ class OKFStore:
         indexed_targets: set[str] = set()
         index_missing_markers: List[str] = []
         index_stale: List[str] = []
+        index_paths: List[str] = []
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=int(older_than_days))
             if older_than_days is not None and older_than_days >= 0
@@ -2341,6 +2649,7 @@ class OKFStore:
                         continue
                     idx_full = Path(dirpath) / fname
                     idx_rel = idx_full.relative_to(self.root).as_posix()
+                    index_paths.append(idx_rel)
                     try:
                         txt = self._read_text_limited(idx_full)
                     except OKFError:
@@ -2393,11 +2702,15 @@ class OKFStore:
 
         # OKF v0.3 §9: log.md has no frontmatter and entries sit under ISO date headings.
         log_path = self.root / "log.md"
+        log_records: List[Dict[str, Any]] = []
+        log_read_error = False
         if log_path.is_file():
             try:
                 log_txt = self._read_text_limited(log_path)
+                log_records = _parse_log_records(log_txt)
             except OKFError:
                 log_txt = ""
+                log_read_error = True
             log_body, log_had_fm = _strip_frontmatter(log_txt)
             if log_had_fm:
                 frontmatter_issues.append(
@@ -2545,6 +2858,16 @@ class OKFStore:
         # document_count comes from the canonical bundle_stats memo (same
         # _iter_docs set), so okf_audit and okf_bundles can never disagree.
         stats = self.bundle_stats()
+        log_truncated = bool(stats.get("log_truncated")) or log_read_error
+        with get_bundle_lock(self.bundle):
+            log_state = self._audit_log_state(
+                docs=docs,
+                index_paths=index_paths,
+                log_records=log_records,
+                log_truncated=log_truncated,
+                agent_name=agent_name or "audit",
+                baseline_write=baseline_write,
+            )
         return {
             "bundle": self.bundle.name,
             "document_count": stats["document_count"],
@@ -2558,6 +2881,124 @@ class OKFStore:
             "duplicate_titles": duplicates,
             "empty_dirs": sorted(empty_dirs),
             "stale_documents": stale_docs,
+            "unlogged_changes": log_state["unlogged_changes"],
+            "unlogged_audit_skipped": log_state["unlogged_audit_skipped"],
+            "unlogged_audit_skipped_reason": log_state["unlogged_audit_skipped_reason"],
+            "unlogged_baseline_written": log_state["unlogged_baseline_written"],
+            "log_integrity": log_state["log_integrity"],
+        }
+
+    def _write_baseline(self, agent_name: str, paths: Sequence[str]) -> int:
+        """Write one ``BASELINE`` log entry per path (one locked rewrite, #47).
+
+        The entries record the current ``[size=N sha256=<hex>]`` of every live
+        document and ``index.md`` so later out-of-band edits surface as
+        ``hand_edited`` / ``reserved_file``.  Seq numbering continues from
+        ``max(seq) + 1`` (a baseline never resets the counter); an empty bundle
+        gets a single ``(empty bundle)`` entry so the baseline still exists.
+        Returns the number of entries written.
+        """
+        summaries = list(paths) if paths else [EMPTY_BASELINE_SUMMARY]
+        self._append_log_entries(
+            agent_name,
+            "BASELINE",
+            summaries,
+            fingerprint_paths=[p for p in paths] if paths else [None],
+        )
+        bump_bundle_generation(self.bundle)
+        return len(summaries)
+
+    def _audit_log_state(
+        self,
+        *,
+        docs: Sequence[Tuple[str, Path]],
+        index_paths: Sequence[str],
+        log_records: Sequence[Dict[str, Any]],
+        log_truncated: bool,
+        agent_name: str,
+        baseline_write: bool,
+    ) -> Dict[str, Any]:
+        """Compute ``log_integrity`` and ``unlogged_changes`` for ``audit`` (#47).
+
+        Called with the bundle lock held.  ``unlogged_changes`` compares each
+        live document's and ``index.md``'s disk ``content_fingerprint`` to the
+        newest logged ``[size=N sha256=<hex>]`` fingerprint for that path (max
+        ``seq`` wins).  No baseline in the retained log (or a truncated log)
+        yields ``unlogged_changes: []`` with ``unlogged_audit_skipped: true``
+        and a reason; with ``baseline_write`` the first run writes the baseline
+        and reports ``baseline_initialized`` (or ``no_baseline_in_window`` when
+        the retained window already starts above seq 1, i.e. an older baseline
+        was rotated away).  ``log.md`` and ``_archive/`` are excluded by design.
+        """
+        integrity = _log_integrity(log_records, log_truncated=log_truncated)
+        candidates = sorted(
+            {str(rel) for rel, _full in docs} | {str(rel) for rel in index_paths},
+            key=lambda rel: (rel.lower(), rel),
+        )
+        changes: List[Dict[str, str]] = []
+        skipped = False
+        reason: Optional[str] = None
+        baseline_written = 0
+        if log_truncated:
+            skipped, reason = True, "log_truncated"
+        elif not integrity["baseline_present"]:
+            window_trimmed = int(integrity["window_min_seq"]) > 1
+            skipped = True
+            if baseline_write:
+                baseline_written = self._write_baseline(agent_name, candidates)
+                reason = "no_baseline_in_window" if window_trimmed else "baseline_initialized"
+                try:
+                    log_records = _parse_log_records(
+                        self._read_text_limited(self._safe_abs("log.md"))
+                    )
+                    integrity = _log_integrity(log_records, log_truncated=log_truncated)
+                except OKFError:
+                    pass
+            else:
+                reason = "no_baseline_in_window" if window_trimmed else "no_baseline"
+        else:
+            newest: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+            for record in log_records:
+                fingerprint = record.get("fingerprint")
+                rel = record.get("path")
+                if not fingerprint or not rel:
+                    continue
+                key = str(rel).lower()
+                seq_num = int(record.get("seq") or 0)
+                current = newest.get(key)
+                if current is None or seq_num > current[0]:
+                    newest[key] = (seq_num, fingerprint)
+            window_trimmed = int(integrity["window_min_seq"]) > 1
+            for rel in candidates:
+                try:
+                    abs_path = self._safe_abs(rel)
+                except OKFError:
+                    continue
+                if not abs_path.is_file():
+                    continue
+                disk = content_fingerprint(abs_path)
+                if disk[0] < 0:
+                    continue
+                hit = newest.get(rel.lower())
+                if hit is None:
+                    if window_trimmed:
+                        # The retained window may have rotated this path's
+                        # newest fingerprint away: do not guess.
+                        continue
+                    changes.append({"path": rel, "reason": "never_logged"})
+                    continue
+                if _content_fingerprint_matches(disk, hit[1]):
+                    continue
+                reserved = posixpath.basename(rel).lower() in RESERVED_FILENAMES
+                changes.append(
+                    {"path": rel, "reason": "reserved_file" if reserved else "hand_edited"}
+                )
+        return {
+            "unlogged_changes": changes,
+            "unlogged_audit_skipped": skipped,
+            "unlogged_audit_skipped_reason": reason,
+            "unlogged_baseline_written": baseline_written,
+            "log_integrity": integrity,
         }
 
     # --- Public Write & Maintenance Operations ---
@@ -2648,7 +3089,13 @@ class OKFStore:
                 bump_bundle_generation(self.bundle)
                 _atomic_write_text(abs_path, rendered)
                 idx_result = self._update_scope_chain_indexes(norm_scope)
-                self._append_log(agent_name, action, f"{rel_path} — {clean_title}")
+                self._append_operation_log(
+                    agent_name,
+                    action,
+                    f"{rel_path} — {clean_title}",
+                    fingerprint_path=rel_path,
+                    index_changes=idx_result["index_files"],
+                )
 
             return {
                 "bundle": self.bundle.name,
@@ -2786,7 +3233,13 @@ class OKFStore:
                 bump_bundle_generation(self.bundle)
                 _atomic_write_text(abs_path, rendered)
                 idx_result = self._update_scope_chain_indexes(scope_rel)
-                self._append_log(agent_name, "UPDATE", f"{norm_path} ({mode})")
+                self._append_operation_log(
+                    agent_name,
+                    "UPDATE",
+                    f"{norm_path} ({mode})",
+                    fingerprint_path=norm_path,
+                    index_changes=idx_result["index_files"],
+                )
 
             return {
                 "bundle": self.bundle.name,
@@ -2910,17 +3363,27 @@ class OKFStore:
                 for path_obj, rel_str, text_val in pending_updates:
                     _atomic_write_text(path_obj, text_val)
 
+                index_files: List[Tuple[str, str]] = []
                 if prune_empty:
                     idx_result = self._update_scope_chain_indexes(old_scope)
                     index_updated = index_updated or idx_result["index_updated"]
                     manual_indexes.extend(idx_result["manual_indexes"])
+                    index_files.extend(idx_result["index_files"])
                     pruned_dirs = self._prune_empty_dirs(src_abs.parent)
 
                 for sc in (old_scope, posixpath.dirname(dst_rel)):
                     idx_result = self._update_scope_chain_indexes(sc)
                     index_updated = index_updated or idx_result["index_updated"]
                     manual_indexes.extend(idx_result["manual_indexes"])
-                self._append_log(agent_name, "MOVE", f"{src_rel} -> {dst_rel}")
+                    index_files.extend(idx_result["index_files"])
+                self._append_operation_log(
+                    agent_name,
+                    "MOVE",
+                    f"{src_rel} -> {dst_rel}",
+                    fingerprint_path=dst_rel,
+                    index_changes=_dedupe_index_changes(index_files),
+                    link_paths=updated_files,
+                )
 
             return {
                 "bundle": self.bundle.name,
@@ -3095,22 +3558,35 @@ class OKFStore:
                 bump_bundle_generation(self.bundle)
                 for path_obj, rel_str, text_val in pending_updates:
                     _atomic_write_text(path_obj, text_val)
+                index_files: List[Tuple[str, str]] = []
                 if prune_empty:
                     idx_result = self._update_scope_chain_indexes(old_scope)
                     index_updated = index_updated or idx_result["index_updated"]
                     manual_indexes.extend(idx_result["manual_indexes"])
+                    index_files.extend(idx_result["index_files"])
                     pruned_dirs = self._prune_empty_dirs(abs_path.parent)
 
                 idx_result = self._update_scope_chain_indexes(old_scope)
                 index_updated = index_updated or idx_result["index_updated"]
                 manual_indexes.extend(idx_result["manual_indexes"])
+                index_files.extend(idx_result["index_files"])
                 action = "ARCHIVE" if mode == "archive" else "DELETE"
                 detail = norm_path
                 if archived_to:
                     detail += f" -> {archived_to}"
                 if reason:
                     detail += f" — {reason.strip()}"
-                self._append_log(agent_name, action, detail)
+                self._append_operation_log(
+                    agent_name,
+                    action,
+                    detail,
+                    # The live path is gone after ARCHIVE/DELETE, so the entry
+                    # carries no fingerprint for it (#47: a fingerprint always
+                    # describes the file at the entry's `path`).
+                    fingerprint_path=None,
+                    index_changes=_dedupe_index_changes(index_files),
+                    link_paths=updated_files,
+                )
 
             return {
                 "bundle": self.bundle.name,
@@ -3266,7 +3742,14 @@ class OKFStore:
                 updated_files.append(rel_str)
 
             idx_result = self._update_scope_chain_indexes(posixpath.dirname(dst_rel))
-            self._append_log(agent_name, "RESTORE", f"{src_rel} -> {dst_rel}")
+            self._append_operation_log(
+                agent_name,
+                "RESTORE",
+                f"{src_rel} -> {dst_rel}",
+                fingerprint_path=dst_rel,
+                index_changes=idx_result["index_files"],
+                link_paths=updated_files,
+            )
 
             return {
                 "bundle": self.bundle.name,
@@ -3357,12 +3840,20 @@ class OKFStore:
                                 actions.append({"path": idx_rel, "status": "unchanged"})
                         elif add_markers:
                             new_block = self._render_dir_index_block(sc)
+                            marker_rows = _index_block_entries(new_block)
                             actions.append(
                                 {
                                     "path": idx_rel,
                                     "status": "would_append_markers",
-                                    "would_add": _index_block_entries(new_block),
+                                    "would_add": marker_rows,
                                     "would_remove": [],
+                                    # #47: deliberate opt-in to server ownership —
+                                    # the appended marker block's rows plus the
+                                    # manual rows that would become duplicates.
+                                    "would_add_markers": marker_rows,
+                                    "would_remove_manual": _manual_index_rows_to_remove(
+                                        base, marker_rows
+                                    ),
                                 }
                             )
                         elif has_fm:
@@ -3405,10 +3896,21 @@ class OKFStore:
                     _changed, status = self._update_index_for_scope(sc, allow_add_markers=add_markers)
                     actions.append({"path": idx_rel, "status": status})
 
-                self._append_log(
+                index_changes = [
+                    (a["path"], a["status"])
+                    for a in actions
+                    if a["status"] in INDEX_WRITE_STATUSES
+                ]
+                summary = (
+                    f"{len(index_changes)} index(es) updated, "
+                    f"{len(pruned_dirs)} dir(s) pruned"
+                )
+                self._append_log_entries(
                     agent_name,
                     "REINDEX",
-                    f"{sum(1 for a in actions if a['status'] in ('created','updated','markers_appended'))} index(es) updated, {len(pruned_dirs)} dir(s) pruned",
+                    [f"{rel} ({st})" for rel, st in index_changes] + [summary],
+                    actions=["INDEX"] * len(index_changes) + ["REINDEX"],
+                    fingerprint_paths=[rel for rel, _st in index_changes] + [None],
                 )
 
             return {
@@ -3805,6 +4307,7 @@ class OKFStore:
             skipped: List[Dict[str, str]] = [dict(entry) for entry in plan_skip]
             touched_targets: List[str] = []
             log_summaries: List[str] = []
+            log_fp_paths: List[str] = []
             manifest_files: List[Dict[str, Any]] = []
             manifest_path: Optional[str] = None
 
@@ -3847,6 +4350,7 @@ class OKFStore:
                     else:
                         created.append(entry)
                         log_summaries.append(f"{rel_target} — {entry['title']}")
+                    log_fp_paths.append(rel_target)
 
                 bump_bundle_generation(self.bundle)
 
@@ -3879,6 +4383,7 @@ class OKFStore:
                         if not cur:
                             break
                         cur = posixpath.dirname(cur)
+                index_files: List[Tuple[str, str]] = []
                 for sc in sorted(scopes, key=lambda s: (s.count("/"), s)):
                     if sc and not self._safe_abs(sc).is_dir():
                         continue
@@ -3887,9 +4392,18 @@ class OKFStore:
                     )
                     if changed:
                         index_updated = True
+                        index_files.append(
+                            ("index.md" if not sc else f"{sc}/index.md", status)
+                        )
                     if status == "skipped_manual_index":
                         manual_indexes.append("index.md" if not sc else f"{sc}/index.md")
-                self._append_log_entries(agent_name, "IMPORT", log_summaries)
+                self._append_log_entries(
+                    agent_name,
+                    "IMPORT",
+                    log_summaries + [f"{rel} ({st})" for rel, st in index_files],
+                    actions=["IMPORT"] * len(log_summaries) + ["INDEX"] * len(index_files),
+                    fingerprint_paths=log_fp_paths + [rel for rel, _st in index_files],
+                )
                 log_appended = len(log_summaries)
 
             return _response(
@@ -4086,6 +4600,7 @@ class OKFStore:
                         if not cur:
                             break
                         cur = posixpath.dirname(cur)
+                index_files: List[Tuple[str, str]] = []
                 for sc in sorted(scopes, key=lambda s: (s.count("/"), s)):
                     if sc and not self._safe_abs(sc).is_dir():
                         continue
@@ -4094,6 +4609,9 @@ class OKFStore:
                     )
                     if changed:
                         index_updated = True
+                        index_files.append(
+                            ("index.md" if not sc else f"{sc}/index.md", status)
+                        )
                     if status == "skipped_manual_index":
                         manual_indexes.append("index.md" if not sc else f"{sc}/index.md")
                 for d in prune_dirs:
@@ -4107,10 +4625,27 @@ class OKFStore:
                     manifest_abs,
                     json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
                 )
-                self._append_log(
+                restored_paths = [str(item["path"]) for item in restored]
+                log_summaries = [f"{p} — import {clean_id} revert" for p in restored_paths]
+                log_actions = ["OVERWRITE"] * len(restored_paths)
+                log_fps: List[Optional[str]] = list(restored_paths)
+                for rel, st in index_files:
+                    if not self._rel_is_file(rel):
+                        continue
+                    log_summaries.append(f"{rel} ({st})")
+                    log_actions.append("INDEX")
+                    log_fps.append(rel)
+                log_summaries.append(
+                    f"{clean_id}: {len(restored)} restored, {len(archived)} archived"
+                )
+                log_actions.append("REVERT_IMPORT")
+                log_fps.append(None)
+                self._append_log_entries(
                     agent_name,
                     "REVERT_IMPORT",
-                    f"{clean_id}: {len(restored)} restored, {len(archived)} archived",
+                    log_summaries,
+                    actions=log_actions,
+                    fingerprint_paths=log_fps,
                 )
                 log_appended = 1
 

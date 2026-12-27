@@ -129,9 +129,19 @@ Each `index.md` may contain one managed block delimited by these exact HTML comm
 Recovery workflow:
 
 1. Preview: `okf_reindex(dry_run=true)` returns per-index `actions` with `would_add` / `would_remove` entries (and `would_skip_manual_index` for hand-written indexes).
-2. For a hand-written index, preview conversion with `okf_reindex(add_markers=true, dry_run=true)`, then apply with `okf_reindex(add_markers=true, dry_run=false)`. The marker block is appended **after** existing content, so remove any leftover manual list by hand — `index.md` is reserved and cannot be edited with `okf_update`.
-3. Apply normal maintenance with `okf_reindex(dry_run=false)` (it also prunes empty subdirectories by default; preview that with `okf_reindex(dry_run=true)`).
+2. For a hand-written index, preview conversion with `okf_reindex(add_markers=true, dry_run=true)` — the `would_append_markers` action adds `would_add_markers` (the rows the appended marker block will contain) and `would_remove_manual` (hand-written rows that would become duplicates and should be deleted by hand) — then apply with `okf_reindex(add_markers=true, dry_run=false)`. The marker block is appended **after** existing content, so remove any leftover manual list by hand — `index.md` is reserved and cannot be edited with `okf_update`.
+3. Apply normal maintenance with `okf_reindex(dry_run=false)` (it also prunes empty subdirectories by default; preview that with `okf_reindex(dry_run=true)`). A real run appends an `INDEX <path> (<status>)` entry per rewritten index (plus the `REINDEX` summary), each with the index file's `[size=N sha256=…]` fingerprint.
 4. `okf_reindex` never rewrites document frontmatter; it only creates/updates index blocks and prunes empty directories.
+
+## Log fingerprints and unlogged-change audit
+
+`log.md` lines written by the server end with `[size=N sha256=<64 hex>] [seq=N]` (legacy lines keep working; `okf_log` items expose `fingerprint: {size, sha256}` or `null`). The fingerprint is the byte size and SHA-256 of the file the entry is about, taken after the write. `ARCHIVE` / `DELETE` entries carry none (the live file is gone); server index rewrites are logged as `INDEX <path> (<status>)` and link rewrites as `LINKS <path>`, so every path the server touches has a logged fingerprint. `log.md` itself is never fingerprinted (a line cannot contain the fingerprint of the file it is appended to).
+
+`okf_audit` adds `unlogged_changes: [{path, reason}]` comparing each live document's and `index.md`'s disk fingerprint against the newest logged fingerprint for the path (no mtime heuristics):
+
+- `hand_edited` — a document edited outside the server; `reserved_file` — the same for `index.md`; `never_logged` — a file with no logged fingerprint at all. `_archive/` is excluded.
+- No comparison without a baseline: `unlogged_audit_skipped: true` + `unlogged_audit_skipped_reason` (`baseline_initialized`, `no_baseline` for an `ro` agent, `no_baseline_in_window`, `log_truncated`), with `unlogged_changes: []`. On an `rw` bundle the first audit writes one `BASELINE <path>` entry per path (seq continues from `max(seq)+1`; `unlogged_baseline_written` counts them).
+- `log_integrity` reports `total_records`, `explicit_seq_count`, `max_seq`, `window_min_seq`, `seq_gaps`, `seq_missing_count`, `duplicate_seq`, `malformed`, `hand_edited`, `log_truncated`, `baseline_present`. On a mixed log (legacy lines without `[seq=N]` next to explicit ones) the reliable deletion signal is `max_seq > total_records`; `seq_gaps` is only authoritative once every line is explicit, and numbers below `window_min_seq` are rotated history, not gaps.
 
 ## Reading many documents at once
 

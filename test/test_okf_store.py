@@ -281,9 +281,17 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["path"], "repos/colibri-sv/verilator-5.md")
 
-        log_entries = self.store.read_log(limit=5)
-        self.assertEqual(len(log_entries), 2)
-        self.assertIn("[agent-a] WRITE repos/colibri-sv/verilator-5.md", log_entries[0])
+        # Log lines carry a [size=N sha256=<hex>] fingerprint and index rewrites
+        # are logged as INDEX entries (#47); WRITE entries keep their shape.
+        page = self.store.read_log_page(limit=50)
+        write_items = [i for i in page["items"] if i["action"] == "WRITE"]
+        self.assertEqual(len(write_items), 2)
+        self.assertIn("[agent-a] WRITE repos/colibri-sv/verilator-5.md", write_items[0]["raw"])
+        self.assertEqual(write_items[0]["path"], "repos/colibri-sv/verilator-5.md")
+        self.assertIsNotNone(write_items[0]["fingerprint"])
+        self.assertTrue(
+            any(i["action"] == "INDEX" and i["path"] == "index.md" for i in page["items"])
+        )
 
     def _write_log(self, body: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -348,13 +356,23 @@ class TestOKFStore(unittest.TestCase):
         second_idx = log_txt.index("[agent-b] WRITE")
         self.assertLess(heading_idx, first_idx)
         self.assertLess(first_idx, second_idx)
+        items = self.store.read_log_page(limit=10)["items"]
         self.assertEqual(
-            self.store.read_log(limit=5),
+            [(i["seq"], i["action"], i["path"]) for i in items],
             [
-                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note [seq=2]",
-                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note [seq=1]",
+                (5, "INDEX", "global/index.md"),
+                (4, "WRITE", "global/second-note.md"),
+                (3, "INDEX", "index.md"),
+                (2, "INDEX", "global/index.md"),
+                (1, "WRITE", "global/first-note.md"),
             ],
         )
+        for item in items:
+            self.assertTrue(item["raw"].endswith(f"[seq={item['seq']}]"))
+            self.assertIsNotNone(item["fingerprint"])
+        self.assertIn(
+            "[size=", items[3]["raw"]
+        )  # fingerprint suffix sits before [seq=N]
 
     def test_log_append_later_date_prepends_new_heading(self) -> None:
         with mock.patch("okf_store._utc_now_iso", return_value="2026-12-25T09:00:00Z"):
@@ -365,9 +383,19 @@ class TestOKFStore(unittest.TestCase):
         self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("## 2026-12-25"))
         self.assertLess(log_txt.index("## 2026-12-25"), log_txt.index("- 2026-12-25T09:00:00Z [agent-a] WRITE"))
         self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-26T09:00:00Z [agent-a] WRITE"))
-        entries = self.store.read_log(limit=10)
-        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note [seq=2]")
-        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note [seq=1]")
+        entries = self.store.read_log_page(limit=10)["items"]
+        self.assertEqual(
+            [(i["seq"], i["action"], i["path"]) for i in entries],
+            [
+                (5, "INDEX", "global/index.md"),
+                (4, "WRITE", "global/new-note.md"),
+                (3, "INDEX", "index.md"),
+                (2, "INDEX", "global/index.md"),
+                (1, "WRITE", "global/old-note.md"),
+            ],
+        )
+        self.assertIn("- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note [size=", entries[1]["raw"])
+        self.assertIn("- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note [size=", entries[4]["raw"])
 
     def test_log_append_on_legacy_flat_log_adds_today_heading(self) -> None:
         self._write_log("- 2026-12-24T08:00:00Z [agent-a] WRITE global/legacy.md\n")
@@ -376,8 +404,9 @@ class TestOKFStore(unittest.TestCase):
         log_txt = (self.root / "log.md").read_text(encoding="utf-8")
         self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-24T08:00:00Z"))
         self.assertIn("- 2026-12-26T09:00:00Z [agent-a] WRITE global/fresh-note.md", log_txt)
-        # read_log still reads both the legacy flat entry and the new heading entry
-        self.assertEqual(len(self.store.read_log(limit=10)), 2)
+        # read_log still reads both the legacy flat entry and the new heading entries
+        # (write + the index rewrites it logged as INDEX lines, #47).
+        self.assertEqual(len(self.store.read_log(limit=10)), 4)
 
     def test_audit_flags_log_with_frontmatter_and_flat_entries(self) -> None:
         self._write_log("- 2026-12-26T08:00:00Z [agent-a] WRITE global/flat.md\n")
@@ -414,10 +443,31 @@ class TestOKFStore(unittest.TestCase):
 
         page = self.store.read_log_page(limit=20)
         items = page["items"]
-        self.assertEqual([i["seq"] for i in items], [6, 5, 4, 3, 2, 1])
+        # Every file write is logged with its fingerprint; index rewrites are
+        # logged as INDEX entries and link rewrites as LINKS entries (#47).
+        self.assertEqual(
+            [(i["seq"], i["action"], i["path"]) for i in items],
+            [
+                (15, "INDEX", "index.md"),
+                (14, "INDEX", "notes/index.md"),
+                (13, "RESTORE", "notes/alpha.md"),
+                (12, "INDEX", "index.md"),
+                (11, "ARCHIVE", "notes/alpha.md"),
+                (10, "INDEX", "archive-zone/index.md"),
+                (9, "INDEX", "index.md"),
+                (8, "INDEX", "notes/index.md"),
+                (7, "MOVE", "archive-zone/beta-renamed.md"),
+                (6, "UPDATE", "notes/alpha.md"),
+                (5, "INDEX", "notes/index.md"),
+                (4, "WRITE", "notes/beta.md"),
+                (3, "INDEX", "index.md"),
+                (2, "INDEX", "notes/index.md"),
+                (1, "WRITE", "notes/alpha.md"),
+            ],
+        )
         self.assertEqual(page["entries"], [i["raw"] for i in items])
-        self.assertEqual(page["total"], 6)
-        self.assertEqual(page["count"], 6)
+        self.assertEqual(page["total"], 15)
+        self.assertEqual(page["count"], 15)
         self.assertFalse(page["has_more"])
         self.assertIsNone(page["next_offset"])
         self.assertFalse(page["log_truncated"])
@@ -427,8 +477,28 @@ class TestOKFStore(unittest.TestCase):
             self.assertTrue(item["raw"].endswith(f"[seq={item['seq']}]"))
             self.assertEqual(
                 set(item.keys()),
-                {"seq", "ts", "agent", "action", "path", "from_path", "to_path", "reason", "raw"},
+                {
+                    "seq",
+                    "ts",
+                    "agent",
+                    "action",
+                    "path",
+                    "from_path",
+                    "to_path",
+                    "reason",
+                    "fingerprint",
+                    "raw",
+                },
             )
+        # ARCHIVE/DELETE remove the live file, so their entry carries no fingerprint;
+        # every other entry references a file that exists and records its (size, sha256).
+        by_seq = {i["seq"]: i for i in items}
+        self.assertIsNone(by_seq[11]["fingerprint"])
+        for seq in (1, 4, 6, 7, 13, 14, 15):
+            fp = by_seq[seq]["fingerprint"]
+            self.assertEqual(set(fp), {"size", "sha256"})
+            self.assertGreater(fp["size"], 0)
+            self.assertRegex(fp["sha256"], r"^[0-9a-f]{64}$")
 
         by_action = {i["action"]: i for i in items}
         self.assertEqual(by_action["WRITE"]["path"], "notes/alpha.md")
@@ -448,7 +518,7 @@ class TestOKFStore(unittest.TestCase):
 
         # RESTORE is a first-class action value and path_prefix matches both sides.
         restores = self.store.read_log_page(limit=20, action="RESTORE")
-        self.assertEqual([i["seq"] for i in restores["items"]], [6])
+        self.assertEqual([i["seq"] for i in restores["items"]], [13])
         by_archive_path = self.store.read_log_page(limit=20, path_prefix="_archive/notes/alpha.md")
         self.assertEqual([i["action"] for i in by_archive_path["items"]], ["RESTORE", "ARCHIVE"])
 
@@ -466,24 +536,25 @@ class TestOKFStore(unittest.TestCase):
                 to_path="other/moved-two.md",
             )
 
-        # Duplicate-second entries stay distinct by seq and are both returned.
+        # Duplicate-second entries stay distinct by seq and are both returned
+        # (both writes plus the three index rewrites they logged as INDEX).
         same_second = self.store.read_log_page(
             limit=20, since="2026-12-26T10:00:00Z", until="2026-12-26T10:00:00Z"
         )
-        self.assertEqual([i["seq"] for i in same_second["items"]], [2, 1])
+        self.assertEqual([i["seq"] for i in same_second["items"]], [5, 4, 3, 2, 1])
         self.assertEqual({i["ts"] for i in same_second["items"]}, {"2026-12-26T10:00:00Z"})
 
         # Cursor: since_seq returns only entries after the cursor (no drops/dups).
         after_one = self.store.read_log_page(limit=20, since_seq=1)
-        self.assertEqual([i["seq"] for i in after_one["items"]], [4, 3, 2])
+        self.assertEqual([i["seq"] for i in after_one["items"]], [10, 9, 8, 7, 6, 5, 4, 3, 2])
         after_three = self.store.read_log_page(limit=20, since_seq=3)
-        self.assertEqual([i["seq"] for i in after_three["items"]], [4])
+        self.assertEqual([i["seq"] for i in after_three["items"]], [10, 9, 8, 7, 6, 5, 4])
 
         # Time range filters are inclusive; date-only until covers the whole day.
         since_page = self.store.read_log_page(limit=20, since="2026-12-26T10:30:00Z")
-        self.assertEqual([i["seq"] for i in since_page["items"]], [4, 3])
+        self.assertEqual([i["seq"] for i in since_page["items"]], [10, 9, 8, 7, 6])
         until_day = self.store.read_log_page(limit=20, until="2026-12-26")
-        self.assertEqual(until_day["total"], 4)
+        self.assertEqual(until_day["total"], 10)
         early = self.store.read_log_page(limit=20, until="2026-12-25")
         self.assertEqual(early["items"], [])
         self.assertEqual(early["entries"], [])
@@ -491,18 +562,18 @@ class TestOKFStore(unittest.TestCase):
 
         # path_prefix matches both sides of a move and directory prefixes.
         moved_old = self.store.read_log_page(limit=20, path_prefix="proj/same-second-two.md")
-        self.assertEqual([i["seq"] for i in moved_old["items"]], [4, 2])
+        self.assertEqual([i["seq"] for i in moved_old["items"]], [7, 4])
         moved_new = self.store.read_log_page(limit=20, path_prefix="other/")
-        self.assertEqual([i["seq"] for i in moved_new["items"]], [4])
+        self.assertEqual([i["seq"] for i in moved_new["items"]], [10, 7])
         directory = self.store.read_log_page(limit=20, path_prefix="proj")
-        self.assertEqual([i["seq"] for i in directory["items"]], [4, 3, 2, 1])
+        self.assertEqual([i["seq"] for i in directory["items"]], [8, 7, 6, 5, 4, 2, 1])
 
         # action filter is case-insensitive.
         updates = self.store.read_log_page(limit=20, action="update")
         self.assertEqual([i["action"] for i in updates["items"]], ["UPDATE"])
         self.assertEqual(updates["items"][0]["path"], "proj/same-second-one.md")
         moves = self.store.read_log_page(limit=20, action="MOVE")
-        self.assertEqual([i["seq"] for i in moves["items"]], [4])
+        self.assertEqual([i["seq"] for i in moves["items"]], [7])
         restores = self.store.read_log_page(limit=20, action="RESTORE")
         self.assertEqual(restores["items"], [])
 
@@ -518,8 +589,8 @@ class TestOKFStore(unittest.TestCase):
                     "agent-a", title=f"Page Note {idx}", content=f"Body {idx}.", scope="p"
                 )
         page1 = self.store.read_log_page(limit=2, offset=0)
-        self.assertEqual([i["seq"] for i in page1["items"]], [5, 4])
-        self.assertEqual(page1["total"], 5)
+        self.assertEqual([i["seq"] for i in page1["items"]], [11, 10])
+        self.assertEqual(page1["total"], 11)
         self.assertEqual(page1["count"], 2)
         self.assertTrue(page1["has_more"])
         self.assertEqual(page1["next_offset"], 2)
@@ -528,16 +599,21 @@ class TestOKFStore(unittest.TestCase):
         self.assertFalse(page1["resync_required"])
 
         page2 = self.store.read_log_page(limit=2, offset=2)
-        self.assertEqual([i["seq"] for i in page2["items"]], [3, 2])
+        self.assertEqual([i["seq"] for i in page2["items"]], [9, 8])
         self.assertTrue(page2["has_more"])
         self.assertEqual(page2["next_offset"], 4)
 
         page3 = self.store.read_log_page(limit=2, offset=4)
-        self.assertEqual([i["seq"] for i in page3["items"]], [1])
-        self.assertFalse(page3["has_more"])
-        self.assertIsNone(page3["next_offset"])
-        self.assertFalse(page3["log_truncated"])
-        self.assertFalse(page3["resync_required"])
+        self.assertEqual([i["seq"] for i in page3["items"]], [7, 6])
+        self.assertTrue(page3["has_more"])
+        self.assertEqual(page3["next_offset"], 6)
+
+        last = self.store.read_log_page(limit=2, offset=10)
+        self.assertEqual([i["seq"] for i in last["items"]], [1])
+        self.assertFalse(last["has_more"])
+        self.assertIsNone(last["next_offset"])
+        self.assertFalse(last["log_truncated"])
+        self.assertFalse(last["resync_required"])
 
         beyond = self.store.read_log_page(limit=2, offset=99)
         self.assertEqual(beyond["items"], [])
@@ -547,12 +623,13 @@ class TestOKFStore(unittest.TestCase):
         self.assertFalse(beyond["resync_required"])
 
         # Paging applies after filters, and limit is clamped to 100.
+        # WRITE entries are seq 1, 4, 6, 8, 10 (the rest are INDEX lines).
         filtered = self.store.read_log_page(limit=1, offset=1, action="WRITE")
-        self.assertEqual([i["seq"] for i in filtered["items"]], [4])
+        self.assertEqual([i["seq"] for i in filtered["items"]], [8])
         self.assertEqual(filtered["total"], 5)
         clamps = self.store.read_log_page(limit=1000)
         self.assertEqual(clamps["limit"], 100)
-        self.assertEqual(clamps["total"], 5)
+        self.assertEqual(clamps["total"], 11)
 
     def test_log_truncation_flags_only_for_trimmed_history_cursor(self) -> None:
         for idx in range(5):
@@ -561,7 +638,7 @@ class TestOKFStore(unittest.TestCase):
                     "agent-a", title=f"Trim Note {idx}", content=f"Body {idx}.", scope="trim"
                 )
         full = self.store.read_log_page(limit=10)
-        self.assertEqual([i["seq"] for i in full["items"]], [5, 4, 3, 2, 1])
+        self.assertEqual([i["seq"] for i in full["items"]], [11, 10, 9, 8, 7, 6, 5, 4, 3, 2])
         self.assertFalse(full["log_truncated"])
         self.assertFalse(full["resync_required"])
         # Untrimmed log: any cursor is servable, even at/below 0.
@@ -569,7 +646,7 @@ class TestOKFStore(unittest.TestCase):
         self.assertFalse(inside["log_truncated"])
         self.assertFalse(inside["resync_required"])
 
-        # Simulate trimmed history: retain only seq 3..5 in log.md.
+        # Simulate trimmed history: retain only seq 3..11 in log.md.
         kept = []
         for line in (self.root / "log.md").read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
@@ -577,18 +654,18 @@ class TestOKFStore(unittest.TestCase):
                 match = re.search(r"\[seq=(\d+)\]", stripped)
                 if match and int(match.group(1)) >= 3:
                     kept.append(stripped)
-        self.assertEqual(len(kept), 3)
+        self.assertEqual(len(kept), 9)
         self._write_log("## 2026-12-26\n" + "\n".join(kept) + "\n")
 
         trimmed = self.store.read_log_page(limit=10)
-        self.assertEqual([i["seq"] for i in trimmed["items"]], [5, 4, 3])
+        self.assertEqual([i["seq"] for i in trimmed["items"]], [11, 10, 9, 8, 7, 6, 5, 4, 3])
         # Without an explicit since_seq a trimmed log is not truncated for the caller.
         self.assertFalse(trimmed["log_truncated"])
         self.assertFalse(trimmed["resync_required"])
 
         # Cursor below the retained window -> truncated + resync_required.
         lost = self.store.read_log_page(limit=10, since_seq=0)
-        self.assertEqual([i["seq"] for i in lost["items"]], [5, 4, 3])
+        self.assertEqual([i["seq"] for i in lost["items"]], [11, 10, 9, 8, 7, 6, 5, 4, 3])
         self.assertTrue(lost["log_truncated"])
         self.assertTrue(lost["resync_required"])
         lost_one = self.store.read_log_page(limit=10, since_seq=1)
@@ -597,7 +674,7 @@ class TestOKFStore(unittest.TestCase):
 
         # Cursor at min_retained_seq - 1 can be served completely.
         exact = self.store.read_log_page(limit=10, since_seq=2)
-        self.assertEqual([i["seq"] for i in exact["items"]], [5, 4, 3])
+        self.assertEqual([i["seq"] for i in exact["items"]], [11, 10, 9, 8, 7, 6, 5, 4, 3])
         self.assertFalse(exact["log_truncated"])
         self.assertFalse(exact["resync_required"])
 
@@ -635,10 +712,15 @@ class TestOKFStore(unittest.TestCase):
         with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:05:00Z"):
             restarted.write("agent-b", title="After Restart", content="More.", scope="global")
         page = restarted.read_log_page(limit=10)
-        self.assertEqual([i["seq"] for i in page["items"]], [4, 3, 2, 1])
-        self.assertEqual(page["items"][0]["action"], "WRITE")
-        self.assertEqual(page["items"][0]["agent"], "agent-b")
-        self.assertEqual(page["items"][1]["agent"], "agent-a")
+        self.assertEqual([i["seq"] for i in page["items"]], [7, 6, 5, 4, 3, 2, 1])
+        self.assertEqual(
+            [i["action"] for i in page["items"]],
+            ["INDEX", "WRITE", "INDEX", "INDEX", "WRITE", None, None],
+        )
+        self.assertEqual(page["items"][1]["agent"], "agent-b")
+        self.assertEqual(page["items"][1]["path"], "global/after-restart.md")
+        self.assertEqual(page["items"][4]["agent"], "agent-a")
+        self.assertEqual(page["items"][4]["path"], "global/fresh-note.md")
 
     def test_log_seq_unique_under_concurrent_writes(self) -> None:
         import threading
@@ -664,8 +746,14 @@ class TestOKFStore(unittest.TestCase):
         if errors:
             self.fail(f"concurrent writes failed: {errors!r}")
         page = self.store.read_log_page(limit=100)
-        self.assertEqual(page["total"], 8)
-        self.assertEqual(sorted(i["seq"] for i in page["items"]), list(range(1, 9)))
+        # 8 WRITE entries + INDEX entries for the scope index (7 updates) and the
+        # root index (created once) -> 17 lines, seq 1..17 unique.
+        self.assertEqual(page["total"], 17)
+        self.assertEqual(sorted(i["seq"] for i in page["items"]), list(range(1, 18)))
+        writes = [i for i in page["items"] if i["action"] == "WRITE"]
+        self.assertEqual(len(writes), 8)
+        self.assertEqual(len({i["path"] for i in writes}), 8)
+        self.assertTrue(all(i["fingerprint"] for i in writes))
 
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
@@ -997,14 +1085,31 @@ class TestOKFStore(unittest.TestCase):
         self.assertIn("[notes/](notes/index.md)", root_index)
         self.assertNotIn("_archive", root_index)
 
-        # log.md carries a RESTORE entry under the restore date heading.
+        # log.md carries a RESTORE entry under the restore date heading, with the
+        # restored file's fingerprint; the server's index/link rewrites are logged
+        # too, so the audit right after the restore reports no unlogged changes.
         log_txt = (self.root / "log.md").read_text(encoding="utf-8")
         self.assertIn(f"## {restore_ts[:10]}", log_txt)
-        expected_entry = (
-            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md [seq=4]"
+        restore_items = self.store.read_log_page(limit=50, action="RESTORE")["items"]
+        self.assertEqual(len(restore_items), 1)
+        self.assertEqual(restore_items[0]["ts"], restore_ts)
+        self.assertEqual(restore_items[0]["agent"], "agent-b")
+        self.assertEqual(restore_items[0]["from_path"], "_archive/notes/target.md")
+        self.assertEqual(restore_items[0]["to_path"], "notes/target.md")
+        self.assertEqual(restore_items[0]["path"], "notes/target.md")
+        self.assertIsNotNone(restore_items[0]["fingerprint"])
+        self.assertIn(
+            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md [size=",
+            log_txt,
         )
-        self.assertIn(expected_entry, log_txt)
-        self.assertEqual(self.store.read_log(limit=1), [expected_entry])
+        # ARCHIVE rewrote the incoming link into _archive/ and RESTORE rewrote it
+        # back: one LINKS entry each, newest first.
+        link_items = self.store.read_log_page(limit=50, action="LINKS")["items"]
+        self.assertEqual([i["path"] for i in link_items], ["app/caller.md", "app/caller.md"])
+        self.assertTrue(all(i["fingerprint"] for i in link_items))
+        self.assertEqual([i["ts"] for i in link_items], [restore_ts, archive_ts])
+        self.assertEqual(report["unlogged_changes"], [])
+        self.assertFalse(report["unlogged_audit_skipped"])
 
     def test_restore_clears_all_archive_markers_from_shared_constant(self) -> None:
         self.store.write("agent-a", title="New", content="New.", scope="g")
@@ -1551,7 +1656,7 @@ class TestOKFStore(unittest.TestCase):
             self.assertEqual(set(issue), {"path", "issue", "severity", "detail"})
             self.assertEqual(issue["severity"], "warning")
             self.assertTrue(issue["detail"])
-        # Other report sections keep their existing shape
+        # Other report sections keep their existing shape (new additive keys below)
         self.assertEqual(
             sorted(legacy.keys()),
             [
@@ -1563,10 +1668,15 @@ class TestOKFStore(unittest.TestCase):
                 "frontmatter_issues",
                 "index_missing_markers",
                 "index_stale",
+                "log_integrity",
                 "orphans",
                 "stale_documents",
                 "stale_links_to_archive",
                 "unindexed_documents",
+                "unlogged_audit_skipped",
+                "unlogged_audit_skipped_reason",
+                "unlogged_baseline_written",
+                "unlogged_changes",
             ],
         )
 
@@ -2269,7 +2379,12 @@ class TestOKFStore(unittest.TestCase):
         self.assertIn(
             "draft-idea.md", (self.root / "drafts" / "index.md").read_text(encoding="utf-8")
         )
-        self.assertIn("[agent-a] WRITE drafts/draft-idea.md", self.store.read_log(limit=1)[0])
+        log_entries = self.store.read_log(limit=10)
+        self.assertTrue(
+            any("[agent-a] WRITE drafts/draft-idea.md" in e for e in log_entries)
+        )
+        # The newest line is the INDEX entry for the index.md rewrite it logged.
+        self.assertIn("[agent-a] INDEX index.md (created)", log_entries[0])
 
         # Duplicate write without overwrite: same conflict in dry-run, nothing written.
         before = self._snapshot()
@@ -2794,11 +2909,31 @@ class TestOKFStore(unittest.TestCase):
         hits = self.store.search("paragraph without heading")
         self.assertIn("imported/no-heading.md", [h["path"] for h in hits])
 
-        log_entries = self.store.read_log(limit=10)
-        self.assertEqual(len(log_entries), 4)
+        # 4 IMPORT entries + 3 INDEX entries (imported/, imported/Sub Folder/,
+        # root) + 7 BASELINE entries written by the audit above = 14 log lines.
+        page = self.store.read_log_page(limit=50)
+        self.assertEqual(page["total"], 14)
+        import_items = [i for i in page["items"] if i["action"] == "IMPORT"]
+        self.assertEqual(len(import_items), 4)
         self.assertTrue(
-            any("[agent-a] IMPORT imported/no-heading.md" in e for e in log_entries)
+            any("[agent-a] IMPORT imported/no-heading.md" in i["raw"] for i in import_items)
         )
+        self.assertTrue(all(i["fingerprint"] for i in import_items))
+        self.assertEqual(
+            sum(1 for i in page["items"] if i["action"] == "INDEX"), 3
+        )
+        # The first audit of a pre-baseline bundle skips the comparison and writes
+        # the baseline; a second audit then has nothing to report.
+        self.assertTrue(audit["unlogged_audit_skipped"])
+        self.assertEqual(audit["unlogged_audit_skipped_reason"], "baseline_initialized")
+        self.assertEqual(audit["unlogged_baseline_written"], 7)
+        self.assertEqual(audit["unlogged_changes"], [])
+        again = self.store.audit()
+        self.assertFalse(again["unlogged_audit_skipped"])
+        self.assertIsNone(again["unlogged_audit_skipped_reason"])
+        self.assertEqual(again["unlogged_changes"], [])
+        self.assertEqual(again["unlogged_baseline_written"], 0)
+        self.assertTrue(again["log_integrity"]["baseline_present"])
 
     def test_import_whole_batch_conflict_rejected_in_dry_run_and_real_run(self) -> None:
         vault = Path(self._tmp.name) / "vault"
@@ -3268,6 +3403,475 @@ class TestOKFStore(unittest.TestCase):
         )
         self.assertEqual(inside["source_dir"], "staging")
         self.assertEqual([e["path"] for e in inside["created"]], ["imported/Staged.md"])
+
+class TestUnloggedAudit(unittest.TestCase):
+    """okf_audit unlogged_changes / log fingerprints / baseline / log_integrity (#47)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "bundle"
+        self.store = OKFStore(BundleConfig(name="test", path=self.root, description="Test bundle"))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_log(self, body: str) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "log.md").write_text("# Change Log\n\n" + body, encoding="utf-8")
+
+    def _write_file(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_fingerprint_suffix_emitted_and_parsed(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Body.\n", scope="notes")
+        size, sha = okf_store.content_fingerprint(self.root / "notes" / "doc.md")
+        raw = (self.root / "log.md").read_text(encoding="utf-8")
+        # Suffix sits directly before the anchored [seq=N] suffix.
+        self.assertIn(f"[size={size} sha256={sha}] [seq=1]", raw)
+        self.assertRegex(raw, r"\[size=\d+ sha256=[0-9a-f]{64}\] \[seq=\d+\]")
+        page = self.store.read_log_page(limit=10)
+        write_item = next(i for i in page["items"] if i["action"] == "WRITE")
+        self.assertEqual(write_item["fingerprint"], {"size": size, "sha256": sha})
+        self.assertEqual(write_item["path"], "notes/doc.md")
+        self.assertNotIn("[size=", write_item["reason"] or "")
+        # The index.md rewrite is logged as its own fingerprinted INDEX entry.
+        idx_item = next(
+            i for i in page["items"] if i["action"] == "INDEX" and i["path"] == "index.md"
+        )
+        idx_size, idx_sha = okf_store.content_fingerprint(self.root / "index.md")
+        self.assertEqual(idx_item["fingerprint"], {"size": idx_size, "sha256": idx_sha})
+        self.assertEqual(len(self.store.read_log_page(limit=10, action="INDEX")["items"]), 2)
+        # Action filter accepts the new INDEX / BASELINE names (case-insensitive).
+        self.assertEqual(len(self.store.read_log_page(limit=10, action="index")["items"]), 2)
+        self.assertEqual(self.store.read_log_page(limit=10, action="BASELINE")["items"], [])
+
+    def test_legacy_and_abbreviated_fingerprint_parsing(self) -> None:
+        self._write_log(
+            "## 2026-12-26\n"
+            "- 2026-12-26T10:00:00Z [agent-a] WRITE legacy.md — Legacy\n"
+            "- 2026-12-26T10:00:01Z [agent-a] WRITE notes/short.md — Short "
+            "[size=3 sha256=abcdef0123456789] [seq=7]\n"
+        )
+        items = self.store.read_log_page(limit=10)["items"]
+        legacy = next(i for i in items if i["path"] == "legacy.md")
+        self.assertIsNone(legacy["fingerprint"])
+        short = next(i for i in items if i["path"] == "notes/short.md")
+        self.assertEqual(short["seq"], 7)
+        self.assertEqual(short["fingerprint"], {"size": 3, "sha256": "abcdef0123456789"})
+        self.assertNotIn("sha256", short["raw"].split("[size=")[0])
+
+    def test_audit_clean_after_baseline_and_server_writes(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.\n", scope="notes")
+        self.store.write("agent-a", title="Beta", content="Two.\n", scope="notes")
+        self.store.update("agent-a", rel_path="notes/alpha.md", content="More.\n", mode="append")
+
+        first = self.store.audit()
+        self.assertTrue(first["unlogged_audit_skipped"])
+        self.assertEqual(first["unlogged_audit_skipped_reason"], "baseline_initialized")
+        self.assertEqual(first["unlogged_changes"], [])
+        # Candidates: the two documents plus notes/index.md and the root index.md.
+        self.assertEqual(first["unlogged_baseline_written"], 4)
+        self.assertTrue(first["log_integrity"]["baseline_present"])
+        baseline = self.store.read_log_page(limit=50, action="BASELINE")["items"]
+        self.assertEqual(
+            sorted(i["path"] for i in baseline),
+            ["index.md", "notes/alpha.md", "notes/beta.md", "notes/index.md"],
+        )
+        # Baseline continues the seq counter (writes used seq 1..6) instead of resetting it.
+        self.assertEqual(sorted(i["seq"] for i in baseline), [7, 8, 9, 10])
+        self.assertTrue(all(i["fingerprint"] for i in baseline))
+        self.assertEqual(
+            first["log_integrity"]["explicit_seq_count"], 10
+        )
+        self.assertEqual(first["log_integrity"]["seq_gaps"], [])
+        self.assertEqual(first["log_integrity"]["seq_missing_count"], 0)
+
+        second = self.store.audit()
+        self.assertFalse(second["unlogged_audit_skipped"])
+        self.assertIsNone(second["unlogged_audit_skipped_reason"])
+        self.assertEqual(second["unlogged_baseline_written"], 0)
+        self.assertEqual(second["unlogged_changes"], [])
+
+        # Every kind of server write stays clean: write, move, archive, restore,
+        # link rewrite, index rewrite and reindex.
+        self.store.write("agent-a", title="Gamma", content="Three.\n", scope="notes")
+        self.store.move("agent-a", from_path="notes/beta.md", to_path="notes/beta-moved.md")
+        self.store.delete("agent-a", rel_path="notes/alpha.md", mode="archive", reason="Done")
+        self.store.restore("agent-b", path="_archive/notes/alpha.md")
+        self.store.write("agent-a", title="Delta", content="See [Alpha](alpha.md).\n", scope="notes")
+        self.store.write("agent-b", title="Beta", content="New body.\n", scope="other")
+        self.store.reindex("agent-a", dry_run=False, prune_empty=True)
+        report = self.store.audit()
+        self.assertFalse(report["unlogged_audit_skipped"])
+        self.assertEqual(report["unlogged_changes"], [])
+        self.assertEqual(report["log_integrity"]["duplicate_seq"], [])
+        self.assertEqual(report["log_integrity"]["malformed"], [])
+        self.assertEqual(report["log_integrity"]["hand_edited"], [])
+
+    def test_hand_edited_never_logged_and_reserved_file_reasons(self) -> None:
+        self.store.write("agent-a", title="Tracked", content="Original.\n", scope="notes")
+        first = self.store.audit()
+        self.assertTrue(first["unlogged_audit_skipped"])
+        self.assertEqual(self.store.audit()["unlogged_changes"], [])
+
+        # A hand edit to a tracked document -> hand_edited.
+        tracked = self.root / "notes" / "tracked.md"
+        tracked.write_text(tracked.read_text(encoding="utf-8") + "\nHand edit.\n", encoding="utf-8")
+        report = self.store.audit()
+        self.assertEqual(
+            report["unlogged_changes"],
+            [{"path": "notes/tracked.md", "reason": "hand_edited"}],
+        )
+
+        # A hand edit to the reserved notes/index.md -> reserved_file.
+        idx = self.root / "notes" / "index.md"
+        idx.write_text(
+            idx.read_text(encoding="utf-8").replace("Tracked", "Tracked!") + "\n- [Extra](extra.md)\n",
+            encoding="utf-8",
+        )
+        report = self.store.audit()
+        self.assertEqual(
+            sorted((c["path"], c["reason"]) for c in report["unlogged_changes"]),
+            [("notes/index.md", "reserved_file"), ("notes/tracked.md", "hand_edited")],
+        )
+
+        # A file dropped in by hand has no logged fingerprint -> never_logged.
+        self._write_file(
+            "notes/stray.md",
+            "---\ntype: note\ntitle: Stray\n---\n\nStray.\n",
+        )
+        report = self.store.audit()
+        self.assertEqual(
+            {c["path"]: c["reason"] for c in report["unlogged_changes"]},
+            {
+                "notes/index.md": "reserved_file",
+                "notes/tracked.md": "hand_edited",
+                "notes/stray.md": "never_logged",
+            },
+        )
+
+        # log.md and _archive/ are excluded from the comparison (documented exception).
+        log_path = self.root / "log.md"
+        log_path.write_text(
+            log_path.read_text(encoding="utf-8")
+            + "- 2026-12-27T21:00:00Z [human] WRITE notes/ghost.md — Ghost\n",
+            encoding="utf-8",
+        )
+        self.store.write("agent-a", title="Old", content="Old.\n", scope="other")
+        self.store.delete("agent-a", rel_path="other/old.md", mode="archive", reason="Old")
+        archived = self.root / "_archive" / "other" / "old.md"
+        archived.write_text(
+            archived.read_text(encoding="utf-8") + "\nHand edit inside the archive.\n",
+            encoding="utf-8",
+        )
+        report = self.store.audit()
+        paths = {c["path"] for c in report["unlogged_changes"]}
+        self.assertNotIn("log.md", paths)
+        self.assertNotIn("_archive/notes/old.md", paths)
+        self.assertEqual(
+            {c["path"]: c["reason"] for c in report["unlogged_changes"]},
+            {
+                "notes/index.md": "reserved_file",
+                "notes/tracked.md": "hand_edited",
+                "notes/stray.md": "never_logged",
+            },
+        )
+
+    def test_reindex_add_markers_preview_and_conversion_not_flagged(self) -> None:
+        manual = "# Manual Index\n\nHand-written notes list.\n"
+        self._write_file("index.md", manual)
+        self._write_file("alpha.md", "---\ntype: note\ntitle: Alpha\n---\n\nAlpha.\n")
+
+        preview = self.store.reindex("agent-a", dry_run=True, add_markers=True)
+        action = next(a for a in preview["actions"] if a["path"] == "index.md")
+        self.assertEqual(action["status"], "would_append_markers")
+        marker_rows = action["would_add_markers"]
+        self.assertTrue(marker_rows)
+        self.assertEqual(marker_rows, action["would_add"])
+        self.assertEqual(action["would_remove_manual"], [])
+
+        # Put one of those rows into the manual index: the next preview lists it
+        # under would_remove_manual (it would duplicate the appended marker row).
+        manual_with_row = "# Manual Index\n\n" + marker_rows[0] + "\n\nHand-written notes list.\n"
+        self._write_file("index.md", manual_with_row)
+        preview = self.store.reindex("agent-a", dry_run=True, add_markers=True)
+        action = next(a for a in preview["actions"] if a["path"] == "index.md")
+        self.assertEqual(action["would_remove_manual"], [marker_rows[0]])
+        self.assertEqual(
+            (self.root / "index.md").read_text(encoding="utf-8"), manual_with_row
+        )
+
+        # First audit baselines the manual index (and the document).
+        base = self.store.audit()
+        self.assertEqual(base["unlogged_audit_skipped_reason"], "baseline_initialized")
+        self.assertEqual(base["unlogged_baseline_written"], 2)
+
+        # A hand edit of the manual reserved index.md -> reserved_file.
+        self._write_file("index.md", manual_with_row + "\n- [Stray](stray.md)\n")
+        flagged = self.store.audit()
+        self.assertEqual(
+            flagged["unlogged_changes"], [{"path": "index.md", "reason": "reserved_file"}]
+        )
+
+        # okf_reindex(add_markers=true) converts it to server ownership; the
+        # rewrite is logged as a fingerprinted INDEX entry, so it is not flagged.
+        converted = self.store.reindex("agent-a", dry_run=False, add_markers=True)
+        conv_action = next(a for a in converted["actions"] if a["path"] == "index.md")
+        self.assertEqual(conv_action["status"], "markers_appended")
+        idx_items = self.store.read_log_page(limit=50, action="INDEX")["items"]
+        self.assertTrue(any(i["path"] == "index.md" for i in idx_items))
+        isize, isha = okf_store.content_fingerprint(self.root / "index.md")
+        self.assertEqual(idx_items[0]["fingerprint"], {"size": isize, "sha256": isha})
+        self.assertTrue(
+            any(
+                i["action"] == "REINDEX" and "1 index(es) updated" in (i["reason"] or "")
+                for i in self.store.read_log_page(limit=50)["items"]
+            )
+        )
+        report = self.store.audit()
+        self.assertEqual(
+            [c for c in report["unlogged_changes"] if c["path"] == "index.md"], []
+        )
+        # Later server writes keep the now server-owned index.md clean.
+        self.store.write("agent-a", title="Beta", content="Beta.\n")
+        self.assertEqual(self.store.audit()["unlogged_changes"], [])
+
+    def test_audit_without_baseline_baselines_legacy_bundle(self) -> None:
+        self._write_file("alpha.md", "---\ntype: note\ntitle: Alpha\n---\n\nAlpha.\n")
+        self._write_file("notes/beta.md", "---\ntype: note\ntitle: Beta\n---\n\nBeta.\n")
+        self._write_file("index.md", "# Hand Index\n\nManual.\n")
+        self._write_log(
+            "## 2026-12-24\n"
+            "- 2026-12-24T08:00:00Z [legacy] WRITE alpha.md — Alpha\n"
+        )
+        legacy_text = (self.root / "log.md").read_text(encoding="utf-8")
+
+        # A read-only caller cannot write the baseline: skip with no_baseline.
+        ro = self.store.audit(baseline_write=False)
+        self.assertTrue(ro["unlogged_audit_skipped"])
+        self.assertEqual(ro["unlogged_audit_skipped_reason"], "no_baseline")
+        self.assertEqual(ro["unlogged_changes"], [])
+        self.assertEqual(ro["unlogged_baseline_written"], 0)
+        self.assertFalse(ro["log_integrity"]["baseline_present"])
+        self.assertEqual((self.root / "log.md").read_text(encoding="utf-8"), legacy_text)
+
+        # An rw caller writes one BASELINE entry per path, continuing max(seq)+1.
+        rw = self.store.audit(agent_name="tester")
+        self.assertTrue(rw["unlogged_audit_skipped"])
+        self.assertEqual(rw["unlogged_audit_skipped_reason"], "baseline_initialized")
+        self.assertEqual(rw["unlogged_changes"], [])
+        self.assertEqual(rw["unlogged_baseline_written"], 3)
+        baseline = self.store.read_log_page(limit=50, action="BASELINE")["items"]
+        self.assertEqual(
+            sorted(i["path"] for i in baseline), ["alpha.md", "index.md", "notes/beta.md"]
+        )
+        self.assertEqual(sorted(i["seq"] for i in baseline), [2, 3, 4])
+        self.assertTrue(all(i["agent"] == "tester" for i in baseline))
+        integrity = rw["log_integrity"]
+        self.assertTrue(integrity["baseline_present"])
+        self.assertEqual(integrity["total_records"], 4)
+        self.assertEqual(integrity["max_seq"], 4)
+        self.assertEqual(integrity["explicit_seq_count"], 3)
+        self.assertEqual(integrity["seq_gaps"], [])
+        self.assertEqual(integrity["seq_missing_count"], 0)
+
+        # The next audit compares instead of re-baselining, and sees later hand edits.
+        self.assertEqual(self.store.audit()["unlogged_changes"], [])
+        beta = self.root / "notes" / "beta.md"
+        beta.write_text(beta.read_text(encoding="utf-8") + "\nEdited by hand.\n", encoding="utf-8")
+        later = self.store.audit()
+        self.assertFalse(later["unlogged_audit_skipped"])
+        self.assertEqual(later["unlogged_baseline_written"], 0)
+        self.assertEqual(
+            later["unlogged_changes"], [{"path": "notes/beta.md", "reason": "hand_edited"}]
+        )
+
+    def test_audit_empty_bundle_baseline_sentinel_then_never_logged(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        empty = self.store.audit()
+        self.assertTrue(empty["unlogged_audit_skipped"])
+        self.assertEqual(empty["unlogged_audit_skipped_reason"], "baseline_initialized")
+        self.assertEqual(empty["unlogged_baseline_written"], 1)
+        self.assertEqual(empty["unlogged_changes"], [])
+        items = self.store.read_log_page(limit=10, action="BASELINE")["items"]
+        self.assertEqual(len(items), 1)
+        self.assertIsNone(items[0]["path"])
+        self.assertIsNone(items[0]["fingerprint"])
+        self.assertIn("(empty bundle)", items[0]["raw"])
+
+        # A document dropped in after the empty baseline is never_logged.
+        self._write_file("stray.md", "---\ntype: note\ntitle: Stray\n---\n\nStray.\n")
+        report = self.store.audit()
+        self.assertFalse(report["unlogged_audit_skipped"])
+        self.assertEqual(report["unlogged_changes"], [{"path": "stray.md", "reason": "never_logged"}])
+
+    def test_audit_log_truncated_skips_the_comparison(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Body.\n")
+        log_path = self.root / "log.md"
+        # No baseline yet + truncated log scan -> skipped, nothing written.
+        with mock.patch("okf_store.BUNDLE_STATS_LOG_MAX_BYTES", 32):
+            okf_store.reset_bundle_stats_cache()
+            report = self.store.audit()
+        self.assertTrue(report["unlogged_audit_skipped"])
+        self.assertEqual(report["unlogged_audit_skipped_reason"], "log_truncated")
+        self.assertEqual(report["unlogged_changes"], [])
+        self.assertEqual(report["unlogged_baseline_written"], 0)
+        self.assertTrue(report["log_integrity"]["log_truncated"])
+        self.assertFalse(report["log_integrity"]["baseline_present"])
+        self.assertNotIn("BASELINE", log_path.read_text(encoding="utf-8"))
+
+        # With a baseline present a truncated scan still skips (never a partial verdict).
+        okf_store.reset_bundle_stats_cache()
+        self.assertTrue(self.store.audit()["log_integrity"]["baseline_present"])
+        doc = self.root / "doc.md"
+        doc.write_text(doc.read_text(encoding="utf-8") + "\nHand edit.\n", encoding="utf-8")
+        with mock.patch("okf_store.BUNDLE_STATS_LOG_MAX_BYTES", 32):
+            okf_store.reset_bundle_stats_cache()
+            truncated = self.store.audit()
+        self.assertTrue(truncated["unlogged_audit_skipped"])
+        self.assertEqual(truncated["unlogged_audit_skipped_reason"], "log_truncated")
+        self.assertEqual(truncated["unlogged_changes"], [])
+        okf_store.reset_bundle_stats_cache()
+        self.assertEqual(
+            self.store.audit()["unlogged_changes"], [{"path": "doc.md", "reason": "hand_edited"}]
+        )
+
+    def test_audit_no_baseline_in_window_rebaselines_without_flooding(self) -> None:
+        self._write_file("doc.md", "---\ntype: note\ntitle: Doc\n---\n\nDoc.\n")
+        self._write_file("index.md", "# Index\n\n# Manual.\n")
+        # Simulate a rotated window: retained seqs start at 10 and no BASELINE survives.
+        self._write_log(
+            "## 2026-12-26\n"
+            "- 2026-12-26T10:00:00Z [agent-a] WRITE doc.md — Doc "
+            f"[size=1 sha256={'a' * 64}] [seq=10]\n"
+            "- 2026-12-26T10:00:01Z [agent-a] INDEX index.md (updated) "
+            f"[size=1 sha256={'b' * 64}] [seq=11]\n"
+        )
+        ro = self.store.audit(baseline_write=False)
+        self.assertTrue(ro["unlogged_audit_skipped"])
+        self.assertEqual(ro["unlogged_audit_skipped_reason"], "no_baseline_in_window")
+        self.assertEqual(ro["unlogged_changes"], [])
+        self.assertEqual(ro["log_integrity"]["window_min_seq"], 10)
+        self.assertEqual(ro["log_integrity"]["max_seq"], 11)
+        # Numbers below the retained window are rotation, not gaps.
+        self.assertEqual(ro["log_integrity"]["seq_gaps"], [])
+
+        rw = self.store.audit()
+        self.assertEqual(rw["unlogged_audit_skipped_reason"], "no_baseline_in_window")
+        self.assertEqual(rw["unlogged_baseline_written"], 2)
+        self.assertEqual(rw["unlogged_changes"], [])
+        baseline = self.store.read_log_page(limit=50, action="BASELINE")["items"]
+        self.assertEqual(sorted(i["seq"] for i in baseline), [12, 13])
+        self.assertEqual(sorted(i["path"] for i in baseline), ["doc.md", "index.md"])
+
+        # Once the window holds a baseline the comparison works again.
+        after = self.store.audit()
+        self.assertFalse(after["unlogged_audit_skipped"])
+        self.assertEqual(after["unlogged_changes"], [])
+        doc = self.root / "doc.md"
+        doc.write_text(doc.read_text(encoding="utf-8") + "\nHand edit.\n", encoding="utf-8")
+        flagged = self.store.audit()
+        self.assertEqual(flagged["unlogged_changes"], [{"path": "doc.md", "reason": "hand_edited"}])
+
+    def test_log_integrity_reports_gaps_duplicates_malformed_and_hand_edited(self) -> None:
+        self._write_log(
+            "## 2026-12-26\n"
+            "- 2026-12-26T10:00:00Z [agent-a] WRITE a.md — A [seq=1]\n"
+            "- 2026-12-26T10:00:01Z [agent-a] WRITE b.md — B [seq=2]\n"
+            "- 2026-12-26T10:00:02Z [agent-a] WRITE c.md — C [seq=2]\n"
+            "- 2026-12-26T10:00:03Z [agent-a] WRITE d.md — D [seq=5]\n"
+            "- 2026-12-26T10:00:04Z [agent-a] WRITE e.md — E [seq=bad]\n"
+            "- 2026-12-26T10:00:05Z hand edited line without action\n"
+            "* legacy bullet without timestamp\n"
+        )
+        report = self.store.audit(baseline_write=False)
+        integrity = report["log_integrity"]
+        self.assertEqual(integrity["total_records"], 7)
+        self.assertEqual(integrity["explicit_seq_count"], 4)
+        self.assertEqual(integrity["max_seq"], 6)
+        self.assertEqual(integrity["window_min_seq"], 1)
+        self.assertEqual(integrity["duplicate_seq"], [2])
+        self.assertEqual(integrity["seq_gaps"], [])
+        self.assertEqual(integrity["seq_missing_count"], 0)
+        self.assertEqual(len(integrity["malformed"]), 1)
+        self.assertIn("[seq=bad]", integrity["malformed"][0])
+        self.assertEqual(len(integrity["hand_edited"]), 1)
+        self.assertIn("hand edited line without action", integrity["hand_edited"][0])
+        self.assertFalse(integrity["baseline_present"])
+        self.assertFalse(integrity["log_truncated"])
+        self.assertFalse(integrity["seq_gaps_truncated"])
+
+        # Mixed log with a deleted line: the synthetic seq fills the lowest free
+        # slot, so the reliable signal is max_seq > total_records (plus the gap).
+        self._write_log(
+            "## 2026-12-26\n"
+            "- 2026-12-26T10:00:00Z [agent-a] WRITE x.md — X [seq=1]\n"
+            "- 2026-12-26T10:00:01Z [agent-a] WRITE y.md — Y [seq=2]\n"
+            "- 2026-12-26T10:00:02Z [agent-a] WRITE z.md — Z [seq=5]\n"
+            "- legacy bullet without timestamp\n"
+        )
+        integrity = self.store.audit(baseline_write=False)["log_integrity"]
+        self.assertEqual(integrity["total_records"], 4)
+        self.assertEqual(integrity["explicit_seq_count"], 3)
+        self.assertEqual(integrity["max_seq"], 5)
+        self.assertGreater(integrity["max_seq"], integrity["total_records"])
+        self.assertEqual(integrity["seq_gaps"], [4])
+        self.assertEqual(integrity["seq_missing_count"], 1)
+        self.assertEqual(integrity["malformed"], [])
+        self.assertEqual(integrity["hand_edited"], [])
+
+        # Pure legacy log (no explicit [seq=N] anywhere): synthetic 1..N is clean.
+        self._write_log(
+            "## 2026-12-24\n"
+            "- 2026-12-24T08:00:00Z [agent-a] WRITE one.md — One\n"
+            "- 2026-12-24T08:00:01Z [agent-a] WRITE two.md — Two\n"
+            "- hand-written bullet\n"
+        )
+        integrity = self.store.audit(baseline_write=False)["log_integrity"]
+        self.assertEqual(integrity["total_records"], 3)
+        self.assertEqual(integrity["explicit_seq_count"], 0)
+        self.assertEqual(integrity["max_seq"], 3)
+        self.assertEqual(integrity["seq_gaps"], [])
+        self.assertEqual(integrity["duplicate_seq"], [])
+        self.assertEqual(integrity["malformed"], [])
+        self.assertEqual(integrity["hand_edited"], [])
+
+        # Rotated window: retained seqs start above 1, so lower numbers are not gaps.
+        self._write_log(
+            "## 2026-12-26\n"
+            "- 2026-12-26T10:00:00Z [agent-a] WRITE a.md — A [seq=10]\n"
+            "- 2026-12-26T10:00:01Z [agent-a] WRITE b.md — B [seq=12]\n"
+        )
+        integrity = self.store.audit(baseline_write=False)["log_integrity"]
+        self.assertEqual(integrity["window_min_seq"], 10)
+        self.assertEqual(integrity["max_seq"], 12)
+        self.assertEqual(integrity["seq_gaps"], [11])
+        self.assertEqual(integrity["seq_missing_count"], 1)
+
+    def test_log_integrity_matches_legacy_live_log_shape(self) -> None:
+        # A legacy log whose newest lines are server lines without [seq=N]
+        # (the shape of pre-0.4.0 bundles): no gaps, duplicates or malformed lines.
+        self._write_log(
+            "## 2026-12-27\n"
+            "- 2026-12-27T07:01:40Z [orchestrator] REINDEX 1 index(es) updated, 0 dir(s) pruned\n"
+            "- 2026-12-27T07:49:45Z [orchestrator] WRITE access-probe.md — access-probe\n"
+            "- 2026-12-27T07:49:48Z [orchestrator] ARCHIVE access-probe.md -> _archive/access-probe.md\n"
+            "- **Creation**: Bundle seeded by hand\n"
+        )
+        integrity = self.store.audit(baseline_write=False)["log_integrity"]
+        self.assertEqual(integrity["total_records"], 4)
+        self.assertEqual(integrity["explicit_seq_count"], 0)
+        self.assertEqual(integrity["max_seq"], 4)
+        self.assertEqual(integrity["max_seq"], integrity["total_records"])
+        self.assertEqual(integrity["seq_gaps"], [])
+        self.assertEqual(integrity["seq_missing_count"], 0)
+        self.assertEqual(integrity["duplicate_seq"], [])
+        self.assertEqual(integrity["malformed"], [])
+        self.assertEqual(integrity["hand_edited"], [])
+
 
 class TestBundleStats(unittest.TestCase):
     def setUp(self) -> None:
@@ -3942,6 +4546,66 @@ agents:
                     server.okf_audit(bundle="standards", strict_frontmatter=False)
                 )
                 self.assertEqual(legacy["frontmatter_issues"], [])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+    def test_okf_audit_baseline_only_written_with_rw_access(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                # agent-a has ro on standards: the audit reports the skipped state
+                # and writes no BASELINE (the bundle directory stays untouched).
+                ro = self._tool_payload(server.okf_audit(bundle="standards"))
+                self.assertTrue(ro["unlogged_audit_skipped"])
+                self.assertEqual(ro["unlogged_audit_skipped_reason"], "no_baseline")
+                self.assertEqual(ro["unlogged_baseline_written"], 0)
+                self.assertEqual(ro["unlogged_changes"], [])
+                self.assertFalse(ro["log_integrity"]["baseline_present"])
+                self.assertFalse((self.base / "b_standards" / "log.md").exists())
+
+                # agent-a has rw on proj: the first audit writes the baseline (one
+                # entry per document + index.md), the next one compares.
+                server.okf_write(bundle="proj", title="Audit Doc", content="Alkuperäinen.\n")
+                first = self._tool_payload(server.okf_audit(bundle="proj"))
+                self.assertTrue(first["unlogged_audit_skipped"])
+                self.assertEqual(
+                    first["unlogged_audit_skipped_reason"], "baseline_initialized"
+                )
+                self.assertEqual(first["unlogged_baseline_written"], 2)
+                self.assertEqual(first["unlogged_changes"], [])
+                self.assertTrue(first["log_integrity"]["baseline_present"])
+                self.assertTrue((self.base / "b_proj" / "log.md").is_file())
+
+                clean = self._tool_payload(server.okf_audit(bundle="proj"))
+                self.assertFalse(clean["unlogged_audit_skipped"])
+                self.assertIsNone(clean["unlogged_audit_skipped_reason"])
+                self.assertEqual(clean["unlogged_changes"], [])
+
+                doc = self.base / "b_proj" / "audit-doc.md"
+                doc.write_text(
+                    doc.read_text(encoding="utf-8") + "\nKäsin lisätty rivi.\n",
+                    encoding="utf-8",
+                )
+                flagged = self._tool_payload(server.okf_audit(bundle="proj"))
+                self.assertEqual(
+                    flagged["unlogged_changes"],
+                    [{"path": "audit-doc.md", "reason": "hand_edited"}],
+                )
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
