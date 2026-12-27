@@ -133,6 +133,13 @@ Recovery workflow:
 3. Apply normal maintenance with `okf_reindex(dry_run=false)` (it also prunes empty subdirectories by default; preview that with `okf_reindex(dry_run=true)`).
 4. `okf_reindex` never rewrites document frontmatter; it only creates/updates index blocks and prunes empty directories.
 
+## Reading many documents at once
+
+- `okf_read_many(bundle, paths=[...], max_bytes=1048576)` reads up to 50 documents in one call; each `items` entry has the same fields as `okf_read` and appears in request order. Missing/denied/unreadable paths land in `errors` (`{path, code, message}`) without failing the call; duplicate paths are read once.
+- `okf_browse(bundle, scope="", include_body=true, max_bytes=1048576)` adds `body` and `etag` to each `documents` entry; with `include_body=false` (default) the response is unchanged.
+- Caps never fail the call: extra paths → `errors` code `limit_exceeded`; payload over `max_bytes` (hard cap 1 MiB) → item skipped with code `truncated` (browse: `body: null`). Either cap sets `truncated: true` and returns a deterministic subset.
+- Both tools are read-only (no log/index writes) and apply the same ACL and path rules as `okf_read`.
+
 ## `_archive/` and archiving
 
 - `okf_delete(path)` defaults to `mode="archive"`: the file is moved to `_archive/<original-path>`. If that path is already occupied, the archive copy gets a `-YYYYMMDDTHHMMSSZ` suffix before `.md`.

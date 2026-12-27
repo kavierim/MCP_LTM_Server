@@ -163,10 +163,11 @@ async def battery() -> None:
         tools = await T.session.list_tools()
         names = {t.name for t in tools.tools}
         expected = {
-            "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_write",
-            "okf_update", "okf_move", "okf_delete", "okf_log", "okf_audit", "okf_reindex",
+            "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_read_many",
+            "okf_write", "okf_update", "okf_move", "okf_delete", "okf_restore",
+            "okf_log", "okf_audit", "okf_reindex",
         }
-        check(names == expected, "tools/list == 11 okf tools", str(sorted(names)))
+        check(names == expected, "tools/list == 13 okf tools", str(sorted(names)))
         upd = next(t for t in tools.tools if t.name == "okf_update")
         props = upd.input_schema.get("properties", {})
         check(
@@ -178,6 +179,19 @@ async def battery() -> None:
             "offset" in s.input_schema.get("properties", {})
             and "fuzzy" in s.input_schema.get("properties", {}),
             "okf_search schema has offset+fuzzy",
+        )
+        rm_tool = next((t for t in tools.tools if t.name == "okf_read_many"), None)
+        check(
+            rm_tool is not None
+            and "paths" in rm_tool.input_schema.get("properties", {})
+            and "max_bytes" in rm_tool.input_schema.get("properties", {}),
+            "okf_read_many schema has paths+max_bytes",
+        )
+        br_tool = next(t for t in tools.tools if t.name == "okf_browse")
+        check(
+            "include_body" in br_tool.input_schema.get("properties", {})
+            and "max_bytes" in br_tool.input_schema.get("properties", {}),
+            "okf_browse schema has include_body+max_bytes",
         )
 
         b = await T.ok("okf_bundles")
@@ -231,6 +245,29 @@ async def battery() -> None:
         check(
             bool(fm.get("created_at")) and bool(fm.get("updated_at")),
             "write sets created_at/updated_at",
+        )
+
+        # ---------------- batch read: okf_read_many + okf_browse(include_body=True)
+        rm = await T.ok("okf_read_many", bundle="alpha", paths=["first-doc.md", "missing-doc.md"])
+        check(
+            rm["count"] == 1
+            and rm["items"][0] == rd
+            and [(e["path"], e["code"]) for e in rm["errors"]] == [("missing-doc.md", "not_found")]
+            and rm["truncated"] is False,
+            "read_many returns items + per-path error without failing",
+            str(rm)[:300],
+        )
+        brm = await T.ok("okf_browse", bundle="alpha", include_body=True)
+        brm_doc = next(d for d in brm["documents"] if d["path"] == "first-doc.md")
+        bref = await T.ok("okf_browse", bundle="alpha")
+        check(
+            brm["truncated"] is False
+            and brm_doc["body"] == rd["body"]
+            and brm_doc["etag"] == rd["etag"]
+            and all("body" not in d and "etag" not in d for d in bref["documents"])
+            and "truncated" not in bref,
+            "browse include_body adds body+etag; default output unchanged",
+            str(brm_doc)[:200],
         )
 
         aroot = root / "alpha"
@@ -1020,6 +1057,16 @@ async def battery() -> None:
             check(e.get("code") == "access_denied", f"guest denied: {tool}", str(e))
         e = await G.err("okf_read", bundle="alpha", path="first-doc.md")
         check(e.get("code") == "not_found", "guest cannot read alpha", str(e))
+        e = await G.err("okf_read_many", bundle="alpha", paths=["first-doc.md"])
+        check(e.get("code") == "not_found", "guest cannot read_many alpha", str(e))
+        eg = await G.ok("okf_read_many", bundle="shared", paths=["shared-public.md", "absent.md"])
+        check(
+            eg["count"] == 1
+            and eg["items"][0]["path"] == "shared-public.md"
+            and [(x["path"], x["code"]) for x in eg["errors"]] == [("absent.md", "not_found")],
+            "guest read_many shared returns doc + error",
+            str(eg)[:200],
+        )
         sg = await G.ok("okf_search", query="shared", limit=50)
         check(
             all(r["bundle"] == "shared" for r in sg["results"]),
