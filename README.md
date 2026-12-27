@@ -264,6 +264,12 @@ Directly from the virtual environment:
 .venv\Scripts\python -m unittest discover -s test -v    # Windows (PowerShell or cmd)
 ```
 
+Protocol-level end-to-end smoke test: boots an isolated `uvicorn server:app` on a random `127.0.0.1` port with a temporary config, temporary bundles and placeholder tokens, then exercises HTTP/auth, ACLs (`ro`/`rw`/guest), CRUD, move/archive links, indexes, audit, search (fuzzy/pagination), ETag concurrency and the change log over real Streamable HTTP MCP. Exits non-zero on any failure.
+
+```bash
+.venv/bin/python scripts/e2e_smoke.py
+```
+
 ## Validating a bundle offline
 
 `scripts/validate_okf.py` is a standalone OKF v0.3 format linter (Python standard library + PyYAML, no server imports) for hand-edited or generated bundles. It checks that every frontmatter block is a YAML mapping, validates `generated`/`verified`/`stale_after`/`superseded_by` shapes and the §8/§9 rules for root `index.md`, subdirectory `index.md`, and `log.md`, and reports broken or escaping in-bundle links as warnings (links inside fenced code blocks and inline code are ignored). Documents under `_archive/` are skipped by default because archived notes carry `status: archived` and may omit `description`; pass `--archive` to include them.
