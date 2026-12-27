@@ -486,6 +486,48 @@ def okf_delete(
 
 
 @mcp.tool()
+def okf_restore(
+    path: str,
+    bundle: Optional[str] = None,
+    to_path: Optional[str] = None,
+    overwrite: bool = False,
+    rewrite_incoming: bool = True,
+    expected_etag: Optional[str] = None,
+    expected_updated_at: Optional[str] = None,
+) -> CallToolResult:
+    """
+    Restore an archived document from '_archive/' back into the live bundle (requires 'rw' access).
+    'path' must point at a document under '_archive/'. By default the file returns to its original
+    path (the archive path without the '_archive/' prefix); pass 'to_path' to restore it elsewhere.
+    If the destination already exists the call fails with error code 'conflict' and writes nothing,
+    unless overwrite=True. Archive frontmatter markers ('status', 'archived_at', 'archived_reason')
+    are removed, 'created_at' is kept and 'updated_at' is bumped.
+    Live documents still linking at the archived path are reported in 'incoming_links'; by default
+    (rewrite_incoming=True) those links are rewritten back to the restored live path and listed in
+    'rewritten_back' / 'incoming_files_updated' (set rewrite_incoming=False to only report them).
+    Auto-managed index.md files are refreshed and a 'RESTORE' entry is appended to log.md.
+
+    Optimistic concurrency: pass 'expected_etag' and/or 'expected_updated_at' of the archived copy
+    (from okf_read) to refuse the restore with error code 'stale_version' if it changed since it was
+    read (nothing is written on a mismatch).
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        result = store.restore(
+            agent.name,
+            path=path,
+            to_path=to_path,
+            overwrite=overwrite,
+            rewrite_incoming=rewrite_incoming,
+            expected_etag=expected_etag,
+            expected_updated_at=expected_updated_at,
+        )
+        return _ok_result(result)
+    except OKFError as exc:
+        return _error_result(exc)
+
+
+@mcp.tool()
 def okf_log(bundle: Optional[str] = None, limit: int = 20) -> CallToolResult:
     """Read the most recent entries from a bundle's log.md."""
     try:

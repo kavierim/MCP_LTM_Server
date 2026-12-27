@@ -581,6 +581,209 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(fm["updated_at"], archive_ts)
         self.assertNotIn("archived_reason", fm)
 
+    def test_archive_then_restore_round_trip_links_index_log_and_audit(self) -> None:
+        write_ts = "2026-01-01T10:00:00Z"
+        archive_ts = "2026-06-15T12:34:56Z"
+        restore_ts = "2026-07-01T08:00:00Z"
+        with mock.patch("okf_store._utc_now_iso", return_value=write_ts):
+            self.store.write("agent-a", title="Target", content="Target body.", scope="notes")
+            self.store.write(
+                "agent-a",
+                title="Caller",
+                content="See [Target](../notes/target.md).",
+                scope="app",
+            )
+        with mock.patch("okf_store._utc_now_iso", return_value=archive_ts):
+            archived = self.store.delete(
+                "agent-a", rel_path="notes/target.md", mode="archive", reason="Temporary"
+            )
+        self.assertEqual(archived["archived_to"], "_archive/notes/target.md")
+        self.assertEqual(self.store.search("Target body"), [])
+        self.assertIn(
+            "[Target](../_archive/notes/target.md)",
+            self.store.read("app/caller.md")["body"],
+        )
+        self.assertEqual(len(self.store.audit()["stale_links_to_archive"]), 1)
+
+        with mock.patch("okf_store._utc_now_iso", return_value=restore_ts):
+            res = self.store.restore("agent-b", path="_archive/notes/target.md")
+
+        self.assertEqual(res["from_path"], "_archive/notes/target.md")
+        self.assertEqual(res["to_path"], "notes/target.md")
+        self.assertEqual(res["path"], "notes/target.md")
+        self.assertFalse(res["overwritten"])
+        self.assertTrue(res["rewrite_incoming"])
+        self.assertEqual(res["incoming_rewrite_target"], "notes/target.md")
+        self.assertEqual(res["incoming_links"], ["app/caller.md"])
+        self.assertEqual(res["rewritten_back"], ["app/caller.md"])
+        self.assertEqual(res["incoming_files_updated"], ["app/caller.md"])
+        self.assertTrue(res["index_updated"])
+        self.assertIsNone(res["index_warning"])
+
+        # File moved back, archive copy gone, archive frontmatter markers cleared.
+        self.assertFalse((self.root / "_archive/notes/target.md").exists())
+        doc = self.store.read("notes/target.md")
+        self.assertEqual(res["etag"], doc["etag"])
+        self.assertEqual(res["updated_at"], restore_ts)
+        fm = doc["frontmatter"]
+        self.assertEqual(fm["created_at"], write_ts)
+        self.assertEqual(fm["updated_at"], restore_ts)
+        self.assertNotIn("status", fm)
+        self.assertNotIn("archived_at", fm)
+        self.assertNotIn("archived_reason", fm)
+
+        # Search and audit treat the document as active again.
+        hits = self.store.search("Target body")
+        self.assertEqual([h["path"] for h in hits], ["notes/target.md"])
+        report = self.store.audit()
+        self.assertEqual(report["stale_links_to_archive"], [])
+        self.assertEqual(report["broken_links"], [])
+
+        # Incoming link points back at the live path; auto-index reflects the restore.
+        self.assertIn("[Target](../notes/target.md)", self.store.read("app/caller.md")["body"])
+        notes_index = (self.root / "notes/index.md").read_text(encoding="utf-8")
+        self.assertIn("[Target](target.md)", notes_index)
+        root_index = (self.root / "index.md").read_text(encoding="utf-8")
+        self.assertIn("[notes/](notes/index.md)", root_index)
+        self.assertNotIn("_archive", root_index)
+
+        # log.md carries a RESTORE entry under the restore date heading.
+        log_txt = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertIn(f"## {restore_ts[:10]}", log_txt)
+        expected_entry = (
+            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md"
+        )
+        self.assertIn(expected_entry, log_txt)
+        self.assertEqual(self.store.read_log(limit=1), [expected_entry])
+
+    def test_restore_conflict_leaves_both_files_untouched_and_overwrite_replaces(self) -> None:
+        self.store.write("agent-a", title="Target", content="Original body.", scope="notes")
+        self.store.delete("agent-a", rel_path="notes/target.md", mode="archive")
+        # A new live document now occupies the original path.
+        self.store.write("agent-a", title="Target", content="Replacement body.", scope="notes")
+
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFConflictError) as ctx:
+            self.store.restore("agent-a", path="_archive/notes/target.md")
+        self.assertIn("Destination already exists", str(ctx.exception))
+        self.assertEqual(self._tree_snapshot(), before)
+        self.assertIn("Replacement body.", self.store.read("notes/target.md")["body"])
+        self.assertTrue((self.root / "_archive/notes/target.md").is_file())
+
+        res = self.store.restore("agent-a", path="_archive/notes/target.md", overwrite=True)
+        self.assertTrue(res["overwritten"])
+        doc = self.store.read("notes/target.md")
+        self.assertIn("Original body.", doc["body"])
+        self.assertNotIn("Replacement body.", doc["body"])
+        self.assertNotIn("status", doc["frontmatter"])
+        self.assertFalse((self.root / "_archive/notes/target.md").exists())
+
+    def test_restore_without_rewrite_reports_incoming_links_only(self) -> None:
+        self.store.write("agent-a", title="Target", content="Target body.", scope="notes")
+        self.store.write(
+            "agent-a",
+            title="Caller",
+            content="See [Target](../notes/target.md).",
+            scope="app",
+        )
+        self.store.delete("agent-a", rel_path="notes/target.md", mode="archive")
+        res = self.store.restore(
+            "agent-a", path="_archive/notes/target.md", rewrite_incoming=False
+        )
+        self.assertFalse(res["rewrite_incoming"])
+        self.assertIsNone(res["incoming_rewrite_target"])
+        self.assertEqual(res["incoming_links"], ["app/caller.md"])
+        self.assertEqual(res["rewritten_back"], [])
+        self.assertEqual(res["incoming_files_updated"], [])
+        self.assertIn(
+            "[Target](../_archive/notes/target.md)",
+            self.store.read("app/caller.md")["body"],
+        )
+        self.assertTrue((self.root / "notes/target.md").is_file())
+
+    def test_restore_to_custom_path_rebases_links_and_honours_expected_version(self) -> None:
+        self.store.write("agent-a", title="Base", content="Base body.", scope="global")
+        self.store.write(
+            "agent-a",
+            title="Mover",
+            content="See [Base](../global/base.md).",
+            scope="notes",
+        )
+        self.store.write(
+            "agent-a",
+            title="Caller",
+            content="See [Mover](../notes/mover.md).",
+            scope="app",
+        )
+        self.store.delete("agent-a", rel_path="notes/mover.md", mode="archive")
+        archived_copy = self.store.read("_archive/notes/mover.md")
+        # Archived copies keep outgoing links relative to their original notes/ location.
+        self.assertIn("[Base](../global/base.md)", archived_copy["body"])
+
+        # Stale etag / timestamp: rejected before any file, link, index or log change.
+        before = self._tree_snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.restore(
+                "agent-a",
+                path="_archive/notes/mover.md",
+                to_path="deep/moved/mover.md",
+                expected_etag="sha256:deadbeefdeadbeef",
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.restore(
+                "agent-a",
+                path="_archive/notes/mover.md",
+                to_path="deep/moved/mover.md",
+                expected_updated_at="1999-01-01T00:00:00Z",
+            )
+        self.assertEqual(self._tree_snapshot(), before)
+        self.assertTrue((self.root / "_archive/notes/mover.md").is_file())
+        self.assertFalse((self.root / "deep/moved/mover.md").exists())
+
+        res = self.store.restore(
+            "agent-a",
+            path="_archive/notes/mover.md",
+            to_path="deep/moved/mover.md",
+            expected_etag=archived_copy["etag"],
+            expected_updated_at=archived_copy["updated_at"],
+        )
+        self.assertEqual(res["to_path"], "deep/moved/mover.md")
+        self.assertEqual(res["incoming_links"], ["app/caller.md"])
+        self.assertEqual(res["rewritten_back"], ["app/caller.md"])
+        moved = self.store.read("deep/moved/mover.md")
+        self.assertIn("[Base](../../global/base.md)", moved["body"])
+        self.assertNotIn("_archive", moved["body"])
+        self.assertIn(
+            "[Mover](../deep/moved/mover.md)",
+            self.store.read("app/caller.md")["body"],
+        )
+        self.assertFalse((self.root / "_archive/notes/mover.md").exists())
+        deep_index = (self.root / "deep/moved/index.md").read_text(encoding="utf-8")
+        self.assertIn("[Mover](mover.md)", deep_index)
+        root_index = (self.root / "index.md").read_text(encoding="utf-8")
+        self.assertIn("[deep/](deep/index.md)", root_index)
+
+    def test_restore_rejects_non_archive_or_reserved_paths(self) -> None:
+        self.store.write("agent-a", title="Live Doc", content="Live body.", scope="notes")
+        with self.assertRaises(OKFError):
+            self.store.restore("agent-a", path="notes/live-doc.md")
+        with self.assertRaises(OKFNotFoundError):
+            self.store.restore("agent-a", path="_archive/notes/missing.md")
+
+        self.store.delete("agent-a", rel_path="notes/live-doc.md", mode="archive")
+        with self.assertRaises(OKFSecurityError):
+            self.store.restore(
+                "agent-a", path="_archive/notes/live-doc.md", to_path="_archive/elsewhere.md"
+            )
+        with self.assertRaises(OKFSecurityError):
+            self.store.restore(
+                "agent-a", path="_archive/notes/live-doc.md", to_path="index.md"
+            )
+        # Rejected calls moved nothing.
+        self.assertTrue((self.root / "_archive/notes/live-doc.md").is_file())
+        self.assertFalse((self.root / "notes/live-doc.md").exists())
+
     def test_manual_index_preserved_and_reindex_dry_run(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         manual_idx = self.root / "index.md"
@@ -1713,6 +1916,87 @@ agents:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
 
+    def test_restore_tool_acl_conflict_and_stale_version_codes(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                # Read-only bundle -> access_denied before touching _archive.
+                denied = server.okf_restore(bundle="standards", path="_archive/coding.md")
+                self.assertTrue(denied.is_error)
+                self.assertEqual(self._tool_payload(denied)["error"]["code"], "access_denied")
+
+                server.okf_write(
+                    bundle="proj", title="Restore Me", content="Valuable body.", scope="notes"
+                )
+                server.okf_write(
+                    bundle="proj",
+                    title="Caller",
+                    content="See [Restore Me](../notes/restore-me.md).",
+                    scope="app",
+                )
+                archived = self._tool_payload(
+                    server.okf_delete(
+                        bundle="proj", path="notes/restore-me.md", mode="archive"
+                    )
+                )
+                self.assertEqual(archived["archived_to"], "_archive/notes/restore-me.md")
+
+                # Destination occupied without overwrite -> conflict.
+                server.okf_write(
+                    bundle="proj", title="Restore Me", content="Newer body.", scope="notes"
+                )
+                conflict = server.okf_restore(
+                    bundle="proj", path="_archive/notes/restore-me.md"
+                )
+                self.assertTrue(conflict.is_error)
+                self.assertEqual(self._tool_payload(conflict)["error"]["code"], "conflict")
+
+                archived_doc = self._tool_payload(
+                    server.okf_read(bundle="proj", path="_archive/notes/restore-me.md")
+                )
+                stale = server.okf_restore(
+                    bundle="proj",
+                    path="_archive/notes/restore-me.md",
+                    overwrite=True,
+                    expected_etag="sha256:0000000000000000",
+                )
+                self.assertTrue(stale.is_error)
+                self.assertEqual(self._tool_payload(stale)["error"]["code"], "stale_version")
+
+                restored = server.okf_restore(
+                    bundle="proj",
+                    path="_archive/notes/restore-me.md",
+                    overwrite=True,
+                    expected_etag=archived_doc["etag"],
+                )
+                self.assertFalse(restored.is_error)
+                payload = self._tool_payload(restored)
+                self.assertEqual(payload["to_path"], "notes/restore-me.md")
+                self.assertTrue(payload["overwritten"])
+                self.assertEqual(payload["incoming_links"], ["app/caller.md"])
+                self.assertEqual(payload["rewritten_back"], ["app/caller.md"])
+                live_doc = self._tool_payload(
+                    server.okf_read(bundle="proj", path="notes/restore-me.md")
+                )
+                self.assertIn("Valuable body.", live_doc["body"])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
     def test_optimistic_concurrency_expected_version_over_mcp(self) -> None:
         import importlib
 
@@ -2059,7 +2343,7 @@ agents:
                 self.assertEqual(list_resp.status_code, 200, list_resp.text)
                 tools = self._parse_mcp_response(list_resp)["result"]["tools"]
                 names = {tool["name"] for tool in tools}
-                self.assertEqual(len(names), 11)
+                self.assertEqual(len(names), 12)
                 self.assertEqual(
                     names,
                     {
@@ -2071,6 +2355,7 @@ agents:
                         "okf_update",
                         "okf_move",
                         "okf_delete",
+                        "okf_restore",
                         "okf_log",
                         "okf_audit",
                         "okf_reindex",
@@ -2079,7 +2364,7 @@ agents:
 
                 # Optimistic-concurrency parameters are exposed in the tool schemas.
                 tools_by_name = {tool["name"]: tool for tool in tools}
-                for tool_name in ("okf_update", "okf_move", "okf_delete"):
+                for tool_name in ("okf_update", "okf_move", "okf_delete", "okf_restore"):
                     props = tools_by_name[tool_name]["inputSchema"]["properties"]
                     self.assertIn("expected_etag", props)
                     self.assertIn("expected_updated_at", props)

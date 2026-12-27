@@ -33,10 +33,10 @@ Every non-reserved Markdown document starts with a YAML mapping delimited by `--
 | `tags` | When non-empty | YAML list of strings. Leading `#` is stripped and duplicates are removed case-insensitively (first spelling kept). |
 | `resource` | When provided | Optional URI identifying the underlying asset. Passing `resource=""` to `okf_update` removes it. |
 | `created_at` | Always on create | UTC RFC 3339 timestamp `YYYY-MM-DDTHH:MM:SSZ`. Preserved on update; for legacy documents missing it, `okf_update` and archive backfill it from the file's mtime instead of the call time. |
-| `updated_at` | Always | Refreshed on every `okf_update`, `okf_move`, and archive. Used as the version timestamp returned by `okf_read` / `okf_search` when present. |
+| `updated_at` | Always | Refreshed on every `okf_update`, `okf_move`, archive, and `okf_restore`. Used as the version timestamp returned by `okf_read` / `okf_search` when present. |
 | unknown keys | Preserved untouched | `okf_update` only modifies the keys above (plus archive keys below); all other frontmatter keys are round-tripped. This includes OKF provenance/trust/lifecycle/freshness keys such as `sources`, `generated`, `verified`, `status`, `stale_after`, and `superseded_by`, and any `x-` extension keys — the server neither validates nor updates them, except that archiving sets `status`. |
 
-Archive-specific keys set by `okf_delete(mode="archive")`:
+Archive-specific keys set by `okf_delete(mode="archive")` (removed again by `okf_restore`, which keeps `created_at` and leaves `replaced_by` untouched):
 
 | Field | Value |
 | :--- | :--- |
@@ -99,9 +99,9 @@ Custom lowercase kebab-case types are accepted; the list above is what `okf_writ
 | :--- | :--- |
 | `index.md` (bundle root) | May carry frontmatter with `okf_version`, `title`, `description`. Its auto-index block lists folders/documents and is maintained by the server inside the markers. |
 | `<folder>/index.md` | Must **not** have frontmatter (audit warns `subdirectory_index_has_frontmatter`; the server strips it when updating). Created automatically when a document is written in a new folder. |
-| `log.md` | No frontmatter. Format: `# Change Log`, then `## YYYY-MM-DD` headings (newest date first) with entries `- <ISO timestamp> [<agent>] <ACTION> <summary>`. The server appends entries for writes, updates, moves, deletes/archives, and reindexing. Audit warns `log_has_frontmatter` and `log_entries_outside_date_heading`. |
-| `_archive/` | Reserved directory holding archived documents at `_archive/<original-path>`. Excluded from default `okf_search`, `okf_audit`, `okf_browse`, and auto-index entries; pass `include_archived=True` to `okf_search` to search it. Never write into `_archive/` directly. |
-| `index.md`, `log.md` in general | Reserved: `okf_update`, `okf_move`, and `okf_delete` reject them; `okf_write` avoids the names by renaming the slug to `<slug>-note.md`; `_archive/...` targets are rejected too. Edit them by hand or use `okf_reindex`. |
+| `log.md` | No frontmatter. Format: `# Change Log`, then `## YYYY-MM-DD` headings (newest date first) with entries `- <ISO timestamp> [<agent>] <ACTION> <summary>`. The server appends entries for writes, updates, moves, deletes/archives, restores, and reindexing. Audit warns `log_has_frontmatter` and `log_entries_outside_date_heading`. |
+| `_archive/` | Reserved directory holding archived documents at `_archive/<original-path>`. Excluded from default `okf_search`, `okf_audit`, `okf_browse`, and auto-index entries; pass `include_archived=True` to `okf_search` to search it. Never write into `_archive/` directly; bring documents back with `okf_restore`. |
+| `index.md`, `log.md` in general | Reserved: `okf_update`, `okf_move`, and `okf_delete` reject them; `okf_write` avoids the names by renaming the slug to `<slug>-note.md`; `_archive/...` targets are rejected too (`okf_restore` only reads its source there, never writes into it). Edit them by hand or use `okf_reindex`. |
 
 Hidden directories and files (leading `.`) are ignored, never indexed, and rejected in tool paths.
 
@@ -122,7 +122,7 @@ Each `index.md` may contain one managed block delimited by these exact HTML comm
 ```
 
 - The block is regenerated from the folder's current contents (subfolders with documents, plus non-reserved documents with their title, type, and description). Content outside the markers is preserved.
-- Every successful `okf_write`, `okf_update`, `okf_move`, and `okf_delete` updates the index chain for the affected scope and its parents. The tool response reports `index_updated: true` when an index changed and `index_warning` naming any hand-written index that was skipped.
+- Every successful `okf_write`, `okf_update`, `okf_move`, `okf_delete`, and `okf_restore` updates the index chain for the affected scope and its parents. The tool response reports `index_updated: true` when an index changed and `index_warning` naming any hand-written index that was skipped.
 - A hand-written `index.md` without both markers is never modified automatically. The tool still reports `index_warning`, and `okf_audit` surfaces `index_missing_markers`; missing entries appear under `unindexed_documents`.
 - `okf_audit` also reports `index_stale` when a marker block exists but no longer matches the folder's contents.
 
@@ -143,6 +143,7 @@ Recovery workflow:
   - `replace_links_with="other/live.md"`: takes precedence and redirects incoming links to that live document instead (useful when merging notes).
 - Archived documents remain readable at their archived path, log entries remain, and `okf_audit` classifies any link whose target exists only under `_archive/` as `stale_links_to_archive` (with `source`, `target`, `archived_path`) rather than `broken_links`.
 - `okf_delete(mode="delete")` permanently removes the file (no archive copy).
+- `okf_restore(path="_archive/<original-path>")` undoes an archive: the file moves back to its original path (or `to_path`), `status` / `archived_at` / `archived_reason` are removed, `created_at` is kept and `updated_at` is bumped. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. Live links still pointing at `_archive/<path>` are rewritten back to the restored path by default (`rewritten_back`, `incoming_files_updated`; `rewrite_incoming=false` only reports `incoming_links`), auto-index files are refreshed and a `RESTORE` entry is logged under today's date heading. Optional `expected_etag` / `expected_updated_at` guard against a stale archived copy (`stale_version`).
 
 ## Relative link rules
 
@@ -152,7 +153,7 @@ Recovery workflow:
 - No absolute paths, drive letters, or paths escaping the bundle root (`../..`): such destinations are ignored by audit/rewrite; generated links always stay inside the bundle.
 - External links (`http://`, `https://`, `mailto:`, `ftp://`, `data:`, `tel:`), same-page anchors (`#...`), and empty destinations are ignored by link auditing and rewriting.
 - Fenced code blocks and inline backtick spans are skipped when scanning or rewriting links, so code samples are never modified.
-- `okf_move` rewrites both incoming and outgoing relative links (skipping code); `okf_delete(mode="archive")` rewrites incoming links by default as described above. Targets are matched case-insensitively for collision/link checks.
+- `okf_move` rewrites both incoming and outgoing relative links (skipping code); `okf_delete(mode="archive")` rewrites incoming links by default as described above, and `okf_restore` rewrites links pointing at `_archive/<path>` back to the live path (and re-bases the restored document's own outgoing links when `to_path` differs). Targets are matched case-insensitively for collision/link checks.
 - Spaces and other reserved URL characters in generated paths are percent-encoded (e.g. `%20`).
 
 ## Filenames and size limits
