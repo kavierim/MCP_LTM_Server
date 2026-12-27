@@ -2,6 +2,7 @@
 __pycache__/
 .venv/
 .pytest_cache/
+uv.lock
 
 # Local data & secrets
 *.db*

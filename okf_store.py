@@ -155,6 +155,69 @@ def get_bundle_lock(bundle: BundleConfig) -> Any:
         return lock
 
 
+# --- Bundle stats memoization -------------------------------------------------
+# One canonical bundle_stats() memo per bundle directory. Mutating operations
+# bump the per-bundle generation counter while holding the same bundle lock that
+# serializes writes and log appends; out-of-band filesystem changes are caught
+# by a cheap stat-only mtime gate. A gate miss recomputes the canonical
+# (size, content_sha256) fingerprints of the bundle's documents, so mtime-only
+# changes (git checkout, copy) do not alter the stats and coarse filesystem
+# timestamps cannot hide a content change. This is the same "changed" definition
+# used for okf_log's unlogged_changes detection (#34).
+BUNDLE_STATS_LOG_MAX_BYTES = 256 * 1024
+_BUNDLE_STATE_GUARD = threading.Lock()
+_BUNDLE_GENERATIONS: Dict[str, int] = {}
+_BUNDLE_STATS_MEMO: Dict[str, Dict[str, Any]] = {}
+
+
+def bundle_generation(bundle: BundleConfig) -> int:
+    """Current per-bundle generation counter (0 when nothing has been written)."""
+    key = bundle.normalized_root
+    with _BUNDLE_STATE_GUARD:
+        return _BUNDLE_GENERATIONS.get(key, 0)
+
+
+def bump_bundle_generation(bundle: BundleConfig) -> int:
+    """Increment the per-bundle generation counter.
+
+    Writers call this while holding the bundle lock (the same lock that
+    serializes log.md appends), so a stats memo computed before the write is
+    never mistaken for the post-write state.
+    """
+    key = bundle.normalized_root
+    with _BUNDLE_STATE_GUARD:
+        generation = _BUNDLE_GENERATIONS.get(key, 0) + 1
+        _BUNDLE_GENERATIONS[key] = generation
+        return generation
+
+
+def reset_bundle_stats_cache(bundle: Optional[BundleConfig] = None) -> None:
+    """Drop memoized stats (and generation counters) for one or all bundles."""
+    with _BUNDLE_STATE_GUARD:
+        if bundle is None:
+            _BUNDLE_STATS_MEMO.clear()
+            _BUNDLE_GENERATIONS.clear()
+            return
+        key = bundle.normalized_root
+        _BUNDLE_STATS_MEMO.pop(key, None)
+        _BUNDLE_GENERATIONS.pop(key, None)
+
+
+def content_fingerprint(path: Path) -> Tuple[int, str]:
+    """Canonical ``(size, content_sha256)`` fingerprint of a file's bytes.
+
+    Single definition of "has this file changed?" used by the bundle_stats
+    memo (and shared with okf_log's unlogged_changes detection, #34): a file
+    counts as changed only when its size or content hash differs; mtime alone
+    is never conclusive.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return (-1, "")
+    return (len(data), hashlib.sha256(data).hexdigest())
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -980,6 +1043,33 @@ class OKFStore:
                     continue
                 rel = full.relative_to(self.root).as_posix()
                 docs.append((rel, full))
+        docs.sort(key=lambda pair: pair[0].lower())
+        return docs
+
+    def _iter_archived_docs(self) -> List[Tuple[str, Path]]:
+        """Walk ``_archive/`` for archived Markdown documents (single canonical rule).
+
+        Hidden directories and dotfiles are skipped and every path must stay
+        inside the bundle root. This is the same archived-document set
+        okf_audit classifies stale links against and bundle_stats reports as
+        ``archived_count``.
+        """
+        archive_root = self.root / ARCHIVE_DIR
+        docs: List[Tuple[str, Path]] = []
+        if not archive_root.is_dir():
+            return docs
+        for dirpath, dirnames, filenames in os.walk(archive_root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith(".") or not fname.lower().endswith(".md"):
+                    continue
+                full = cur / fname
+                try:
+                    _assert_inside_root(self.root, full)
+                except OKFSecurityError:
+                    continue
+                docs.append((full.relative_to(self.root).as_posix(), full))
         docs.sort(key=lambda pair: pair[0].lower())
         return docs
 
@@ -2005,6 +2095,179 @@ class OKFStore:
             "resync_required": log_truncated,
         }
 
+    def _stats_gate(self) -> Tuple[Any, ...]:
+        """Cheap stat-only gate for out-of-band changes to the bundle tree.
+
+        Walks the tree without reading file contents and returns the root /
+        newest directory / newest file mtime plus file count and total bytes.
+        A mismatch means "maybe changed" and triggers fingerprint recomputation;
+        it is never used as proof that content changed.
+        """
+        if not self.root.is_dir():
+            return (False,)
+        try:
+            root_mtime = self.root.stat().st_mtime_ns
+        except OSError:
+            return (False,)
+        max_dir_mtime = root_mtime
+        max_file_mtime = 0
+        file_count = 0
+        total_bytes = 0
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            cur = Path(dirpath)
+            try:
+                dir_mtime = cur.stat().st_mtime_ns
+            except OSError:
+                continue
+            if dir_mtime > max_dir_mtime:
+                max_dir_mtime = dir_mtime
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                try:
+                    st = (cur / fname).stat()
+                except OSError:
+                    continue
+                file_count += 1
+                total_bytes += st.st_size
+                if st.st_mtime_ns > max_file_mtime:
+                    max_file_mtime = st.st_mtime_ns
+        return (True, root_mtime, max_dir_mtime, max_file_mtime, file_count, total_bytes)
+
+    def _log_last_updated(self) -> Tuple[Optional[str], bool]:
+        """Newest entry timestamp in ``log.md`` and whether the scan was truncated.
+
+        Dates come from the log entries themselves (inline ISO timestamp, or
+        the ``## YYYY-MM-DD`` heading at day precision). The scan is bounded by
+        ``BUNDLE_STATS_LOG_MAX_BYTES`` bytes; when the log is larger the scan
+        stops and reports ``log_truncated=True`` instead of guessing from file
+        mtimes.
+        """
+        log_path = self.root / "log.md"
+        if not log_path.is_file():
+            return None, False
+        budget = max(1, int(BUNDLE_STATS_LOG_MAX_BYTES))
+        latest: Optional[str] = None
+        latest_dt: Optional[datetime] = None
+        current_date = ""
+        consumed = 0
+        truncated = False
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    consumed += len(line.encode("utf-8", errors="replace"))
+                    if consumed > budget:
+                        truncated = True
+                        break
+                    stripped = line.strip()
+                    date_heading = re.match(
+                        r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped
+                    )
+                    if date_heading:
+                        current_date = date_heading.group(1)
+                        continue
+                    if re.match(r"^#{1,2}[ \t]", stripped):
+                        current_date = ""
+                        continue
+                    if not stripped.startswith(("- ", "* ", "+ ")):
+                        continue
+                    ts_match = re.match(
+                        r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+                        stripped,
+                    )
+                    candidate = ""
+                    if ts_match:
+                        candidate = ts_match.group(1) + "Z"
+                    elif current_date:
+                        candidate = current_date + "T00:00:00Z"
+                    if not candidate:
+                        continue
+                    dt = _parse_iso_dt(candidate)
+                    if dt is None:
+                        continue
+                    if latest_dt is None or dt > latest_dt:
+                        latest_dt = dt
+                        latest = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except OSError:
+            return None, True
+        return latest, truncated
+
+    def bundle_stats(self) -> Dict[str, Any]:
+        """Canonical per-bundle stats memo shared by okf_bundles and okf_audit.
+
+        Returns ``document_count`` (live documents - the same ``_iter_docs``
+        set okf_audit reports as ``document_count``), ``archived_count``
+        (documents under ``_archive/``, the same set okf_audit classifies as
+        archived), ``last_updated`` (newest timestamp in the log tail; ``None``
+        when the log has no parseable entry - never a file mtime guess) and
+        ``log_truncated`` (True when the log scan stopped at its byte budget or
+        could not be read).
+
+        Memoization: writers bump the per-bundle generation counter inside the
+        bundle lock; a cheap stat-only gate catches out-of-band changes and, on
+        a gate miss, documents are compared by their ``(size, content_sha256)``
+        fingerprint. When neither the generation nor the gate/fingerprints are
+        conclusive the stats are recomputed - stale values are never served.
+        """
+        key = self.bundle.normalized_root
+        stats: Dict[str, Any] = {}
+        for _attempt in range(2):
+            generation = bundle_generation(self.bundle)
+            gate = self._stats_gate()
+            with _BUNDLE_STATE_GUARD:
+                memo = _BUNDLE_STATS_MEMO.get(key)
+                if (
+                    memo is not None
+                    and memo["generation"] == generation
+                    and memo["gate"] == gate
+                ):
+                    return dict(memo["stats"])
+
+            live_docs = self._iter_docs(include_archived=False)
+            fingerprints = {rel: content_fingerprint(full) for rel, full in live_docs}
+            archived_docs = self._iter_archived_docs()
+            archived_paths = [rel for rel, _full in archived_docs]
+            log_path = self.root / "log.md"
+            log_fp = content_fingerprint(log_path) if log_path.is_file() else None
+
+            with _BUNDLE_STATE_GUARD:
+                memo = _BUNDLE_STATS_MEMO.get(key)
+                if (
+                    memo is not None
+                    and memo["generation"] == generation
+                    and memo["fingerprints"] == fingerprints
+                    and memo["archived_paths"] == archived_paths
+                    and memo["log_fp"] == log_fp
+                ):
+                    # mtime-only change (git checkout / copy): same content,
+                    # same generation -> the memoized stats still hold.
+                    memo["gate"] = gate
+                    return dict(memo["stats"])
+
+            last_updated, log_truncated = self._log_last_updated()
+            stats = {
+                "document_count": len(live_docs),
+                "archived_count": len(archived_docs),
+                "last_updated": last_updated,
+                "log_truncated": log_truncated,
+            }
+            if bundle_generation(self.bundle) != generation:
+                # A writer landed while we were scanning; recompute rather
+                # than memoize a mix of pre- and post-write state.
+                continue
+            with _BUNDLE_STATE_GUARD:
+                _BUNDLE_STATS_MEMO[key] = {
+                    "generation": generation,
+                    "gate": gate,
+                    "stats": stats,
+                    "fingerprints": fingerprints,
+                    "archived_paths": archived_paths,
+                    "log_fp": log_fp,
+                }
+            return dict(stats)
+        return dict(stats)
+
     def audit(
         self,
         older_than_days: Optional[int] = None,
@@ -2038,21 +2301,9 @@ class OKFStore:
                         existing_lower[rel.lower()] = rel
 
         # Archived documents: used to tell stale post-archive links apart from genuine typos.
-        archived_lower: Dict[str, str] = {}
-        archive_root = self.root / ARCHIVE_DIR
-        if archive_root.is_dir():
-            for dirpath, dirnames, filenames in os.walk(archive_root):
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-                for fname in filenames:
-                    if fname.startswith(".") or not fname.lower().endswith(".md"):
-                        continue
-                    full = Path(dirpath) / fname
-                    try:
-                        _assert_inside_root(self.root, full)
-                    except OKFSecurityError:
-                        continue
-                    rel = full.relative_to(self.root).as_posix()
-                    archived_lower[rel.lower()] = rel
+        archived_lower: Dict[str, str] = {
+            rel.lower(): rel for rel, _full in self._iter_archived_docs()
+        }
 
         def _classify_link(res: str) -> Tuple[str, str]:
             """Return ('active'|'stale'|'broken', archived_path) for a resolved bundle-relative link."""
@@ -2291,9 +2542,12 @@ class OKFStore:
                 if not dirnames and not filenames:
                     empty_dirs.append(cur.relative_to(self.root).as_posix())
 
+        # document_count comes from the canonical bundle_stats memo (same
+        # _iter_docs set), so okf_audit and okf_bundles can never disagree.
+        stats = self.bundle_stats()
         return {
             "bundle": self.bundle.name,
-            "document_count": len(docs),
+            "document_count": stats["document_count"],
             "broken_links": broken_links,
             "stale_links_to_archive": stale_links,
             "orphans": orphans,
@@ -2391,6 +2645,7 @@ class OKFStore:
                 overlay.add(rel_path, _index_row_meta(fm, body, rel_path))
                 idx_result = self._predict_scope_chain_indexes(norm_scope, overlay)
             else:
+                bump_bundle_generation(self.bundle)
                 _atomic_write_text(abs_path, rendered)
                 idx_result = self._update_scope_chain_indexes(norm_scope)
                 self._append_log(agent_name, action, f"{rel_path} — {clean_title}")
@@ -2528,6 +2783,7 @@ class OKFStore:
                 overlay.add(norm_path, _index_row_meta(fm, body, norm_path))
                 idx_result = self._predict_scope_chain_indexes(scope_rel, overlay)
             else:
+                bump_bundle_generation(self.bundle)
                 _atomic_write_text(abs_path, rendered)
                 idx_result = self._update_scope_chain_indexes(scope_rel)
                 self._append_log(agent_name, "UPDATE", f"{norm_path} ({mode})")
@@ -2648,6 +2904,7 @@ class OKFStore:
                     manual_indexes.extend(idx_result["manual_indexes"])
             else:
                 # Commit writes atomically.
+                bump_bundle_generation(self.bundle)
                 _atomic_write_text(dst_abs, new_src_text)
                 src_abs.unlink()
                 for path_obj, rel_str, text_val in pending_updates:
@@ -2835,6 +3092,7 @@ class OKFStore:
                 index_updated = bool(idx_result["index_updated"])
                 manual_indexes = list(idx_result["manual_indexes"])
             else:
+                bump_bundle_generation(self.bundle)
                 for path_obj, rel_str, text_val in pending_updates:
                     _atomic_write_text(path_obj, text_val)
                 if prune_empty:
@@ -2999,6 +3257,7 @@ class OKFStore:
 
             # Commit writes atomically: restore the file, drop the archived copy,
             # then apply the incoming link rewrites.
+            bump_bundle_generation(self.bundle)
             _atomic_write_text(dst_abs, new_src_text)
             src_abs.unlink()
             updated_files: List[str] = []
@@ -3126,6 +3385,7 @@ class OKFStore:
                         if not dirnames and not filenames:
                             pruned_dirs.append(cur.relative_to(self.root).as_posix())
             else:
+                bump_bundle_generation(self.bundle)
                 if prune_empty:
                     for dirpath, dirnames, filenames in os.walk(self.root, topdown=False):
                         cur = Path(dirpath)
@@ -3588,6 +3848,8 @@ class OKFStore:
                         created.append(entry)
                         log_summaries.append(f"{rel_target} — {entry['title']}")
 
+                bump_bundle_generation(self.bundle)
+
                 manifest = {
                     "import_id": import_id,
                     "agent": agent_name,
@@ -3836,6 +4098,7 @@ class OKFStore:
                         manual_indexes.append("index.md" if not sc else f"{sc}/index.md")
                 for d in prune_dirs:
                     self._prune_empty_dirs(d)
+                bump_bundle_generation(self.bundle)
 
                 manifest["reverted_at"] = now
                 manifest["reverted_by"] = agent_name
