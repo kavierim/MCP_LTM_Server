@@ -797,16 +797,20 @@ def okf_log(
     Read entries from a bundle's log.md, newest first.
 
     Returns the legacy raw 'entries' list plus structured 'items':
-    {seq, ts, agent, action, path, from_path, to_path, reason, raw}. 'seq' is a
-    per-bundle monotonically increasing counter written on each new log line
-    ('[seq=N]'); use it as a stable cursor for polling via 'since_seq' (returns
-    entries with seq > since_seq) even when timestamps collide within a second.
+    {seq, ts, agent, action, path, from_path, to_path, reason, fingerprint, raw}.
+    'seq' is a per-bundle monotonically increasing counter written on each new
+    log line ('[seq=N]'); use it as a stable cursor for polling via 'since_seq'
+    (returns entries with seq > since_seq) even when timestamps collide within a
+    second. 'fingerprint' is {size, sha256} parsed from the additive
+    '[size=N sha256=<hex>]' suffix (null on legacy lines) that sits before
+    '[seq=N]' on lines written by this server.
 
     Filters: 'since' / 'until' (inclusive ISO-8601 date or datetime compared against
     the entry timestamp, falling back to its date heading; date-only 'until' covers
     the whole day), 'path_prefix' (matches path, from_path or to_path — so both sides
     of a MOVE/RESTORE match), and 'action' (case-insensitive: WRITE, OVERWRITE,
-    UPDATE, MOVE, ARCHIVE, DELETE, RESTORE, REINDEX).
+    UPDATE, MOVE, ARCHIVE, DELETE, RESTORE, REINDEX, INDEX, LINKS, IMPORT,
+    REVERT_IMPORT, BASELINE; unknown/legacy actions are returned as-is).
 
     Paging: 'offset' + 'limit' (clamped 1..100). The response carries 'total',
     'count', 'offset', 'limit', 'has_more' and 'next_offset'. 'has_more' only means
@@ -853,11 +857,30 @@ def okf_audit(
     Every frontmatter_issues entry has the same shape: path, issue, severity
     ("error" for unreadable documents or invalid YAML frontmatter, "warning" for lint
     findings) and detail (human-readable sentence).
+
+    Out-of-band edits: 'unlogged_changes' lists {path, reason} for live documents and
+    index.md files whose disk content fingerprint (size + sha256) differs from the
+    newest fingerprint logged on the path (reason 'hand_edited', 'reserved_file' for a
+    reserved index.md, or 'never_logged' when the path has no logged fingerprint).
+    log.md itself and _archive/ are excluded from the comparison. Without a BASELINE
+    entry in the retained log the check is skipped: 'unlogged_audit_skipped': true plus
+    'unlogged_audit_skipped_reason' (baseline_initialized / no_baseline /
+    no_baseline_in_window / log_truncated). On an 'rw' bundle the first call writes one
+    BASELINE entry per path to log.md ('unlogged_baseline_written'); an 'ro' agent
+    never writes ('no_baseline'). 'log_integrity' reports log seq/baseline structure:
+    total_records, explicit_seq_count, max_seq, window_min_seq, seq_gaps (within the
+    retained window), seq_gaps_truncated, seq_missing_count, duplicate_seq, malformed,
+    hand_edited, log_truncated, baseline_present.
     """
     try:
-        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        agent, bcfg, store = _resolve_bundle(bundle, require_write=False)
         return _ok_result(
-            store.audit(older_than_days=older_than_days, strict_frontmatter=strict_frontmatter)
+            store.audit(
+                older_than_days=older_than_days,
+                strict_frontmatter=strict_frontmatter,
+                baseline_write=agent.access_for(bcfg.name) == "rw",
+                agent_name=agent.name,
+            )
         )
     except OKFError as exc:
         return _error_result(exc)
@@ -874,7 +897,11 @@ def okf_reindex(
     Rebuild auto-managed index.md blocks and optionally prune empty subdirectories in an 'rw' bundle.
     Defaults to dry_run=True to preview changes safely; each action lists 'would_add' and 'would_remove'
     index entries. Existing manual index.md files without auto-index markers are skipped unless
-    add_markers=True (which appends a marker block after existing content).
+    add_markers=True (which appends a marker block after existing content); in that case the dry-run
+    action (status 'would_append_markers') also lists 'would_add_markers' (the rows the appended
+    marker block will contain) and 'would_remove_manual' (hand-written rows that would become
+    duplicates and should be deleted by hand). A real run logs an INDEX entry per rewritten
+    index.md (plus the REINDEX summary) so okf_audit does not flag the new index as unlogged.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
