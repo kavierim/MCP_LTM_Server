@@ -266,8 +266,8 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(
             self.store.read_log(limit=5),
             [
-                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note",
-                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note",
+                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note [seq=2]",
+                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note [seq=1]",
             ],
         )
 
@@ -281,8 +281,8 @@ class TestOKFStore(unittest.TestCase):
         self.assertLess(log_txt.index("## 2026-12-25"), log_txt.index("- 2026-12-25T09:00:00Z [agent-a] WRITE"))
         self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-26T09:00:00Z [agent-a] WRITE"))
         entries = self.store.read_log(limit=10)
-        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note")
-        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note")
+        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note [seq=2]")
+        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note [seq=1]")
 
     def test_log_append_on_legacy_flat_log_adds_today_heading(self) -> None:
         self._write_log("- 2026-12-24T08:00:00Z [agent-a] WRITE global/legacy.md\n")
@@ -316,6 +316,218 @@ class TestOKFStore(unittest.TestCase):
                 "stale_documents",
             }.issubset(report.keys())
         )
+
+    def test_log_items_structured_seq_and_actions(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", scope="notes")
+        self.store.write("agent-b", title="Beta", content="Two.", scope="notes")
+        self.store.update("agent-a", rel_path="notes/alpha.md", content="More.", mode="append")
+        self.store.move("agent-b", from_path="notes/beta.md", to_path="archive-zone/beta-renamed.md")
+        self.store.delete(
+            "agent-a", rel_path="notes/alpha.md", mode="archive", reason="Superseded"
+        )
+        self.store.restore("agent-b", path="_archive/notes/alpha.md")
+
+        page = self.store.read_log_page(limit=20)
+        items = page["items"]
+        self.assertEqual([i["seq"] for i in items], [6, 5, 4, 3, 2, 1])
+        self.assertEqual(page["entries"], [i["raw"] for i in items])
+        self.assertEqual(page["total"], 6)
+        self.assertEqual(page["count"], 6)
+        self.assertFalse(page["has_more"])
+        self.assertIsNone(page["next_offset"])
+        self.assertFalse(page["log_truncated"])
+        for item in items:
+            self.assertIsNotNone(item["ts"])
+            self.assertTrue(item["raw"].endswith(f"[seq={item['seq']}]"))
+            self.assertEqual(
+                set(item.keys()),
+                {"seq", "ts", "agent", "action", "path", "from_path", "to_path", "reason", "raw"},
+            )
+
+        by_action = {i["action"]: i for i in items}
+        self.assertEqual(by_action["WRITE"]["path"], "notes/alpha.md")
+        self.assertEqual(by_action["WRITE"]["agent"], "agent-a")
+        self.assertEqual(by_action["UPDATE"]["path"], "notes/alpha.md")
+        self.assertEqual(by_action["MOVE"]["from_path"], "notes/beta.md")
+        self.assertEqual(by_action["MOVE"]["to_path"], "archive-zone/beta-renamed.md")
+        self.assertEqual(by_action["MOVE"]["path"], "archive-zone/beta-renamed.md")
+        self.assertEqual(by_action["ARCHIVE"]["path"], "notes/alpha.md")
+        self.assertEqual(by_action["ARCHIVE"]["to_path"], "_archive/notes/alpha.md")
+        self.assertEqual(by_action["ARCHIVE"]["reason"], "Superseded")
+        restore_item = by_action["RESTORE"]
+        self.assertEqual(restore_item["agent"], "agent-b")
+        self.assertEqual(restore_item["from_path"], "_archive/notes/alpha.md")
+        self.assertEqual(restore_item["to_path"], "notes/alpha.md")
+        self.assertEqual(restore_item["path"], "notes/alpha.md")
+
+        # RESTORE is a first-class action value and path_prefix matches both sides.
+        restores = self.store.read_log_page(limit=20, action="RESTORE")
+        self.assertEqual([i["seq"] for i in restores["items"]], [6])
+        by_archive_path = self.store.read_log_page(limit=20, path_prefix="_archive/notes/alpha.md")
+        self.assertEqual([i["action"] for i in by_archive_path["items"]], ["RESTORE", "ARCHIVE"])
+
+    def test_log_filters_time_path_action_and_since_seq(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="Same Second One", content="A.", scope="proj")
+            self.store.write("agent-b", title="Same Second Two", content="B.", scope="proj")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T11:00:00Z"):
+            self.store.update(
+                "agent-a", rel_path="proj/same-second-one.md", content="A2.", mode="replace"
+            )
+            self.store.move(
+                "agent-b",
+                from_path="proj/same-second-two.md",
+                to_path="other/moved-two.md",
+            )
+
+        # Duplicate-second entries stay distinct by seq and are both returned.
+        same_second = self.store.read_log_page(
+            limit=20, since="2026-12-26T10:00:00Z", until="2026-12-26T10:00:00Z"
+        )
+        self.assertEqual([i["seq"] for i in same_second["items"]], [2, 1])
+        self.assertEqual({i["ts"] for i in same_second["items"]}, {"2026-12-26T10:00:00Z"})
+
+        # Cursor: since_seq returns only entries after the cursor (no drops/dups).
+        after_one = self.store.read_log_page(limit=20, since_seq=1)
+        self.assertEqual([i["seq"] for i in after_one["items"]], [4, 3, 2])
+        after_three = self.store.read_log_page(limit=20, since_seq=3)
+        self.assertEqual([i["seq"] for i in after_three["items"]], [4])
+
+        # Time range filters are inclusive; date-only until covers the whole day.
+        since_page = self.store.read_log_page(limit=20, since="2026-12-26T10:30:00Z")
+        self.assertEqual([i["seq"] for i in since_page["items"]], [4, 3])
+        until_day = self.store.read_log_page(limit=20, until="2026-12-26")
+        self.assertEqual(until_day["total"], 4)
+        early = self.store.read_log_page(limit=20, until="2026-12-25")
+        self.assertEqual(early["items"], [])
+        self.assertEqual(early["entries"], [])
+        self.assertEqual(early["total"], 0)
+
+        # path_prefix matches both sides of a move and directory prefixes.
+        moved_old = self.store.read_log_page(limit=20, path_prefix="proj/same-second-two.md")
+        self.assertEqual([i["seq"] for i in moved_old["items"]], [4, 2])
+        moved_new = self.store.read_log_page(limit=20, path_prefix="other/")
+        self.assertEqual([i["seq"] for i in moved_new["items"]], [4])
+        directory = self.store.read_log_page(limit=20, path_prefix="proj")
+        self.assertEqual([i["seq"] for i in directory["items"]], [4, 3, 2, 1])
+
+        # action filter is case-insensitive.
+        updates = self.store.read_log_page(limit=20, action="update")
+        self.assertEqual([i["action"] for i in updates["items"]], ["UPDATE"])
+        self.assertEqual(updates["items"][0]["path"], "proj/same-second-one.md")
+        moves = self.store.read_log_page(limit=20, action="MOVE")
+        self.assertEqual([i["seq"] for i in moves["items"]], [4])
+        restores = self.store.read_log_page(limit=20, action="RESTORE")
+        self.assertEqual(restores["items"], [])
+
+        with self.assertRaises(OKFError):
+            self.store.read_log_page(since="not-a-date")
+        with self.assertRaises(OKFError):
+            self.store.read_log_page(since_seq="abc")  # type: ignore[arg-type]
+
+    def test_log_paging_and_truncation_flags(self) -> None:
+        for idx in range(5):
+            with mock.patch("okf_store._utc_now_iso", return_value=f"2026-12-26T10:00:0{idx}Z"):
+                self.store.write(
+                    "agent-a", title=f"Page Note {idx}", content=f"Body {idx}.", scope="p"
+                )
+        page1 = self.store.read_log_page(limit=2, offset=0)
+        self.assertEqual([i["seq"] for i in page1["items"]], [5, 4])
+        self.assertEqual(page1["total"], 5)
+        self.assertEqual(page1["count"], 2)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["next_offset"], 2)
+        self.assertTrue(page1["log_truncated"])
+
+        page2 = self.store.read_log_page(limit=2, offset=2)
+        self.assertEqual([i["seq"] for i in page2["items"]], [3, 2])
+        self.assertTrue(page2["has_more"])
+        self.assertEqual(page2["next_offset"], 4)
+
+        page3 = self.store.read_log_page(limit=2, offset=4)
+        self.assertEqual([i["seq"] for i in page3["items"]], [1])
+        self.assertFalse(page3["has_more"])
+        self.assertIsNone(page3["next_offset"])
+        self.assertFalse(page3["log_truncated"])
+
+        beyond = self.store.read_log_page(limit=2, offset=99)
+        self.assertEqual(beyond["items"], [])
+        self.assertEqual(beyond["count"], 0)
+        self.assertFalse(beyond["has_more"])
+        self.assertFalse(beyond["log_truncated"])
+
+        # Paging applies after filters, and limit is clamped to 100.
+        filtered = self.store.read_log_page(limit=1, offset=1, action="WRITE")
+        self.assertEqual([i["seq"] for i in filtered["items"]], [4])
+        self.assertEqual(filtered["total"], 5)
+        clamps = self.store.read_log_page(limit=1000)
+        self.assertEqual(clamps["limit"], 100)
+        self.assertEqual(clamps["total"], 5)
+
+    def test_log_empty_bundle_and_legacy_headings(self) -> None:
+        empty = self.store.read_log_page(limit=10)
+        self.assertEqual(empty["entries"], [])
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["total"], 0)
+        self.assertEqual(empty["count"], 0)
+        self.assertFalse(empty["has_more"])
+        self.assertIsNone(empty["next_offset"])
+        self.assertFalse(empty["log_truncated"])
+
+        self._write_log(
+            "## 2026-12-24\n"
+            "- first heading-only entry\n"
+            "- second heading-only entry\n"
+        )
+        page = self.store.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in page["items"]], [2, 1])
+        self.assertEqual([i["ts"] for i in page["items"]], ["2026-12-24", "2026-12-24"])
+        self.assertIsNone(page["items"][0]["action"])
+        self.assertIsNone(page["items"][0]["agent"])
+        self.assertIsNone(page["items"][0]["path"])
+        by_date = self.store.read_log_page(limit=10, since="2026-12-24", until="2026-12-24")
+        self.assertEqual(len(by_date["items"]), 2)
+        self.assertEqual(self.store.read_log_page(limit=10, since="2026-12-25")["items"], [])
+        self.assertEqual(self.store.read_log_page(limit=10, action="WRITE")["items"], [])
+
+        # Appends continue legacy numbering and seq persists across store restarts.
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="Fresh Note", content="Fresh.", scope="global")
+        restarted = OKFStore(BundleConfig(name="test", path=self.root, description="Test bundle"))
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:05:00Z"):
+            restarted.write("agent-b", title="After Restart", content="More.", scope="global")
+        page = restarted.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in page["items"]], [4, 3, 2, 1])
+        self.assertEqual(page["items"][0]["action"], "WRITE")
+        self.assertEqual(page["items"][0]["agent"], "agent-b")
+        self.assertEqual(page["items"][1]["agent"], "agent-a")
+
+    def test_log_seq_unique_under_concurrent_writes(self) -> None:
+        import threading
+
+        errors = []
+
+        def writer(n: int) -> None:
+            try:
+                self.store.write(
+                    f"agent-{n}",
+                    title=f"Concurrent {n}",
+                    content=f"Body {n}.",
+                    scope="conc",
+                )
+            except Exception as exc:  # pragma: no cover - failure diagnostics
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            self.fail(f"concurrent writes failed: {errors!r}")
+        page = self.store.read_log_page(limit=100)
+        self.assertEqual(page["total"], 8)
+        self.assertEqual(sorted(i["seq"] for i in page["items"]), list(range(1, 9)))
 
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
@@ -651,7 +863,7 @@ class TestOKFStore(unittest.TestCase):
         log_txt = (self.root / "log.md").read_text(encoding="utf-8")
         self.assertIn(f"## {restore_ts[:10]}", log_txt)
         expected_entry = (
-            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md"
+            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md [seq=4]"
         )
         self.assertIn(expected_entry, log_txt)
         self.assertEqual(self.store.read_log(limit=1), [expected_entry])
@@ -1911,7 +2123,34 @@ agents:
                 ok = server.okf_log(bundle="proj")
                 self.assertFalse(ok.is_error)
                 self.assertIsNone(ok.structured_content)
-                self.assertIn("entries", self._tool_payload(ok))
+                ok_payload = self._tool_payload(ok)
+                self.assertIn("entries", ok_payload)
+                self.assertIn("items", ok_payload)
+                self.assertEqual(ok_payload["entries"], [i["raw"] for i in ok_payload["items"]])
+                self.assertGreaterEqual(ok_payload["total"], 1)
+                self.assertIn("has_more", ok_payload)
+                self.assertIn("log_truncated", ok_payload)
+
+                filtered = server.okf_log(
+                    bundle="proj", action="write", path_prefix="moves/move-source.md"
+                )
+                self.assertFalse(filtered.is_error)
+                filtered_payload = self._tool_payload(filtered)
+                self.assertTrue(filtered_payload["items"])
+                self.assertTrue(all(i["action"] == "WRITE" for i in filtered_payload["items"]))
+                self.assertTrue(
+                    all(i["path"] == "moves/move-source.md" for i in filtered_payload["items"])
+                )
+
+                paged = server.okf_log(bundle="proj", limit=1, offset=0)
+                paged_payload = self._tool_payload(paged)
+                self.assertEqual(paged_payload["count"], 1)
+                self.assertEqual(paged_payload["limit"], 1)
+                self.assertEqual(paged_payload["offset"], 0)
+
+                bad = server.okf_log(bundle="proj", since="yesterday")
+                self.assertTrue(bad.is_error)
+                self.assertEqual(self._tool_payload(bad)["error"]["code"], "validation")
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)

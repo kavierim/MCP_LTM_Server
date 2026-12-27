@@ -63,6 +63,14 @@ _MD_LINK_RE = re.compile(
 _DEST_SPLIT_RE = re.compile(r'^\s*(<[^>]+>|[^\s]+)(.*)$')
 _FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
 _LOG_DATE_HEADING_RE = re.compile(r"(?m)^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$")
+_LOG_TS_PREFIX_RE = re.compile(
+    r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)[ \t]+"
+)
+_LOG_AGENT_ACTION_RE = re.compile(r"^\[([^\]]+)\][ \t]+([A-Za-z]+)(?:[ \t]+(.*))?$")
+_LOG_SEQ_SUFFIX_RE = re.compile(r"[ \t]+\[seq=(\d+)\][ \t]*$")
+_LOG_FILTER_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
 
 
 class OKFError(Exception):
@@ -92,16 +100,16 @@ class OKFSecurityError(OKFError):
 
 
 _BUNDLE_LOCKS_GUARD = threading.Lock()
-_BUNDLE_LOCKS: Dict[str, threading.Lock] = {}
+_BUNDLE_LOCKS: Dict[str, Any] = {}
 
 
-def get_bundle_lock(bundle: BundleConfig) -> threading.Lock:
-    """Return a re-usable lock keyed by normalized resolved directory path."""
+def get_bundle_lock(bundle: BundleConfig) -> Any:
+    """Return a re-usable re-entrant lock keyed by normalized resolved directory path."""
     key = bundle.normalized_root
     with _BUNDLE_LOCKS_GUARD:
         lock = _BUNDLE_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _BUNDLE_LOCKS[key] = lock
         return lock
 
@@ -153,6 +161,189 @@ def _parse_iso_dt(value: Any) -> Optional[datetime]:
         except ValueError:
             return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _parse_log_bound(value: Any, *, end_of_day: bool, name: str) -> datetime:
+    """Parse a ``since`` / ``until`` log filter value to an aware UTC datetime."""
+    text = value.strip() if isinstance(value, str) else ""
+    error = OKFError(f"Invalid '{name}' timestamp: {value!r} (expected ISO-8601 date or datetime).")
+    if not text or not _LOG_FILTER_TS_RE.match(text):
+        raise error
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise error from None
+        if end_of_day:
+            dt = dt + timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)
+        return dt
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise error from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _log_ts_sort_key(ts: Optional[str]) -> datetime:
+    parsed = _parse_iso_dt(ts)
+    return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _split_log_reason(text: str) -> Tuple[str, Optional[str]]:
+    """Split ``"<detail> — <reason>"`` into its two parts."""
+    if " — " in text:
+        main, reason = text.split(" — ", 1)
+        reason = reason.strip()
+        return main.strip(), (reason or None)
+    return text.strip(), None
+
+
+def _fill_log_summary_fields(record: Dict[str, Any], summary: str) -> None:
+    """Populate path/from_path/to_path/reason on a structured log record."""
+    text = (summary or "").strip()
+    action = record.get("action") or ""
+    if action in ("MOVE", "RESTORE"):
+        if " -> " in text:
+            src, dst = text.split(" -> ", 1)
+            record["from_path"] = src.strip() or None
+            record["to_path"] = dst.strip() or None
+            record["path"] = record["to_path"]
+        else:
+            record["path"] = text or None
+    elif action in ("ARCHIVE", "DELETE"):
+        main, reason = _split_log_reason(text)
+        record["reason"] = reason
+        if action == "ARCHIVE" and " -> " in main:
+            src, dst = main.split(" -> ", 1)
+            record["path"] = src.strip() or None
+            record["to_path"] = dst.strip() or None
+        else:
+            record["path"] = main or None
+    elif action in ("WRITE", "OVERWRITE"):
+        record["path"] = text.split(" — ", 1)[0].strip() or None
+    elif action == "UPDATE":
+        match = re.match(r"^(?P<path>.*?)[ \t]+\((?:replace|append)\)$", text)
+        record["path"] = ((match.group("path") if match else text).strip()) or None
+    else:
+        record["reason"] = text or None
+
+
+def _assign_log_seqs(records: List[Dict[str, Any]]) -> None:
+    """Assign ``seq`` to legacy lines (no ``[seq=N]``) without clobbering explicit ones."""
+    used = {int(r["seq"]) for r in records if r.get("seq") is not None}
+    legacy = [r for r in records if r.get("seq") is None]
+    legacy.sort(key=lambda r: (_log_ts_sort_key(r.get("ts")), r["_order"]))
+    candidate = 1
+    for record in legacy:
+        while candidate in used:
+            candidate += 1
+        record["seq"] = candidate
+        used.add(candidate)
+        candidate += 1
+
+
+def _parse_log_records(raw_text: str) -> List[Dict[str, Any]]:
+    """Parse ``log.md`` into structured records (newest-last file order preserved).
+
+    Every bullet entry becomes ``{seq, ts, agent, action, path, from_path, to_path,
+    reason, raw}`` plus internal ``_order``. Missing structured fields are ``None``;
+    ``ts`` falls back to the surrounding ``## YYYY-MM-DD`` heading date. Explicit
+    ``[seq=N]`` suffixes written by ``_append_log`` are kept, legacy entries get
+    sequential numbers derived from their chronological position.
+    """
+    body, _ = _strip_frontmatter(raw_text)
+    records: List[Dict[str, Any]] = []
+    current_date = ""
+    order = 0
+    for line in body.splitlines():
+        stripped = line.strip()
+        date_heading = re.match(r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped)
+        if date_heading:
+            current_date = date_heading.group(1)
+            continue
+        if re.match(r"^#{1,2}[ \t]", stripped):
+            current_date = ""
+            continue
+        if not stripped.startswith(("- ", "* ", "+ ")):
+            continue
+        order += 1
+        seq: Optional[int] = None
+        parse_src = stripped
+        m_seq = _LOG_SEQ_SUFFIX_RE.search(stripped)
+        if m_seq:
+            seq = int(m_seq.group(1))
+            parse_src = stripped[: m_seq.start()].rstrip()
+        record: Dict[str, Any] = {
+            "seq": seq,
+            "ts": None,
+            "agent": None,
+            "action": None,
+            "path": None,
+            "from_path": None,
+            "to_path": None,
+            "reason": None,
+            "raw": stripped,
+            "_order": order,
+        }
+        m_ts = _LOG_TS_PREFIX_RE.match(parse_src)
+        if m_ts:
+            record["ts"] = m_ts.group(1)
+            rest = parse_src[m_ts.end():]
+            m_aa = _LOG_AGENT_ACTION_RE.match(rest)
+            if m_aa:
+                record["agent"] = m_aa.group(1).strip() or None
+                record["action"] = m_aa.group(2).upper()
+                _fill_log_summary_fields(record, m_aa.group(3) or "")
+        if record["ts"] is None and current_date:
+            record["ts"] = current_date
+        records.append(record)
+    _assign_log_seqs(records)
+    return records
+
+
+def _next_log_seq(raw_text: str) -> int:
+    """Next per-bundle monotonic ``seq`` derived from the existing log text."""
+    records = _parse_log_records(raw_text)
+    return max((int(r["seq"]) for r in records), default=0) + 1
+
+
+def _public_log_item(record: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "seq": record["seq"],
+        "ts": record["ts"],
+        "agent": record["agent"],
+        "action": record["action"],
+        "path": record["path"],
+        "from_path": record["from_path"],
+        "to_path": record["to_path"],
+        "reason": record["reason"],
+        "raw": record["raw"],
+    }
+
+
+def _log_path_matches(record: Dict[str, Any], prefix: str) -> bool:
+    """True when any path side of the record (path/from_path/to_path) matches ``prefix``."""
+    norm = prefix.strip().replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm:
+        return True
+    low = norm.lower()
+    base = low.rstrip("/")
+    for field in ("path", "from_path", "to_path"):
+        candidate = record.get(field)
+        if not candidate:
+            continue
+        cand = str(candidate).lower()
+        if cand.startswith("./"):
+            cand = cand[2:]
+        if cand == low or cand == base or cand.startswith(base + "/"):
+            return True
+    return False
 
 
 def slugify(text: str, max_len: int = 80) -> str:
@@ -652,63 +843,70 @@ class OKFStore:
 
         ``log.md`` carries no frontmatter; entries sit under ``## YYYY-MM-DD``
         headings with newest dates first.  Legacy files are appended to in place.
+        Every new line ends with ``[seq=N]``: a per-bundle monotonically increasing
+        counter derived from the existing log under the bundle lock, so it survives
+        restarts and gives clients a stable incremental cursor (``since_seq``).
         """
-        log_path = self._safe_abs("log.md")
-        ts = _utc_now_iso()
-        today = ts[:10]
-        entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip()
-        if not log_path.is_file():
-            _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
-            return
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            log_path = self._safe_abs("log.md")
+            ts = _utc_now_iso()
+            today = ts[:10]
+            if not log_path.is_file():
+                entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip() + " [seq=1]"
+                _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
+                return
 
-        existing = self._read_text_limited(log_path)
-        headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
-        today_heading = next((m for m in headings if m.group(1) == today), None)
-        if today_heading is not None:
-            tail = existing[today_heading.end():]
-            next_heading = re.search(r"(?m)^#{1,2}[ \t]", tail)
-            if next_heading is None:
-                section_body, rest = tail, ""
+            existing = self._read_text_limited(log_path)
+            seq = _next_log_seq(existing)
+            entry = f"- {ts} [{agent_name}] {action} {summary}".rstrip() + f" [seq={seq}]"
+            headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
+            today_heading = next((m for m in headings if m.group(1) == today), None)
+            if today_heading is not None:
+                tail = existing[today_heading.end():]
+                next_heading = re.search(r"(?m)^#{1,2}[ \t]", tail)
+                if next_heading is None:
+                    section_body, rest = tail, ""
+                else:
+                    section_body = tail[:next_heading.start()]
+                    rest = tail[next_heading.start():]
+                body = section_body.strip("\n")
+                section = f"## {today}\n\n"
+                if body:
+                    section += body + "\n"
+                section += entry + "\n"
+                updated = existing[:today_heading.start()] + section
+                if rest:
+                    updated += "\n" + rest
+                _atomic_write_text(log_path, updated)
+                return
+
+            # New date heading: keep dates descending (newest first). Without any
+            # existing date heading, insert right below the H1 title.
+            if headings:
+                older = [m for m in headings if m.group(1) < today]
+                if older:
+                    before = existing[:older[0].start()].rstrip("\n") + "\n\n"
+                    after = existing[older[0].start():]
+                else:
+                    before = existing.rstrip("\n") + "\n\n"
+                    after = ""
             else:
-                section_body = tail[:next_heading.start()]
-                rest = tail[next_heading.start():]
-            body = section_body.strip("\n")
-            section = f"## {today}\n\n"
-            if body:
-                section += body + "\n"
-            section += entry + "\n"
-            updated = existing[:today_heading.start()] + section
-            if rest:
-                updated += "\n" + rest
+                pos = 0
+                fm = _FRONTMATTER_RE.match(existing)
+                if fm:
+                    pos = fm.end()
+                h1 = re.search(r"(?m)^#[ \t]+[^\n]*(?:\n|$)", existing[pos:])
+                if h1:
+                    pos += h1.end()
+                before = existing[:pos].rstrip("\n")
+                if before:
+                    before += "\n\n"
+                after = existing[pos:].lstrip("\n")
+            updated = before + f"## {today}\n\n{entry}\n"
+            if after:
+                updated += "\n" + after
             _atomic_write_text(log_path, updated)
-            return
-
-        # New date heading: keep dates descending (newest first). Without any
-        # existing date heading, insert right below the H1 title.
-        if headings:
-            older = [m for m in headings if m.group(1) < today]
-            if older:
-                before = existing[:older[0].start()].rstrip("\n") + "\n\n"
-                after = existing[older[0].start():]
-            else:
-                before = existing.rstrip("\n") + "\n\n"
-                after = ""
-        else:
-            pos = 0
-            fm = _FRONTMATTER_RE.match(existing)
-            if fm:
-                pos = fm.end()
-            h1 = re.search(r"(?m)^#[ \t]+[^\n]*(?:\n|$)", existing[pos:])
-            if h1:
-                pos += h1.end()
-            before = existing[:pos].rstrip("\n")
-            if before:
-                before += "\n\n"
-            after = existing[pos:].lstrip("\n")
-        updated = before + f"## {today}\n\n{entry}\n"
-        if after:
-            updated += "\n" + after
-        _atomic_write_text(log_path, updated)
 
     def _render_dir_index_block(self, scope_rel: str) -> str:
         """Render the auto-managed index block for a given scope ('' = bundle root)."""
@@ -1224,33 +1422,92 @@ class OKFStore:
 
     def read_log(self, limit: int = 20) -> List[str]:
         """Return log entries newest first, across bullet styles and date headings."""
+        return self.read_log_page(limit=limit)["entries"]
+
+    def read_log_page(
+        self,
+        limit: int = 20,
+        *,
+        offset: int = 0,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        since_seq: Optional[int] = None,
+        path_prefix: Optional[str] = None,
+        action: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read ``log.md`` as structured items with filters and offset paging.
+
+        Returns both the raw ``entries`` list (existing shape) and structured
+        ``items`` carrying ``{seq, ts, agent, action, path, from_path, to_path,
+        reason, raw}``. Entries are newest first.
+
+        ``since`` / ``until`` are inclusive ISO-8601 bounds compared against the
+        entry timestamp (falling back to its ``## YYYY-MM-DD`` heading date; a
+        date-only ``until`` covers the whole day). ``since_seq`` keeps entries
+        with ``seq > since_seq``; ``path_prefix`` matches ``path``, ``from_path``
+        or ``to_path`` (so both sides of a MOVE/RESTORE match); ``action`` is a
+        case-insensitive action name (WRITE, OVERWRITE, UPDATE, MOVE, ARCHIVE,
+        DELETE, RESTORE, REINDEX).
+
+        Paging fields: ``total`` (matched entries), ``count`` (this page),
+        ``offset``, ``limit`` (clamped 1..100), ``has_more``, ``next_offset`` and
+        ``log_truncated`` (``True`` when more matching entries exist beyond the page).
+        """
         clamped = max(1, min(int(limit), 100))
+        off = max(0, int(offset or 0))
+        since_dt = _parse_log_bound(since, end_of_day=False, name="since") if since else None
+        until_dt = _parse_log_bound(until, end_of_day=True, name="until") if until else None
+        seq_after: Optional[int] = None
+        if since_seq is not None:
+            try:
+                seq_after = int(since_seq)
+            except (TypeError, ValueError):
+                raise OKFError("Invalid 'since_seq': expected an integer.") from None
+        action_filter = action.strip().upper() if isinstance(action, str) and action.strip() else None
+        path_filter = path_prefix if isinstance(path_prefix, str) and path_prefix.strip() else None
+
+        records: List[Dict[str, Any]] = []
         log_path = self._safe_abs("log.md")
-        if not log_path.is_file():
-            return []
-        raw = self._read_text_limited(log_path)
-        body, _ = _strip_frontmatter(raw)
-        entries: List[Tuple[str, int, str]] = []
-        current_date = ""
-        seq = 0
-        for line in body.splitlines():
-            stripped = line.strip()
-            date_heading = re.match(r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped)
-            if date_heading:
-                current_date = date_heading.group(1)
+        if log_path.is_file():
+            records = _parse_log_records(self._read_text_limited(log_path))
+
+        matched: List[Dict[str, Any]] = []
+        for record in records:
+            if seq_after is not None and int(record["seq"]) <= seq_after:
                 continue
-            if re.match(r"^#{1,2}[ \t]", stripped):
-                current_date = ""
+            if action_filter is not None and (record.get("action") or "").upper() != action_filter:
                 continue
-            if stripped.startswith(("- ", "* ", "+ ")):
-                ts_match = re.match(
-                    r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", stripped
-                )
-                sort_key = ts_match.group(1) if ts_match else current_date
-                seq += 1
-                entries.append((sort_key, seq, stripped))
-        entries.sort(key=lambda item: (item[0], item[1]))
-        return [entry for _k, _s, entry in reversed(entries[-clamped:])]
+            if path_filter is not None and not _log_path_matches(record, path_filter):
+                continue
+            if since_dt is not None or until_dt is not None:
+                ts_dt = _parse_iso_dt(record.get("ts"))
+                if ts_dt is None:
+                    continue
+                ts_dt = ts_dt.astimezone(timezone.utc)
+                if since_dt is not None and ts_dt < since_dt:
+                    continue
+                if until_dt is not None and ts_dt > until_dt:
+                    continue
+            matched.append(record)
+
+        matched.sort(key=lambda r: (_log_ts_sort_key(r.get("ts")), int(r["seq"])), reverse=True)
+        total = len(matched)
+        page = matched[off: off + clamped]
+        items = [_public_log_item(record) for record in page]
+        entries = [item["raw"] for item in items]
+        has_more = off + len(items) < total
+        next_offset = off + len(items) if has_more else None
+        return {
+            "items": items,
+            "entries": entries,
+            "total": total,
+            "count": len(entries),
+            "limit": clamped,
+            "offset": off,
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "log_truncated": has_more,
+        }
 
     def audit(
         self,

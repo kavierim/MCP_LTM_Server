@@ -45,7 +45,7 @@ Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 | `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope |
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination. Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document, plus its version handle (`etag`, `updated_at`) |
-| `okf_log` | `ro` | Read the latest entries from `log.md` |
+| `okf_log` | `ro` | Read `log.md` newest first: legacy raw `entries` plus structured `items` (`seq`, `ts`, `agent`, `action`, `path`, `from_path`, `to_path`, `reason`, `raw`); filters `since` / `until` (ISO-8601), `since_seq` (stable cursor), `path_prefix` (matches either side of a move), `action` (incl. `RESTORE`); `offset` paging with `total`, `has_more`, `next_offset`, `log_truncated` |
 | `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, `unindexed_documents`, index marker/staleness issues, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
 | `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` (`index_updated` / `index_warning`); returns the new `etag` / `updated_at` |
 | `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys; reports `index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard (`stale_version` on mismatch); returns the new `etag` / `updated_at` |
@@ -90,6 +90,15 @@ Each query token must match (AND); matching is per field with exact substring hi
 
 - **Finnish inflection / typos (`fuzzy=True`, default):** a token with *no* exact hit may still match when a document word starts with the token's first 6 characters (e.g. `työkaluja` → `Työkalut`, tokens of ≥ 5 chars) or when a word is within Levenshtein distance ≤ 2 (tokens of ≥ 7 chars). Fuzzy hits use clearly lower weights (4/3/2/1/1) and are flagged with `"match": "fuzzy"`; documents that matched every token exactly always rank first and keep their previous scores. Pass `fuzzy=False` for exact-substring-only matching.
 - **Pagination:** `limit` is clamped to 1..50. The response carries `count`, `total`, `offset`, `limit`, `has_more` and `next_offset`; call again with `offset=<next_offset>` while `has_more` is true to reach results past 50.
+
+### Change log (`okf_log`)
+
+`okf_log(bundle, limit=20, offset=0, since=None, until=None, since_seq=None, path_prefix=None, action=None)` reads `log.md` newest first.
+
+- **Raw + structured:** `entries` is the legacy list of raw lines; `items` adds structured dicts `{seq, ts, agent, action, path, from_path, to_path, reason, raw}` (missing parts are `null`).
+- **`seq` cursor:** each new log line ends with `[seq=N]`, a per-bundle monotonic counter derived under the bundle lock from the existing log, so it survives restarts. `since_seq=N` returns only entries with `seq > N` — reliable even when several entries share the same second-resolution timestamp. Legacy lines without `[seq=N]` get sequential numbers derived from their chronological position.
+- **Filters:** `since` / `until` are inclusive ISO-8601 date or datetime bounds compared against the entry timestamp (falling back to its `## YYYY-MM-DD` heading date; a date-only `until` covers the whole day). `path_prefix` matches `path`, `from_path` or `to_path`, so both sides of a `MOVE`/`RESTORE` match and a moved document keeps its provenance. `action` is case-insensitive (`WRITE`, `OVERWRITE`, `UPDATE`, `MOVE`, `ARCHIVE`, `DELETE`, `RESTORE`, `REINDEX`).
+- **Paging:** `limit` is clamped to 1..100 and applied after filters along with `offset`. The response carries `total` (matched entries), `count`, `offset`, `limit`, `has_more`, `next_offset` and `log_truncated` (true when more matching entries exist beyond this page).
 
 ## Setup
 
