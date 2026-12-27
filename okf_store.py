@@ -371,6 +371,47 @@ def _extract_title(frontmatter: Dict[str, Any], body: str, rel_path: str) -> str
     return stem.replace("-", " ").replace("_", " ").strip() or rel_path
 
 
+def _index_row_meta(frontmatter: Dict[str, Any], body: str, rel_path: str) -> Dict[str, str]:
+    """Index-row metadata (title, type, description) for a document, from its frontmatter."""
+    return {
+        "title": _extract_title(frontmatter, body, rel_path),
+        "type": str(frontmatter.get("type", "note")).strip(),
+        "description": str(frontmatter.get("description", "")).strip(),
+    }
+
+
+class _DryRunOverlay:
+    """In-memory document overlay used to predict index/prune effects of a dry-run.
+
+    A dry-run writes nothing, yet a real call derives ``index_updated`` /
+    ``index_warning`` / ``pruned_dirs`` from the filesystem *after* its own
+    changes.  The overlay describes the pending document set — documents that
+    would be gone and documents that would appear (with their index-row
+    metadata) — so index rendering and prune prediction can run against the
+    would-be state without touching disk.
+    """
+
+    def __init__(self) -> None:
+        self.removed: set[str] = set()  # lower-cased bundle-relative files/dirs that would be gone
+        self.added: Dict[str, Dict[str, str]] = {}  # rel path -> index-row metadata
+
+    def is_removed(self, rel_path: str) -> bool:
+        return rel_path.lower() in self.removed
+
+    def remove(self, rel_path: str) -> None:
+        self.removed.add(rel_path.lower())
+        self.added = {k: v for k, v in self.added.items() if k.lower() != rel_path.lower()}
+
+    def add(self, rel_path: str, meta: Dict[str, str]) -> None:
+        self.added[rel_path] = meta
+        self.removed.discard(rel_path.lower())
+
+    def has_added_under(self, scope_rel: str) -> bool:
+        scope = scope_rel.strip("/").lower()
+        prefix = f"{scope}/" if scope else ""
+        return any(rel.lower().startswith(prefix) for rel in self.added)
+
+
 def _relative_link(from_rel_path: str, to_rel_path: str) -> str:
     """Compute a POSIX relative link path from one bundle file to another."""
     from_dir = posixpath.dirname(from_rel_path) or "."
@@ -710,53 +751,126 @@ class OKFStore:
             updated += "\n" + after
         _atomic_write_text(log_path, updated)
 
-    def _render_dir_index_block(self, scope_rel: str) -> str:
-        """Render the auto-managed index block for a given scope ('' = bundle root)."""
+    def _dir_has_live_md(self, dir_path: Path, overlay: Optional["_DryRunOverlay"] = None) -> bool:
+        """True when a directory holds (or would hold, per overlay) a live .md document."""
+        if dir_path.is_dir():
+            for p in dir_path.rglob("*.md"):
+                parts = p.relative_to(self.root).parts
+                if any(part.startswith(".") for part in parts):
+                    continue
+                if ARCHIVE_DIR in parts[:-1]:
+                    continue
+                if p.name.lower() in RESERVED_FILENAMES:
+                    continue
+                if overlay is not None and overlay.is_removed(p.relative_to(self.root).as_posix()):
+                    continue
+                return True
+        if overlay is not None:
+            try:
+                dir_rel = dir_path.relative_to(self.root).as_posix()
+            except ValueError:
+                return False
+            prefix = "" if dir_rel in ("", ".") else f"{dir_rel.lower()}/"
+            for rel in overlay.added:
+                low = rel.lower()
+                if not low.startswith(prefix) or not low.endswith(".md"):
+                    continue
+                parts = rel.split("/")
+                if any(part.startswith(".") for part in parts):
+                    continue
+                if ARCHIVE_DIR in parts[:-1]:
+                    continue
+                if posixpath.basename(low) in RESERVED_FILENAMES:
+                    continue
+                return True
+        return False
+
+    def _render_dir_index_block(
+        self, scope_rel: str, overlay: Optional["_DryRunOverlay"] = None
+    ) -> str:
+        """Render the auto-managed index block for a given scope ('' = bundle root).
+
+        ``overlay`` (dry-run only) renders the block as it would look after the
+        pending document removals/additions had been applied.
+        """
         scope_dir = self.root if not scope_rel else self._safe_abs(scope_rel)
-        if not scope_dir.is_dir():
+        scope_prefix = f"{scope_rel}/" if scope_rel else ""
+        if not scope_dir.is_dir() and not (
+            overlay is not None and overlay.has_added_under(scope_rel)
+        ):
             return f"{AUTO_START}\n_Empty scope._\n{AUTO_END}"
 
         subdirs: List[str] = []
         files: List[Tuple[str, str, str]] = []  # (title, link_href, meta)
 
-        for entry in sorted(scope_dir.iterdir(), key=lambda p: p.name.lower()):
-            if entry.name.startswith("."):
-                continue
-            try:
-                _assert_inside_root(self.root, entry)
-            except OKFSecurityError:
-                continue
-            if entry.is_dir():
-                if entry.name == ARCHIVE_DIR:
+        # Candidate children: on-disk entries minus overlay removals ...
+        candidates: Dict[str, Tuple[Path, bool]] = {}
+        if scope_dir.is_dir():
+            for entry in scope_dir.iterdir():
+                if entry.name.startswith("."):
                     continue
-                # Include directory only if it contains at least one non-reserved .md file.
-                has_md = any(
-                    not p.name.startswith(".")
-                    and p.name.lower().endswith(".md")
-                    and p.name.lower() not in RESERVED_FILENAMES
-                    for p in entry.rglob("*.md")
-                    if ARCHIVE_DIR not in p.relative_to(self.root).parts[:-1]
-                    and not any(part.startswith(".") for part in p.relative_to(self.root).parts)
-                )
-                if has_md:
-                    subdirs.append(entry.name)
-            elif entry.is_file() and entry.name.lower().endswith(".md"):
-                if entry.name.lower() in RESERVED_FILENAMES:
+                try:
+                    _assert_inside_root(self.root, entry)
+                except OKFSecurityError:
+                    continue
+                if not (entry.is_dir() or entry.is_file()):
                     continue
                 rel = entry.relative_to(self.root).as_posix()
-                try:
-                    parsed = parse_document(self._read_text_limited(entry))
-                    title = _extract_title(parsed.frontmatter, parsed.body, rel)
-                    doc_type = str(parsed.frontmatter.get("type", "note")).strip()
-                    desc = str(parsed.frontmatter.get("description", "")).strip()
-                except OKFError:
-                    title = entry.stem
-                    doc_type = "note"
-                    desc = ""
+                if overlay is not None and overlay.is_removed(rel):
+                    continue
+                candidates[entry.name] = (entry, entry.is_dir())
+        # ... plus overlay additions (new documents, move destinations, new folders).
+        overlay_meta: Dict[str, Dict[str, str]] = {}
+        if overlay is not None:
+            for rel, row_meta in overlay.added.items():
+                low = rel.lower()
+                if not low.startswith(scope_prefix.lower()):
+                    continue
+                inner = rel[len(scope_prefix):]
+                parts = inner.split("/")
+                if len(parts) == 1:
+                    name = parts[0]
+                    if (
+                        name.startswith(".")
+                        or not low.endswith(".md")
+                        or name.lower() in RESERVED_FILENAMES
+                    ):
+                        continue
+                    overlay_meta[name.lower()] = row_meta
+                    if name not in candidates:
+                        candidates[name] = (scope_dir / name, False)
+                else:
+                    top = parts[0]
+                    if top.startswith(".") or top == ARCHIVE_DIR:
+                        continue
+                    if top not in candidates:
+                        candidates[top] = (scope_dir / top, True)
+
+        for name in sorted(candidates, key=lambda n: n.lower()):
+            entry, is_dir = candidates[name]
+            if is_dir:
+                if name == ARCHIVE_DIR:
+                    continue
+                # Include directory only if it contains at least one non-reserved .md file.
+                if self._dir_has_live_md(entry, overlay):
+                    subdirs.append(name)
+            elif name.lower().endswith(".md"):
+                if name.lower() in RESERVED_FILENAMES:
+                    continue
+                row_meta = overlay_meta.get(name.lower())
+                if row_meta is None:
+                    rel = entry.relative_to(self.root).as_posix()
+                    try:
+                        parsed = parse_document(self._read_text_limited(entry))
+                        row_meta = _index_row_meta(parsed.frontmatter, parsed.body, rel)
+                    except OKFError:
+                        row_meta = {"title": entry.stem, "type": "note", "description": ""}
+                doc_type = row_meta["type"]
+                desc = row_meta["description"]
                 meta = f" (`{doc_type}`)" if doc_type else ""
                 if desc:
                     meta += f" — {desc}"
-                files.append((title, quote(entry.name, safe="-._~()"), meta))
+                files.append((row_meta["title"], quote(name, safe="-._~()"), meta))
 
         lines: List[str] = [AUTO_START]
         if subdirs:
@@ -775,6 +889,41 @@ class OKFStore:
         lines.append(AUTO_END)
         return "\n".join(lines).rstrip()
 
+    def _index_update_plan(
+        self, scope_rel: str, new_block: str, *, allow_add_markers: bool = False
+    ) -> Tuple[bool, str, Optional[str]]:
+        """Compute what ``_update_index_for_scope`` would do without touching disk.
+
+        Returns ``(would_change, status, new_text)``; ``new_text`` is the full new
+        ``index.md`` content to write when ``would_change`` is true, else ``None``.
+        """
+        idx_rel = "index.md" if not scope_rel else f"{scope_rel}/index.md"
+        idx_path = self._safe_abs(idx_rel)
+        if idx_path.is_file():
+            existing = self._read_text_limited(idx_path)
+            base = existing
+            if scope_rel:
+                base, _stripped = _strip_frontmatter(existing)
+            if AUTO_START in base and AUTO_END in base:
+                updated = _AUTO_BLOCK_RE.sub(lambda _: new_block, base, count=1)
+                if updated != existing:
+                    return True, "updated", updated
+                return False, "unchanged", None
+            if not allow_add_markers:
+                if base != existing:
+                    return True, "updated", base
+                return False, "skipped_manual_index", None
+            return True, "markers_appended", base.rstrip() + "\n\n" + new_block + "\n"
+
+        title = self.bundle.name if not scope_rel else posixpath.basename(scope_rel)
+        body = f"# {title}\n\n{new_block}\n"
+        if not scope_rel:
+            fm: Dict[str, Any] = {"okf_version": OKF_VERSION, "title": title}
+            if self.bundle.description:
+                fm["description"] = self.bundle.description
+            return True, "created", dump_document(fm, body)
+        return True, "created", body
+
     def _update_index_for_scope(self, scope_rel: str, *, allow_add_markers: bool = False) -> Tuple[bool, str]:
         """
         Update index.md for a single scope.
@@ -783,45 +932,14 @@ class OKFStore:
         frontmatter on subdirectory indexes is stripped during update.
         Returns (changed, action_status).
         """
-        idx_rel = "index.md" if not scope_rel else f"{scope_rel}/index.md"
-        idx_path = self._safe_abs(idx_rel)
         new_block = self._render_dir_index_block(scope_rel)
-
-        if idx_path.is_file():
-            existing = self._read_text_limited(idx_path)
-            base = existing
-            if scope_rel:
-                base, _stripped = _strip_frontmatter(existing)
-            if AUTO_START in base and AUTO_END in base:
-                pattern = re.compile(
-                    re.escape(AUTO_START) + r".*?" + re.escape(AUTO_END),
-                    re.DOTALL,
-                )
-                updated = pattern.sub(lambda _: new_block, base, count=1)
-                if updated != existing:
-                    _atomic_write_text(idx_path, updated)
-                    return True, "updated"
-                return False, "unchanged"
-            if not allow_add_markers:
-                if base != existing:
-                    _atomic_write_text(idx_path, base)
-                    return True, "updated"
-                return False, "skipped_manual_index"
-            sep = "\n\n"
-            updated = base.rstrip() + sep + new_block + "\n"
-            _atomic_write_text(idx_path, updated)
-            return True, "markers_appended"
-
-        title = self.bundle.name if not scope_rel else posixpath.basename(scope_rel)
-        body = f"# {title}\n\n{new_block}\n"
-        if not scope_rel:
-            fm: Dict[str, Any] = {"okf_version": OKF_VERSION, "title": title}
-            if self.bundle.description:
-                fm["description"] = self.bundle.description
-            _atomic_write_text(idx_path, dump_document(fm, body))
-        else:
-            _atomic_write_text(idx_path, body)
-        return True, "created"
+        changed, status, new_text = self._index_update_plan(
+            scope_rel, new_block, allow_add_markers=allow_add_markers
+        )
+        if changed and new_text is not None:
+            idx_rel = "index.md" if not scope_rel else f"{scope_rel}/index.md"
+            _atomic_write_text(self._safe_abs(idx_rel), new_text)
+        return changed, status
 
     def _update_scope_chain_indexes(self, scope_rel: str) -> Dict[str, Any]:
         """Update index.md for scope_rel and all parent scopes up to root.
@@ -836,6 +954,33 @@ class OKFStore:
             scope_dir = self.root if not cur else self._safe_abs(cur)
             if not cur or scope_dir.is_dir():
                 changed, status = self._update_index_for_scope(cur, allow_add_markers=False)
+                if changed:
+                    index_updated = True
+                if status == "skipped_manual_index":
+                    manual_indexes.append("index.md" if not cur else f"{cur}/index.md")
+            if not cur:
+                break
+            cur = posixpath.dirname(cur)
+        return {"index_updated": index_updated, "manual_indexes": manual_indexes}
+
+    def _predict_scope_chain_indexes(
+        self, scope_rel: str, overlay: _DryRunOverlay
+    ) -> Dict[str, Any]:
+        """Dry-run twin of ``_update_scope_chain_indexes``: predicts without writing.
+
+        Returns the same ``{"index_updated", "manual_indexes"}`` dict the real call
+        would produce for the would-be bundle state described by ``overlay``.
+        """
+        index_updated = False
+        manual_indexes: List[str] = []
+        cur = scope_rel.strip("/")
+        while True:
+            scope_dir = self.root if not cur else self._safe_abs(cur)
+            if not cur or scope_dir.is_dir() or overlay.has_added_under(cur):
+                new_block = self._render_dir_index_block(cur, overlay=overlay)
+                changed, status, _new_text = self._index_update_plan(
+                    cur, new_block, allow_add_markers=False
+                )
                 if changed:
                     index_updated = True
                 if status == "skipped_manual_index":
@@ -900,6 +1045,63 @@ class OKFStore:
                     continue
             break
         return removed
+
+    def _predict_pruned_dirs(self, start_dir: Path, overlay: _DryRunOverlay) -> List[str]:
+        """Dry-run twin of ``_prune_empty_dirs``: lists dirs that would be removed.
+
+        ``overlay`` must already describe the pending document removals so each
+        directory is judged by its would-be contents; the cascade up to the bundle
+        root mirrors the real pruning order.
+        """
+        pruned: List[str] = []
+        pruned_lower: set[str] = set()
+        norm_root = os.path.normcase(str(self.root.resolve()))
+        cur = start_dir.resolve()
+        while os.path.normcase(str(cur)) != norm_root:
+            if not cur.is_dir():
+                cur = cur.parent
+                continue
+            rel = cur.relative_to(self.root).as_posix()
+            if rel.startswith(".") or _is_archived_path(rel):
+                break
+            names: List[str] = []
+            for entry in cur.iterdir():
+                if not (entry.is_dir() or entry.is_file() or entry.is_symlink()):
+                    continue
+                entry_rel = entry.relative_to(self.root).as_posix()
+                if entry_rel.lower() in pruned_lower or overlay.is_removed(entry_rel):
+                    continue
+                names.append(entry.name.lower())
+            for added_rel in overlay.added:
+                if posixpath.dirname(added_rel).lower() == rel.lower():
+                    added_name = posixpath.basename(added_rel).lower()
+                    if added_name not in names:
+                        names.append(added_name)
+            if not names:
+                pruned.append(rel)
+                pruned_lower.add(rel.lower())
+                cur = cur.parent
+                continue
+            # If only an auto-generated index.md remains, check if it has no documents/folders.
+            if names == ["index.md"]:
+                block = self._render_dir_index_block(rel, overlay=overlay)
+                _changed, status, new_text = self._index_update_plan(
+                    rel, block, allow_add_markers=False
+                )
+                if status == "skipped_manual_index":
+                    final_text = ""  # manual index.md is left untouched and never auto-pruned
+                elif new_text is not None:
+                    final_text = new_text
+                else:
+                    idx_path = self._safe_abs(f"{rel}/index.md")
+                    final_text = self._read_text_limited(idx_path) if idx_path.is_file() else ""
+                if AUTO_START in final_text and "_No documents yet._" in final_text:
+                    pruned.append(rel)
+                    pruned_lower.add(rel.lower())
+                    cur = cur.parent
+                    continue
+            break
+        return pruned
 
     # --- Public Read Operations ---
 
@@ -1569,7 +1771,15 @@ class OKFStore:
         resource: Optional[str] = None,
         slug: Optional[str] = None,
         overwrite: bool = False,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
+        """Create (or overwrite) a document; updates the index.md chain and log.md.
+
+        With ``dry_run=True`` nothing is written (no file, index, or log change):
+        validation (``exists`` / size / reserved paths) runs exactly as in a real
+        call and the response carries the would-be ``path`` / ``action`` /
+        ``etag`` / ``updated_at`` / ``index_updated`` with ``dry_run: true``.
+        """
         clean_title = (title or "").strip()
         if not clean_title:
             raise OKFError("Title must not be empty.")
@@ -1585,7 +1795,8 @@ class OKFStore:
 
         lock = get_bundle_lock(self.bundle)
         with lock:
-            self.root.mkdir(parents=True, exist_ok=True)
+            if not dry_run:
+                self.root.mkdir(parents=True, exist_ok=True)
             abs_path = self._safe_abs(rel_path)
             existing = _resolve_existing_ci_collision(abs_path.parent, filename)
             if existing is not None and not overwrite:
@@ -1624,13 +1835,19 @@ class OKFStore:
 
             rendered = dump_document(fm, body)
             self._check_write_size(rendered)
-            _atomic_write_text(abs_path, rendered)
-            idx_result = self._update_scope_chain_indexes(norm_scope)
             action = "OVERWRITE" if existing is not None else "WRITE"
-            self._append_log(agent_name, action, f"{rel_path} — {clean_title}")
+            if dry_run:
+                overlay = _DryRunOverlay()
+                overlay.add(rel_path, _index_row_meta(fm, body, rel_path))
+                idx_result = self._predict_scope_chain_indexes(norm_scope, overlay)
+            else:
+                _atomic_write_text(abs_path, rendered)
+                idx_result = self._update_scope_chain_indexes(norm_scope)
+                self._append_log(agent_name, action, f"{rel_path} — {clean_title}")
 
             return {
                 "bundle": self.bundle.name,
+                "dry_run": bool(dry_run),
                 "path": rel_path,
                 "action": action.lower(),
                 "title": clean_title,
@@ -1657,6 +1874,7 @@ class OKFStore:
         resource: Optional[str] = None,
         expected_etag: Optional[str] = None,
         expected_updated_at: Optional[str] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Update an existing document.
 
@@ -1665,6 +1883,11 @@ class OKFStore:
         changed since then, ``OKFStaleVersionError`` is raised and nothing is
         written. Omitting them keeps the historical last-write-wins behaviour.
         The response carries the document's new ``etag`` / ``updated_at``.
+
+        With ``dry_run=True`` nothing is written (no file, index, or log change):
+        validation (``not_found`` / ``stale_version`` / reserved paths / size)
+        runs exactly as in a real call and the response carries the would-be
+        ``etag`` / ``updated_at`` / ``index_updated`` with ``dry_run: true``.
         """
         if mode not in ("replace", "append"):
             raise OKFError("Invalid mode: expected 'replace' or 'append'.")
@@ -1748,13 +1971,19 @@ class OKFStore:
 
             rendered = dump_document(fm, body)
             self._check_write_size(rendered)
-            _atomic_write_text(abs_path, rendered)
             scope_rel = posixpath.dirname(norm_path)
-            idx_result = self._update_scope_chain_indexes(scope_rel)
-            self._append_log(agent_name, "UPDATE", f"{norm_path} ({mode})")
+            if dry_run:
+                overlay = _DryRunOverlay()
+                overlay.add(norm_path, _index_row_meta(fm, body, norm_path))
+                idx_result = self._predict_scope_chain_indexes(scope_rel, overlay)
+            else:
+                _atomic_write_text(abs_path, rendered)
+                idx_result = self._update_scope_chain_indexes(scope_rel)
+                self._append_log(agent_name, "UPDATE", f"{norm_path} ({mode})")
 
             return {
                 "bundle": self.bundle.name,
+                "dry_run": bool(dry_run),
                 "path": norm_path,
                 "title": new_title,
                 "mode": mode,
@@ -1774,6 +2003,7 @@ class OKFStore:
         prune_empty: bool = True,
         expected_etag: Optional[str] = None,
         expected_updated_at: Optional[str] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Move or rename a document inside the bundle.
 
@@ -1782,6 +2012,12 @@ class OKFStore:
         that changed since it was read: a mismatch raises
         ``OKFStaleVersionError`` before any file, link, index, or log change.
         The response carries the moved document's new ``etag`` / ``updated_at``.
+
+        With ``dry_run=True`` nothing is written (no file move, link rewrite,
+        index, log, or directory pruning): validation runs exactly as in a real
+        call and the response carries the would-be ``outgoing_links_rewritten``,
+        ``incoming_files_updated``, ``pruned_dirs``, ``etag`` / ``updated_at``
+        and ``index_updated`` with ``dry_run: true``.
         """
         src_rel = normalize_rel_path(from_path)
         dst_rel = normalize_rel_path(to_path, expect_md=True)
@@ -1818,14 +2054,15 @@ class OKFStore:
                 src_text, src_rel, dst_rel, {src_rel: dst_rel}
             )
             parsed = parse_document(new_src_text)
-            moved_etag = document_etag(new_src_text)
+            moved_fm = parsed.frontmatter
             moved_updated_at = _version_updated_at(parsed.frontmatter, src_abs)
             if not parsed.fm_error:
                 fm = dict(parsed.frontmatter)
                 moved_updated_at = _utc_now_iso()
                 fm["updated_at"] = moved_updated_at
                 new_src_text = dump_document(fm, parsed.body)
-                moved_etag = document_etag(new_src_text)
+                moved_fm = fm
+            moved_etag = document_etag(new_src_text)
             self._check_write_size(new_src_text)
 
             pending_updates: List[Tuple[Path, str, str]] = []
@@ -1840,33 +2077,46 @@ class OKFStore:
                     self._check_write_size(updated)
                     pending_updates.append((other_abs, other_rel, updated))
 
-            # Commit writes atomically.
-            _atomic_write_text(dst_abs, new_src_text)
-            src_abs.unlink()
-            updated_files: List[str] = []
-            for path_obj, rel_str, text_val in pending_updates:
-                _atomic_write_text(path_obj, text_val)
-                updated_files.append(rel_str)
-
+            updated_files = [rel_str for _path_obj, rel_str, _text_val in pending_updates]
             index_updated = False
             manual_indexes: List[str] = []
-
             pruned_dirs: List[str] = []
             old_scope = posixpath.dirname(src_rel)
-            if prune_empty:
-                idx_result = self._update_scope_chain_indexes(old_scope)
-                index_updated = index_updated or idx_result["index_updated"]
-                manual_indexes.extend(idx_result["manual_indexes"])
-                pruned_dirs = self._prune_empty_dirs(src_abs.parent)
 
-            for sc in (old_scope, posixpath.dirname(dst_rel)):
-                idx_result = self._update_scope_chain_indexes(sc)
-                index_updated = index_updated or idx_result["index_updated"]
-                manual_indexes.extend(idx_result["manual_indexes"])
-            self._append_log(agent_name, "MOVE", f"{src_rel} -> {dst_rel}")
+            if dry_run:
+                overlay = _DryRunOverlay()
+                overlay.add(dst_rel, _index_row_meta(moved_fm, parsed.body, dst_rel))
+                overlay.remove(src_rel)
+                if prune_empty:
+                    pruned_dirs = self._predict_pruned_dirs(src_abs.parent, overlay)
+                    for pruned_rel in pruned_dirs:
+                        overlay.remove(pruned_rel)
+                for sc in (old_scope, posixpath.dirname(dst_rel)):
+                    idx_result = self._predict_scope_chain_indexes(sc, overlay)
+                    index_updated = index_updated or idx_result["index_updated"]
+                    manual_indexes.extend(idx_result["manual_indexes"])
+            else:
+                # Commit writes atomically.
+                _atomic_write_text(dst_abs, new_src_text)
+                src_abs.unlink()
+                for path_obj, rel_str, text_val in pending_updates:
+                    _atomic_write_text(path_obj, text_val)
+
+                if prune_empty:
+                    idx_result = self._update_scope_chain_indexes(old_scope)
+                    index_updated = index_updated or idx_result["index_updated"]
+                    manual_indexes.extend(idx_result["manual_indexes"])
+                    pruned_dirs = self._prune_empty_dirs(src_abs.parent)
+
+                for sc in (old_scope, posixpath.dirname(dst_rel)):
+                    idx_result = self._update_scope_chain_indexes(sc)
+                    index_updated = index_updated or idx_result["index_updated"]
+                    manual_indexes.extend(idx_result["manual_indexes"])
+                self._append_log(agent_name, "MOVE", f"{src_rel} -> {dst_rel}")
 
             return {
                 "bundle": self.bundle.name,
+                "dry_run": bool(dry_run),
                 "from_path": src_rel,
                 "to_path": dst_rel,
                 "outgoing_links_rewritten": out_rewrites,
@@ -1889,6 +2139,7 @@ class OKFStore:
         prune_empty: bool = True,
         expected_etag: Optional[str] = None,
         expected_updated_at: Optional[str] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
         Archive (default) or permanently delete a document.
@@ -1906,6 +2157,12 @@ class OKFStore:
         ``read()``) guard against deleting/archiving a document that changed
         since it was read: a mismatch raises ``OKFStaleVersionError`` before
         any file, link, index, or log change.
+
+        With ``dry_run=True`` nothing is written (the document, link sources,
+        ``index.md``, ``log.md`` and ``_archive/`` stay byte-identical): the
+        response reports the would-be ``archived_to``, ``incoming_links``,
+        ``incoming_files_updated``, ``pruned_dirs`` and ``index_updated`` with
+        ``dry_run: true``, and validation runs exactly as in a real call.
         """
         if mode not in ("archive", "delete"):
             raise OKFError("Invalid mode: expected 'archive' or 'delete'.")
@@ -1979,6 +2236,7 @@ class OKFStore:
                         self._check_write_size(updated)
                         pending_updates.append((other_abs, other_rel, updated))
 
+            updated_files = [rel_str for _path_obj, rel_str, _text_val in pending_updates]
             archived_to: Optional[str] = None
             if mode == "archive":
                 parsed = parse_document(raw)
@@ -2001,40 +2259,50 @@ class OKFStore:
                 else:
                     archived_text = raw
                 assert archive_abs is not None and archive_rel is not None
-                _atomic_write_text(archive_abs, archived_text)
-                abs_path.unlink()
                 archived_to = archive_rel
-            else:
+                if not dry_run:
+                    _atomic_write_text(archive_abs, archived_text)
+                    abs_path.unlink()
+            elif not dry_run:
                 abs_path.unlink()
-
-            updated_files: List[str] = []
-            for path_obj, rel_str, text_val in pending_updates:
-                _atomic_write_text(path_obj, text_val)
-                updated_files.append(rel_str)
 
             index_updated = False
             manual_indexes: List[str] = []
             pruned_dirs: List[str] = []
             old_scope = posixpath.dirname(norm_path)
-            if prune_empty:
+            if dry_run:
+                overlay = _DryRunOverlay()
+                overlay.remove(norm_path)
+                if prune_empty:
+                    pruned_dirs = self._predict_pruned_dirs(abs_path.parent, overlay)
+                    for pruned_rel in pruned_dirs:
+                        overlay.remove(pruned_rel)
+                idx_result = self._predict_scope_chain_indexes(old_scope, overlay)
+                index_updated = bool(idx_result["index_updated"])
+                manual_indexes = list(idx_result["manual_indexes"])
+            else:
+                for path_obj, rel_str, text_val in pending_updates:
+                    _atomic_write_text(path_obj, text_val)
+                if prune_empty:
+                    idx_result = self._update_scope_chain_indexes(old_scope)
+                    index_updated = index_updated or idx_result["index_updated"]
+                    manual_indexes.extend(idx_result["manual_indexes"])
+                    pruned_dirs = self._prune_empty_dirs(abs_path.parent)
+
                 idx_result = self._update_scope_chain_indexes(old_scope)
                 index_updated = index_updated or idx_result["index_updated"]
                 manual_indexes.extend(idx_result["manual_indexes"])
-                pruned_dirs = self._prune_empty_dirs(abs_path.parent)
-
-            idx_result = self._update_scope_chain_indexes(old_scope)
-            index_updated = index_updated or idx_result["index_updated"]
-            manual_indexes.extend(idx_result["manual_indexes"])
-            action = "ARCHIVE" if mode == "archive" else "DELETE"
-            detail = norm_path
-            if archived_to:
-                detail += f" -> {archived_to}"
-            if reason:
-                detail += f" — {reason.strip()}"
-            self._append_log(agent_name, action, detail)
+                action = "ARCHIVE" if mode == "archive" else "DELETE"
+                detail = norm_path
+                if archived_to:
+                    detail += f" -> {archived_to}"
+                if reason:
+                    detail += f" — {reason.strip()}"
+                self._append_log(agent_name, action, detail)
 
             return {
                 "bundle": self.bundle.name,
+                "dry_run": bool(dry_run),
                 "path": norm_path,
                 "mode": mode,
                 "archived_to": archived_to,

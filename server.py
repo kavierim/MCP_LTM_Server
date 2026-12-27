@@ -328,6 +328,7 @@ def okf_write(
     resource: Optional[str] = None,
     slug: Optional[str] = None,
     overwrite: bool = False,
+    dry_run: bool = False,
 ) -> CallToolResult:
     """
     Create a new OKF Markdown document (requires 'rw' access).
@@ -335,6 +336,9 @@ def okf_write(
     Links should be bundle-relative paths (e.g., 'global/uv.md'); they are stored as file-relative Markdown links.
     The response reports 'index_updated' (auto index.md updated) and 'index_warning' when a hand-written
     index.md was skipped and needs a manual entry or okf_reindex(add_markers=true).
+    dry_run=True writes nothing (no file, index.md or log.md change) and returns the same payload with
+    'dry_run': true and the would-be 'path'/'action'/'etag'/'updated_at'/'index_updated'; validation errors
+    (exists, access_denied, reserved paths, size) are returned exactly as in a real call.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -350,6 +354,7 @@ def okf_write(
             resource=resource,
             slug=slug,
             overwrite=overwrite,
+            dry_run=dry_run,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -370,6 +375,7 @@ def okf_update(
     resource: Optional[str] = None,
     expected_etag: Optional[str] = None,
     expected_updated_at: Optional[str] = None,
+    dry_run: bool = False,
 ) -> CallToolResult:
     """
     Update an existing OKF document (requires 'rw' access).
@@ -383,6 +389,9 @@ def okf_update(
     is written and the call fails with error code 'stale_version' — re-read and
     retry. Omit both for the previous last-write-wins behaviour.
     The response carries the document's new 'etag' and 'updated_at'.
+    dry_run=True writes nothing and returns the same payload with 'dry_run': true and the
+    would-be 'etag'/'updated_at'/'index_updated'; validation errors (not_found, stale_version,
+    access_denied, reserved paths, size) are returned exactly as in a real call.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -399,6 +408,7 @@ def okf_update(
             resource=resource,
             expected_etag=expected_etag,
             expected_updated_at=expected_updated_at,
+            dry_run=dry_run,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -413,6 +423,7 @@ def okf_move(
     prune_empty: bool = True,
     expected_etag: Optional[str] = None,
     expected_updated_at: Optional[str] = None,
+    dry_run: bool = False,
 ) -> CallToolResult:
     """
     Move or rename a document inside an 'rw' bundle.
@@ -424,6 +435,9 @@ def okf_move(
     source document (from okf_read) to refuse the move with error code 'stale_version'
     if the document changed since it was read (nothing is written on a mismatch).
     The response carries the moved document's new 'etag' and 'updated_at'.
+    dry_run=True writes nothing (no move, link rewrite, index, log or pruning) and returns the
+    same payload with 'dry_run': true and the would-be 'outgoing_links_rewritten',
+    'incoming_files_updated', 'pruned_dirs', 'etag'/'updated_at' and 'index_updated'.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -434,6 +448,7 @@ def okf_move(
             prune_empty=prune_empty,
             expected_etag=expected_etag,
             expected_updated_at=expected_updated_at,
+            dry_run=dry_run,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -451,6 +466,7 @@ def okf_delete(
     prune_empty: bool = True,
     expected_etag: Optional[str] = None,
     expected_updated_at: Optional[str] = None,
+    dry_run: bool = False,
 ) -> CallToolResult:
     """
     Archive (default, safe) or permanently delete a document in an 'rw' bundle.
@@ -466,6 +482,9 @@ def okf_delete(
     Optimistic concurrency: pass 'expected_etag' and/or 'expected_updated_at' from
     okf_read to refuse the delete/archive with error code 'stale_version' if the
     document changed since it was read (nothing is written on a mismatch).
+    dry_run=True writes nothing (the document, link sources, index.md, log.md and _archive/ stay
+    unchanged) and returns the same payload with 'dry_run': true and the would-be 'archived_to',
+    'incoming_links', 'incoming_files_updated', 'pruned_dirs' and 'index_updated'.
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
@@ -479,6 +498,7 @@ def okf_delete(
             prune_empty=prune_empty,
             expected_etag=expected_etag,
             expected_updated_at=expected_updated_at,
+            dry_run=dry_run,
         )
         return _ok_result(result)
     except OKFError as exc:
