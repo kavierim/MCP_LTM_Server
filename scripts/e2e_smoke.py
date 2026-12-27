@@ -1,0 +1,1432 @@
+#!/usr/bin/env python3
+"""Protocol-level end-to-end smoke test for the OKF MCP server.
+
+Boots a real ``uvicorn server:app`` subprocess against a throwaway temporary
+directory (generated ``config.yaml``, temp bundle folders, placeholder tokens
+and a random free port on 127.0.0.1), then talks to it over Streamable HTTP
+MCP with Bearer tokens using the ``mcp`` client library.
+
+Usage:
+    .venv/bin/python scripts/e2e_smoke.py
+
+Exit code is 0 only when every check passes. No machine-specific paths,
+tokens or bundle names are used, and no network traffic leaves 127.0.0.1.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    import httpx2 as httpx_client
+except ImportError:  # pragma: no cover - older mcp releases use httpx
+    import httpx as httpx_client  # type: ignore[no-redef]
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Placeholder tokens. The config references them through ${ENV_VAR} so the
+# real values only exist in the subprocess environment (never on disk).
+TOKENS = {
+    "alpha": "tok-alpha",
+    "bravo": "tok-bravo",
+    "guest": "tok-guest",
+}
+TOKEN_ENV_VARS = {
+    "alpha": "E2E_TOKEN_ALPHA",
+    "bravo": "E2E_TOKEN_BRAVO",
+    "guest": "E2E_TOKEN_GUEST",
+}
+BUNDLE_NAMES = ("alpha", "bravo", "shared", "manual", "audit")
+
+# Filled in by run_suite() before the checks execute.
+URL = ""
+HEALTH = ""
+BUNDLE_ROOT: Path = Path(".")
+RESULTS: list[tuple[bool, str, str]] = []
+
+
+def check(cond: object, name: str, detail: str = "") -> bool:
+    ok = bool(cond)
+    RESULTS.append((ok, name, detail))
+    print(("PASS " if ok else "FAIL ") + name + (f" -- {detail}" if detail and not ok else ""))
+    return ok
+
+
+class CheckFailure(AssertionError):
+    """Raised when a tool call returns an unexpected success/error."""
+
+
+class Agent:
+    """An MCP client session authenticated as one configured agent."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.stack = contextlib.AsyncExitStack()
+        self.session: ClientSession | None = None
+
+    async def __aenter__(self) -> "Agent":
+        self.http = await self.stack.enter_async_context(
+            httpx_client.AsyncClient(
+                headers={"Authorization": f"Bearer {TOKENS[self.name]}"},
+                timeout=30,
+            )
+        )
+        streams = await self.stack.enter_async_context(
+            streamable_http_client(URL, http_client=self.http)
+        )
+        read, write = streams[0], streams[1]
+        self.session = await self.stack.enter_async_context(ClientSession(read, write))
+        await self.session.initialize()
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.stack.aclose()
+
+    async def call(self, tool: str, **args):
+        assert self.session is not None
+        res = await self.session.call_tool(tool, args)
+        txt = None
+        if res.content:
+            txt = getattr(res.content[0], "text", None)
+        payload = None
+        if isinstance(txt, str):
+            try:
+                payload = json.loads(txt)
+            except Exception:
+                payload = txt
+        return bool(getattr(res, "is_error", False)), payload
+
+    async def ok(self, tool: str, **args):
+        err, payload = await self.call(tool, **args)
+        if err:
+            raise CheckFailure(f"{self.name}:{tool} unexpected error: {payload}")
+        return payload
+
+    async def err(self, tool: str, **args) -> dict:
+        err, payload = await self.call(tool, **args)
+        if not err:
+            raise CheckFailure(f"{self.name}:{tool} expected error, got: {payload}")
+        return payload.get("error", {}) if isinstance(payload, dict) else {"raw": payload}
+
+
+# ---------------------------------------------------------------- HTTP checks
+async def http_checks() -> None:
+    async with httpx_client.AsyncClient(timeout=10) as c:
+        h = await c.get(HEALTH)
+        check(h.status_code == 200, "HTTP /health 200")
+        j = h.json()
+        check(
+            j.get("status") == "online"
+            and j.get("transport") == "streamable-http"
+            and j.get("okf_version") == "0.3",
+            "HTTP /health payload",
+            str(j),
+        )
+        r = await c.post(URL, json={})
+        check(r.status_code == 401, "POST /mcp without auth -> 401", str(r.status_code))
+        r = await c.post(URL, headers={"Authorization": "Bearer nope"}, json={})
+        check(r.status_code == 403, "POST /mcp bad token -> 403", str(r.status_code))
+        r = await c.get(
+            URL + "/sse",  # legacy SSE endpoint was removed
+            headers={"Authorization": f"Bearer {TOKENS['alpha']}"},
+        )
+        check(r.status_code == 404, "GET /mcp/sse removed -> 404", str(r.status_code))
+        r = await c.get(URL.rsplit("/mcp", 1)[0] + "/nope")
+        check(r.status_code == 404, "GET unknown path -> 404", str(r.status_code))
+
+
+# ---------------------------------------------------------------- main battery
+async def battery() -> None:
+    root = BUNDLE_ROOT
+
+    async with Agent("alpha") as T, Agent("bravo") as W, Agent("guest") as G:
+        assert T.session is not None
+
+        # ---------------- tools & bundles
+        tools = await T.session.list_tools()
+        names = {t.name for t in tools.tools}
+        expected = {
+            "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_read_many",
+            "okf_write", "okf_update", "okf_move", "okf_delete", "okf_restore",
+            "okf_log", "okf_audit", "okf_reindex", "okf_import", "okf_import_revert",
+        }
+        check(names == expected, "tools/list == 15 okf tools", str(sorted(names)))
+        upd = next(t for t in tools.tools if t.name == "okf_update")
+        props = upd.input_schema.get("properties", {})
+        check(
+            "expected_etag" in props and "expected_updated_at" in props,
+            "okf_update schema has concurrency params",
+        )
+        s = next(t for t in tools.tools if t.name == "okf_search")
+        check(
+            "offset" in s.input_schema.get("properties", {})
+            and "fuzzy" in s.input_schema.get("properties", {}),
+            "okf_search schema has offset+fuzzy",
+        )
+        rm_tool = next((t for t in tools.tools if t.name == "okf_read_many"), None)
+        check(
+            rm_tool is not None
+            and "paths" in rm_tool.input_schema.get("properties", {})
+            and "max_bytes" in rm_tool.input_schema.get("properties", {}),
+            "okf_read_many schema has paths+max_bytes",
+        )
+        br_tool = next(t for t in tools.tools if t.name == "okf_browse")
+        check(
+            "include_body" in br_tool.input_schema.get("properties", {})
+            and "max_bytes" in br_tool.input_schema.get("properties", {}),
+            "okf_browse schema has include_body+max_bytes",
+        )
+
+        b = await T.ok("okf_bundles")
+        names_ = {x["name"]: x["access"] for x in b["bundles"]}
+        check(
+            b["agent"] == "alpha"
+            and names_
+            == {"alpha": "rw", "bravo": "ro", "shared": "rw", "manual": "rw", "audit": "rw"},
+            "okf_bundles alpha access map",
+            str(names_),
+        )
+        check(
+            any(x["default"] for x in b["bundles"] if x["name"] == "alpha"),
+            "okf_bundles default flag on alpha",
+        )
+
+        # ---------------- basic write/read
+        w = await T.ok(
+            "okf_write",
+            title="First document",
+            content="# Heading\n\nBody text.\n",
+            bundle="alpha",
+            slug="first-doc",
+            doc_type="concept",
+            description="Description of the first document",
+            tags=["t1", "t2"],
+        )
+        check(w["path"] == "first-doc.md" and w["action"] == "write", "write returns path/action", str(w))
+        check(
+            str(w.get("etag", "")).startswith("sha256:") and w.get("updated_at"),
+            "write returns etag+updated_at",
+            str(w),
+        )
+        check(
+            w.get("index_updated") is True and w.get("index_warning") is None,
+            "write auto-updates index (index_updated True)",
+            str(w),
+        )
+
+        rd = await T.ok("okf_read", bundle="alpha", path="first-doc.md")
+        fm = rd["frontmatter"]
+        check(
+            fm.get("title") == "First document"
+            and fm.get("type") == "concept"
+            and fm.get("description") == "Description of the first document"
+            and sorted(fm.get("tags", [])) == ["t1", "t2"],
+            "read frontmatter matches write",
+            str(fm),
+        )
+        check(rd.get("etag") == w["etag"], "read etag matches write etag")
+        check(
+            bool(fm.get("created_at")) and bool(fm.get("updated_at")),
+            "write sets created_at/updated_at",
+        )
+
+        # ---------------- batch read: okf_read_many + okf_browse(include_body=True)
+        rm = await T.ok("okf_read_many", bundle="alpha", paths=["first-doc.md", "missing-doc.md"])
+        check(
+            rm["count"] == 1
+            and rm["items"][0] == rd
+            and [(e["path"], e["code"]) for e in rm["errors"]] == [("missing-doc.md", "not_found")]
+            and rm["truncated"] is False,
+            "read_many returns items + per-path error without failing",
+            str(rm)[:300],
+        )
+        brm = await T.ok("okf_browse", bundle="alpha", include_body=True)
+        brm_doc = next(d for d in brm["documents"] if d["path"] == "first-doc.md")
+        bref = await T.ok("okf_browse", bundle="alpha")
+        check(
+            brm["truncated"] is False
+            and brm_doc["body"] == rd["body"]
+            and brm_doc["etag"] == rd["etag"]
+            and all("body" not in d and "etag" not in d for d in bref["documents"])
+            and "truncated" not in bref,
+            "browse include_body adds body+etag; default output unchanged",
+            str(brm_doc)[:200],
+        )
+
+        aroot = root / "alpha"
+        idx = (aroot / "index.md").read_text(encoding="utf-8")
+        check(
+            "okf:auto-index:start" in idx and "first-doc.md" in idx,
+            "index.md has marker block with new row",
+        )
+        logt = (aroot / "log.md").read_text(encoding="utf-8")
+        check(not logt.lstrip().startswith("---"), "fresh log.md has no frontmatter")
+        check(
+            "first-doc.md" in logt and re.search(r"(?m)^## \d{4}-\d{2}-\d{2}$", logt),
+            "fresh log.md has date heading with WRITE line",
+        )
+
+        # ---------------- duplicate write / overwrite
+        e = await T.err("okf_write", title="Dup", content="x", bundle="alpha", slug="first-doc")
+        check(e.get("code") == "exists", "duplicate write -> exists error", str(e))
+        e_res = await T.call("okf_write", title="Dup", content="x", bundle="alpha", slug="first-doc")
+        check(
+            e_res[0] is True and isinstance(e_res[1], dict) and "error" in e_res[1],
+            "tool error is isError + structured payload",
+        )
+
+        w2 = await T.ok(
+            "okf_write",
+            title="First document",
+            content="# New content\n",
+            bundle="alpha",
+            slug="first-doc",
+            overwrite=True,
+        )
+        check(w2["path"] == "first-doc.md" and w2["etag"] != w["etag"], "overwrite=True replaces doc")
+
+        # ---------------- unicode title/slug
+        wu = await T.ok(
+            "okf_write",
+            title="Ääkkösiä & testi / spesiaali?",
+            content="Sisältö 😀🇫🇮\n",
+            bundle="alpha",
+        )
+        p = wu["path"]
+        check(
+            re.fullmatch(r"[a-z0-9][a-z0-9._-]*\.md", p) is not None and "/" not in p,
+            "unicode title slugified safely",
+            p,
+        )
+        ru = await T.ok("okf_read", bundle="alpha", path=p)
+        check(
+            "😀" in ru["body"] and ru["frontmatter"]["title"] == "Ääkkösiä & testi / spesiaali?",
+            "unicode content roundtrip",
+        )
+
+        # ---------------- nested scope write + subdir index
+        wn = await T.ok(
+            "okf_write",
+            title="Nested",
+            content="Nested body.\n",
+            bundle="alpha",
+            scope="projects/2026",
+            slug="nested",
+        )
+        check(wn["path"] == "projects/2026/nested.md", "nested scope path", wn["path"])
+        subidx = aroot / "projects" / "2026" / "index.md"
+        check(subidx.is_file(), "subdir index.md created")
+        if subidx.is_file():
+            t = subidx.read_text(encoding="utf-8")
+            check(
+                not t.lstrip().startswith("---") and "# " in t and "okf:auto-index:start" in t,
+                "subdir index has no frontmatter, has heading+markers",
+            )
+        br = await T.ok("okf_browse", bundle="alpha")
+        check(
+            any(f.startswith("projects") for f in br.get("folders", [])),
+            "root browse lists folder projects",
+            str(br.get("folders")),
+        )
+
+        # ---------------- update replace / append / metadata
+        r2 = await T.ok("okf_read", bundle="alpha", path="first-doc.md")
+        await asyncio.sleep(1.05)
+        up = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="first-doc.md",
+            content="# Updated\n\nNew body.\n",
+            mode="replace",
+            expected_etag=r2["etag"],
+        )
+        check(
+            up["etag"] != r2["etag"] and up["updated_at"] != r2["updated_at"],
+            "update bumps etag+updated_at",
+            str(up),
+        )
+        r3 = await T.ok("okf_read", bundle="alpha", path="first-doc.md")
+        check(
+            r3["frontmatter"]["created_at"] == r2["frontmatter"]["created_at"]
+            and "New body" in r3["body"],
+            "update preserves created_at, replaces body",
+        )
+        check(
+            r3["frontmatter"]["title"] == "First document",
+            "update preserves metadata by default",
+        )
+
+        wt = await T.ok(
+            "okf_write",
+            title="Append target",
+            content="Body.\n",
+            bundle="alpha",
+            slug="append-test",
+            links=["first-doc.md"],
+        )
+        ua = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="append-test.md",
+            content="Appended line.\n",
+            mode="append",
+        )
+        ra = await T.ok("okf_read", bundle="alpha", path="append-test.md")
+        body = ra["body"]
+        check(
+            "Appended line" in body and body.index("Appended line.") < body.index("## Related"),
+            "append inserts before ## Related",
+            body,
+        )
+        check(
+            len(ra["links"]) == 1 and ra["links"][0]["target"] == "first-doc.md",
+            "append preserves links",
+        )
+
+        um = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="append-test.md",
+            title="New title",
+            description="New description",
+            doc_type="howto",
+            tags=["x"],
+        )
+        rm = await T.ok("okf_read", bundle="alpha", path="append-test.md")
+        fm2 = rm["frontmatter"]
+        check(
+            fm2["title"] == "New title"
+            and fm2["description"] == "New description"
+            and fm2["type"] == "howto"
+            and fm2["tags"] == ["x"],
+            "metadata-only update applied",
+            str(fm2),
+        )
+        idxnow = (aroot / "index.md").read_text(encoding="utf-8")
+        check("New title" in idxnow, "index row updated after title change")
+
+        ul = await T.ok("okf_update", bundle="alpha", path="append-test.md", links=[])
+        rl = await T.ok("okf_read", bundle="alpha", path="append-test.md")
+        check(rl["links"] == [], "update links=[] clears links", str(rl["links"]))
+
+        e = await T.err("okf_update", bundle="alpha", path="nonexistent.md", content="x")
+        check(e.get("code") == "not_found", "update nonexistent -> not_found", str(e))
+
+        # ---------------- reserved paths / traversal / security
+        for tool, kwargs in [
+            ("okf_update", dict(bundle="alpha", path="index.md", content="x")),
+            ("okf_delete", dict(bundle="alpha", path="index.md")),
+            ("okf_move", dict(bundle="alpha", from_path="index.md", to_path="other.md")),
+        ]:
+            try:
+                e = await T.err(tool, **kwargs)
+                check(e.get("code") == "access_denied", f"reserved path blocked: {tool}", str(e))
+            except CheckFailure as exc:
+                check(False, f"reserved path blocked: {tool}", str(exc))
+        wres = await T.ok("okf_write", title="Index", content="x", bundle="alpha", slug="index")
+        check(
+            wres["path"] != "index.md" and wres["path"].endswith(".md"),
+            "write slug=index avoids reserved index.md",
+            str(wres["path"]),
+        )
+        for name, tool, kwargs in [
+            ("read ../../", "okf_read", dict(bundle="alpha", path="../../config.yaml")),
+            ("read abs path", "okf_read", dict(bundle="alpha", path="/etc/passwd")),
+            ("write scope ..", "okf_write", dict(bundle="alpha", title="Evil", content="x", scope="../evil")),
+            ("write into _archive", "okf_write", dict(bundle="alpha", title="Arch", content="x", scope="_archive")),
+        ]:
+            e = await T.err(tool, **kwargs)
+            check(e.get("code") in ("access_denied", "not_found"), f"traversal blocked: {name}", str(e))
+
+        e = await T.err("okf_read", bundle="alpha", path="does-not-exist.md")
+        check(e.get("code") == "not_found", "read nonexistent -> not_found", str(e))
+        e = await T.err("okf_read", bundle="nope", path="x.md")
+        check(e.get("code") == "not_found", "unknown bundle -> not_found", str(e))
+
+        # ---------------- cross-bundle ACL
+        wb = await W.ok("okf_write", title="Beta doc", content="Beta.\n", bundle="bravo", slug="beta-doc")
+        check(wb["path"] == "beta-doc.md", "bravo writes own bundle bravo")
+        rb = await T.ok("okf_read", bundle="bravo", path="beta-doc.md")
+        check(rb["frontmatter"]["title"] == "Beta doc", "alpha has ro read on bravo")
+        e = await T.err("okf_write", title="No", content="x", bundle="bravo", slug="nope")
+        check(e.get("code") == "access_denied", "alpha write on ro bundle -> access_denied", str(e))
+        e = await W.err("okf_read", bundle="alpha", path="first-doc.md")
+        check(e.get("code") == "not_found", "bravo cannot read alpha -> not_found", str(e))
+        wb2 = await W.ok("okf_bundles")
+        check(
+            {x["name"]: x["access"] for x in wb2["bundles"]}
+            == {"bravo": "rw", "shared": "rw"},
+            "bravo bundles map",
+            str(wb2),
+        )
+
+        # ---------------- move with link rewriting
+        await T.ok("okf_write", title="Move me", content="Move target.\n", bundle="alpha", slug="move-me")
+        await T.ok(
+            "okf_write",
+            title="Linker",
+            content="Linker body.\n",
+            bundle="alpha",
+            slug="linker",
+            links=["move-me.md"],
+        )
+        mv = await T.ok("okf_move", bundle="alpha", from_path="move-me.md", to_path="sub/moved.md")
+        check(
+            mv.get("to_path") == "sub/moved.md"
+            and "linker.md" in mv.get("incoming_files_updated", []),
+            "move reports incoming files updated",
+            str(mv),
+        )
+        rlink = await T.ok("okf_read", bundle="alpha", path="linker.md")
+        check(
+            any(l["target"] == "sub/moved.md" for l in rlink["links"]),
+            "move rewrote incoming link",
+            str(rlink["links"]),
+        )
+        brs = await T.ok("okf_browse", bundle="alpha", scope="sub")
+        check(
+            any(d["path"] == "sub/moved.md" for d in brs["documents"]),
+            "browse scope lists moved doc",
+        )
+        e = await T.err("okf_move", bundle="alpha", from_path="sub/moved.md", to_path="linker.md")
+        check(e.get("code") == "conflict", "move onto existing -> conflict", str(e))
+
+        # ---------------- archive semantics
+        ad = await T.ok("okf_delete", bundle="alpha", path="sub/moved.md", reason="test archive")
+        check(ad["archived_to"] == "_archive/sub/moved.md", "archive path under _archive", str(ad))
+        check(
+            "linker.md" in ad.get("incoming_links", [])
+            and "linker.md" in ad.get("incoming_files_updated", []),
+            "archive reports+rewrites incoming links",
+            str(ad),
+        )
+        arch_file = aroot / "_archive" / "sub" / "moved.md"
+        check(arch_file.is_file(), "archived file on disk")
+        arch_txt = arch_file.read_text(encoding="utf-8")
+        check(
+            "status: archived" in arch_txt
+            and "archived_at:" in arch_txt
+            and "archived_reason:" in arch_txt,
+            "archived frontmatter fields",
+        )
+        m = re.search(r"updated_at: '([^']+)'", arch_txt)
+        m2 = re.search(r"archived_at: '([^']+)'", arch_txt)
+        check(
+            m and m2 and m.group(1) == m2.group(1),
+            "archived updated_at == archived_at",
+            str(m and m.group(1)) + " vs " + str(m2 and m2.group(1)),
+        )
+        rlink2 = await T.ok("okf_read", bundle="alpha", path="linker.md")
+        check(
+            any(l["target"] == "_archive/sub/moved.md" for l in rlink2["links"]),
+            "archiving rewrote incoming link to _archive",
+            str(rlink2["links"]),
+        )
+        au = await T.ok("okf_audit", bundle="alpha")
+        check(
+            au["broken_links"] == []
+            and any(x["source"] == "linker.md" for x in au.get("stale_links_to_archive", [])),
+            "audit: stale_links_to_archive, no broken_links",
+            str(au.get("broken_links")) + str(au.get("stale_links_to_archive")),
+        )
+        e = await T.err("okf_read", bundle="alpha", path="sub/moved.md")
+        check(e.get("code") == "not_found", "archived doc not readable via old path", str(e))
+        br2 = await T.ok("okf_browse", bundle="alpha")
+        check(
+            not any(d["path"] == "sub/moved.md" for d in br2["documents"]),
+            "browse excludes archived doc",
+        )
+
+        # archive with rewrite_incoming=False leaves broken link
+        await T.ok("okf_write", title="Old target", content="Old.\n", bundle="alpha", slug="old-target")
+        await T.ok(
+            "okf_write",
+            title="Old source",
+            content="Source.\n",
+            bundle="alpha",
+            slug="old-source",
+            links=["old-target.md"],
+        )
+        ad2 = await T.ok("okf_delete", bundle="alpha", path="old-target.md", rewrite_incoming=False)
+        check(
+            "old-source.md" in ad2.get("incoming_links", [])
+            and ad2.get("incoming_files_updated") == [],
+            "archive rewrite_incoming=False still reports incoming_links",
+            str(ad2),
+        )
+        rs = await T.ok("okf_read", bundle="alpha", path="old-source.md")
+        check(
+            any(l["target"] == "old-target.md" for l in rs["links"]),
+            "no rewrite when rewrite_incoming=False",
+        )
+        au2 = await T.ok("okf_audit", bundle="alpha")
+        check(
+            any(x.get("source") == "old-source.md" for x in au2.get("stale_links_to_archive", [])),
+            "audit reports stale_links_to_archive after no-rewrite archive",
+            str(au2.get("stale_links_to_archive")) + str(au2.get("broken_links")),
+        )
+        # clean that broken link by archiving source
+        await T.ok("okf_delete", bundle="alpha", path="old-source.md")
+
+        # replace_links_with precedence
+        await T.ok("okf_write", title="Merge target", content="T.\n", bundle="alpha", slug="merge-target")
+        await T.ok(
+            "okf_write",
+            title="Merge source",
+            content="S.\n",
+            bundle="alpha",
+            slug="merge-source",
+            links=["merge-target.md"],
+        )
+        await T.ok("okf_write", title="Merge dest", content="D.\n", bundle="alpha", slug="merge-dest")
+        ad3 = await T.ok(
+            "okf_delete",
+            bundle="alpha",
+            path="merge-target.md",
+            replace_links_with="merge-dest.md",
+        )
+        rg = await T.ok("okf_read", bundle="alpha", path="merge-source.md")
+        check(
+            any(l["target"] == "merge-dest.md" for l in rg["links"]),
+            "replace_links_with takes precedence",
+            str(rg["links"]),
+        )
+        await T.ok("okf_delete", bundle="alpha", path="merge-source.md")
+        await T.ok("okf_delete", bundle="alpha", path="merge-dest.md")
+
+        # permanent delete
+        await T.ok("okf_write", title="Perm delete", content="Gone.\n", bundle="alpha", slug="perm-delete")
+        pd = await T.ok("okf_delete", bundle="alpha", path="perm-delete.md", mode="delete")
+        check(
+            not (aroot / "perm-delete.md").exists()
+            and not (aroot / "_archive" / "perm-delete.md").exists(),
+            "permanent delete removes file",
+            str(pd),
+        )
+        e = await T.err("okf_delete", bundle="alpha", path="perm-delete.md")
+        check(e.get("code") == "not_found", "delete nonexistent -> not_found", str(e))
+
+        # size limit
+        e = await T.err("okf_write", title="Big", content="x" * 25000, bundle="alpha", slug="big-doc")
+        check(e.get("code") == "validation", "oversize write -> validation error", str(e))
+        check(not (aroot / "big-doc.md").exists(), "oversize write left no file")
+
+        # ---------------- concurrency
+        cd = await T.ok("okf_write", title="CC doc", content="v1.\n", bundle="alpha", slug="cc-doc")
+        e1 = cd["etag"]
+        e = await T.err(
+            "okf_update",
+            bundle="alpha",
+            path="cc-doc.md",
+            content="v2.\n",
+            expected_etag="sha256:deadbeefdeadbeef",
+        )
+        check(e.get("code") == "stale_version", "wrong expected_etag -> stale_version", str(e))
+        rc = await T.ok("okf_read", bundle="alpha", path="cc-doc.md")
+        check("v1." in rc["body"], "failed conditional update wrote nothing")
+        u1 = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="cc-doc.md",
+            content="v2.\n",
+            expected_etag=e1,
+        )
+        check(u1["etag"] != e1, "conditional update with correct etag succeeds")
+        e = await T.err(
+            "okf_update",
+            bundle="alpha",
+            path="cc-doc.md",
+            content="v3.\n",
+            expected_etag=e1,
+        )
+        check(e.get("code") == "stale_version", "replayed old etag -> stale_version", str(e))
+        e = await T.err(
+            "okf_update",
+            bundle="alpha",
+            path="cc-doc.md",
+            content="v3.\n",
+            expected_updated_at="2000-01-01T00:00:00Z",
+        )
+        check(e.get("code") == "stale_version", "wrong expected_updated_at -> stale_version", str(e))
+        e = await T.err(
+            "okf_move",
+            bundle="alpha",
+            from_path="cc-doc.md",
+            to_path="cc2.md",
+            expected_etag=e1,
+        )
+        check(e.get("code") == "stale_version", "stale etag blocks move", str(e))
+        e = await T.err("okf_delete", bundle="alpha", path="cc-doc.md", expected_etag=e1)
+        check(e.get("code") == "stale_version", "stale etag blocks delete", str(e))
+
+        # concurrent writers on shared bundle: exactly one wins
+        sd = await T.ok("okf_write", title="Shared race", content="base.\n", bundle="shared", slug="race-doc")
+        base_etag = sd["etag"]
+        rr = await W.ok("okf_read", bundle="shared", path="race-doc.md")
+        check(rr["etag"] == base_etag, "shared doc readable by bravo with same etag")
+        res = await asyncio.gather(
+            T.call("okf_update", bundle="shared", path="race-doc.md", content="from T.\n", expected_etag=base_etag),
+            W.call("okf_update", bundle="shared", path="race-doc.md", content="from W.\n", expected_etag=base_etag),
+            return_exceptions=False,
+        )
+        errs = [r for r in res if r[0]]
+        oks = [r for r in res if not r[0]]
+        check(
+            len(oks) == 1
+            and len(errs) == 1
+            and errs[0][1]["error"]["code"] == "stale_version",
+            "concurrent updates: exactly one success, one stale_version",
+            f"oks={len(oks)} errs={errs}",
+        )
+        fin = await T.ok("okf_read", bundle="shared", path="race-doc.md")
+        check("from " in fin["body"], "race winner content persisted")
+
+        # ---------------- search
+        await T.ok(
+            "okf_write",
+            title="Työkalut ja työpaja",
+            content="Työkalut ovat täällä.\n",
+            bundle="alpha",
+            slug="tyokalut",
+            tags=["tool"],
+        )
+        s1 = await T.ok("okf_search", query="työkaluja", bundle="alpha")
+        check(
+            s1["count"] >= 1
+            and any(r["path"] == "tyokalut.md" and r.get("match") == "fuzzy" for r in s1["results"]),
+            "fuzzy search finds inflected word",
+            str(s1.get("results"))[:200],
+        )
+        s2 = await T.ok("okf_search", query="työkaluja", bundle="alpha", fuzzy=False)
+        check(s2["count"] == 0, "fuzzy=False exact-only -> no inflection hit", str(s2["count"]))
+        s3 = await T.ok("okf_search", query="työkalut", bundle="alpha")
+        check(
+            any(r["path"] == "tyokalut.md" and r.get("match") == "exact" for r in s3["results"]),
+            "exact query returns match=exact",
+        )
+        check(
+            all(
+                r.get("updated_at") and r.get("updated_at_source") in ("frontmatter", "mtime")
+                for r in s3["results"]
+            ),
+            "search hits carry updated_at+source",
+        )
+        check(all(isinstance(r.get("score"), int) for r in s3["results"]), "search score int")
+        check(all("snippet" in r for r in s3["results"]), "search results have snippet")
+
+        st = await T.ok("okf_search", query="työkalut", bundle="alpha", tags=["tool"])
+        check(
+            st["total"] >= 1 and all(r["path"] == "tyokalut.md" for r in st["results"]),
+            "tags filter",
+        )
+        st2 = await T.ok("okf_search", query="työkalut", bundle="alpha", doc_type="reference")
+        check(
+            not any(r["path"] == "tyokalut.md" for r in st2["results"]),
+            "doc_type filter excludes note",
+        )
+        ss = await T.ok("okf_search", query="nested", bundle="alpha", scope="projects")
+        check(
+            any(r["path"] == "projects/2026/nested.md" for r in ss["results"]),
+            "scope filter",
+        )
+
+        # pagination
+        for i in range(5):
+            await T.ok(
+                "okf_write",
+                title=f"Paging {i}",
+                content=f"Paging document {i}.\n",
+                bundle="alpha",
+                scope="paging",
+                slug=f"paging-{i}",
+            )
+        pg1 = await T.ok("okf_search", query="paging", bundle="alpha", limit=2, offset=0)
+        check(
+            pg1["count"] == 2
+            and pg1["total"] == 5
+            and pg1["has_more"] is True
+            and pg1["next_offset"] == 2,
+            "pagination page 1",
+            str({k: pg1[k] for k in ("count", "total", "has_more", "next_offset")}),
+        )
+        pg2 = await T.ok("okf_search", query="paging", bundle="alpha", limit=2, offset=2)
+        pg3 = await T.ok("okf_search", query="paging", bundle="alpha", limit=2, offset=4)
+        check(
+            pg2["count"] == 2
+            and pg2["offset"] == 2
+            and pg3["count"] == 1
+            and pg3["has_more"] is False
+            and pg3["next_offset"] is None,
+            "pagination pages 2+3",
+            str(pg2["count"]) + "/" + str(pg3["count"]),
+        )
+        allp = [r["path"] for r in pg1["results"] + pg2["results"] + pg3["results"]]
+        check(len(set(allp)) == 5, "pagination has no duplicates/gaps", str(allp))
+        clamp = await T.ok("okf_search", query="paging", bundle="alpha", limit=999)
+        check(clamp["limit"] == 50, "limit clamped to 50", str(clamp["limit"]))
+
+        # include_archived
+        sa = await T.ok("okf_search", query="old target", bundle="alpha", include_archived=True)
+        check(
+            any(r.get("archived") for r in sa["results"]) and sa["count"] >= 1,
+            "include_archived finds archived",
+            str(sa["results"])[:150],
+        )
+        sa2 = await T.ok("okf_search", query="old target", bundle="alpha")
+        check(not any(r.get("archived") for r in sa2["results"]), "archived hidden by default")
+
+        # multi-bundle search
+        sm = await T.ok("okf_search", query="beta doc")
+        check(
+            all(r["bundle"] in BUNDLE_NAMES for r in sm["results"]),
+            "multi-bundle search only accessible bundles",
+            str(sm["results"])[:200],
+        )
+        check(
+            any(r["bundle"] == "bravo" for r in sm["results"]),
+            "multi-bundle search includes ro bundle",
+        )
+
+        # ---------------- manual index bundle
+        man = root / "manual"
+        man.mkdir(parents=True, exist_ok=True)
+        (man / "welcome.md").write_text(
+            "---\ntype: reference\ntitle: Welcome\ncreated_at: \"2026-01-01T00:00:00Z\"\n"
+            "updated_at: \"2026-01-01T00:00:00Z\"\n---\n\n# Welcome\n\nHello.\n",
+            encoding="utf-8",
+        )
+        (man / "index.md").write_text(
+            "---\ntitle: Manual bundle\ndescription: Hand written index\n---\n\n# Manual\n\n"
+            "* [Welcome](welcome.md) - hand-written row.\n",
+            encoding="utf-8",
+        )
+        wm_ = await T.ok("okf_write", title="Manual new doc", content="M.\n", bundle="manual", slug="manual-new")
+        check(
+            wm_.get("index_updated") is False and wm_.get("index_warning"),
+            "manual index: index_updated False + warning",
+            str({k: wm_.get(k) for k in ("index_updated", "index_warning")}),
+        )
+        check(
+            "manual-new.md" not in (man / "index.md").read_text(encoding="utf-8"),
+            "manual index.md unchanged on disk",
+        )
+        brm = await T.ok("okf_browse", bundle="manual")
+        check(
+            "manual-new.md" in brm.get("unindexed_documents", []),
+            "browse.unindexed_documents lists new doc",
+            str(brm.get("unindexed_documents")),
+        )
+        aum = await T.ok("okf_audit", bundle="manual")
+        check(
+            "manual-new.md" in aum.get("unindexed_documents", [])
+            and "index.md" in aum.get("index_missing_markers", []),
+            "audit: unindexed_documents + index_missing_markers",
+            str(aum.get("unindexed_documents")) + str(aum.get("index_missing_markers")),
+        )
+        rdry = await T.ok("okf_reindex", bundle="manual", dry_run=True, add_markers=True)
+        acts = {a["path"]: a for a in rdry["actions"]}
+        check(
+            acts.get("index.md", {}).get("status") == "would_append_markers"
+            and "would_add" in acts.get("index.md", {}),
+            "reindex dry_run lists would_add for manual index",
+            str(acts),
+        )
+        rreal = await T.ok("okf_reindex", bundle="manual", dry_run=False, add_markers=True)
+        check(
+            any(a["status"] == "markers_appended" for a in rreal["actions"]),
+            "reindex add_markers appends markers",
+            str(rreal["actions"]),
+        )
+        idxm = (man / "index.md").read_text(encoding="utf-8")
+        check(
+            "okf:auto-index:start" in idxm
+            and "manual-new.md" in idxm
+            and "Hand written index" in idxm,
+            "converted index preserves frontmatter/prose and lists docs",
+        )
+        wm2 = await T.ok("okf_write", title="Manual third", content="T.\n", bundle="manual", slug="manual-third")
+        check(wm2.get("index_updated") is True, "auto index now active after conversion")
+
+        # ---------------- reindex stale + prune
+        idxp = aroot / "index.md"
+        idxt = idxp.read_text(encoding="utf-8")
+        # remove the first-doc row to simulate stale index
+        stripped = idxt.replace(
+            "- [First document](first-doc.md) (`concept`) — Description of the first document\n", ""
+        )
+        if stripped == idxt:
+            # row may have updated type/desc; strip any line containing first-doc.md
+            stripped = "\n".join(l for l in idxt.splitlines() if "first-doc.md" not in l) + "\n"
+        idxp.write_text(stripped, encoding="utf-8")
+        aus = await T.ok("okf_audit", bundle="alpha")
+        check(
+            "index.md" in aus.get("index_stale", []) or "" in aus.get("index_stale", []),
+            "audit flags stale index",
+            str(aus.get("index_stale")),
+        )
+        rdr = await T.ok("okf_reindex", bundle="alpha", dry_run=True)
+        act = {a["path"]: a for a in rdr["actions"]}
+        check(
+            act.get("index.md", {}).get("status") == "would_update"
+            and "first-doc.md" in str(act.get("index.md", {}).get("would_add", "")),
+            "reindex dry_run reports would_add for stale row",
+            str(act.get("index.md"))[:300],
+        )
+        rrr = await T.ok("okf_reindex", bundle="alpha", dry_run=False)
+        check(
+            any(a["status"] == "updated" for a in rrr["actions"]),
+            "reindex updates stale index",
+            str(rrr["actions"]),
+        )
+        check("first-doc.md" in idxp.read_text(encoding="utf-8"), "reindex restored missing row")
+        rr2 = await T.ok("okf_reindex", bundle="alpha", dry_run=False)
+        check(
+            all(a["status"] == "unchanged" for a in rr2["actions"]),
+            "idempotent reindex second run",
+        )
+
+        (aroot / "empty-folder").mkdir(exist_ok=True)
+        rp = await T.ok("okf_reindex", bundle="alpha", dry_run=False, prune_empty=True)
+        check(
+            "empty-folder" in rp.get("pruned_dirs", []) and not (aroot / "empty-folder").exists(),
+            "reindex prunes empty dir",
+            str(rp),
+        )
+
+        # ---------------- audit comprehensive
+        aud = root / "audit"
+        await T.ok("okf_write", title="Base doc", content="Base.\n", bundle="audit", slug="base-doc")
+        aud.mkdir(parents=True, exist_ok=True)
+        (aud / "legacy.md").write_text("# Legacy\n\nNo frontmatter here.\n", encoding="utf-8")
+        (aud / "broken.md").write_text(
+            "---\ntype: note\ntitle: Broken\ndescription: d\ncreated_at: \"2026-01-01T00:00:00Z\"\n"
+            "updated_at: \"2026-01-01T00:00:00Z\"\n---\n\nSee [missing](missing.md).\n",
+            encoding="utf-8",
+        )
+        for i in (1, 2):
+            (aud / f"dup{i}.md").write_text(
+                f"---\ntype: note\ntitle: Duplicate\ndescription: d\ncreated_at: \"2026-01-01T00:00:00Z\"\n"
+                f"updated_at: \"2026-01-01T00:00:00Z\"\n---\n\nDup {i}.\n",
+                encoding="utf-8",
+            )
+        (aud / "badtype.md").write_text(
+            "---\ntype: Reference\ntitle: BadType\ndescription: d\n---\n\nBad.\n",
+            encoding="utf-8",
+        )
+        (aud / "old.md").write_text(
+            "---\ntype: note\ntitle: Old\ndescription: d\ncreated_at: \"2020-01-01T00:00:00Z\"\n"
+            "updated_at: \"2020-01-01T00:00:00Z\"\n---\n\nOld.\n",
+            encoding="utf-8",
+        )
+        (aud / "empty-dir").mkdir(exist_ok=True)
+        (aud / "old.md").touch()
+        os.utime(aud / "old.md", (1577836800, 1577836800))
+        aua = await T.ok("okf_audit", bundle="audit", older_than_days=30)
+        codes: dict[str, set[str]] = {}
+        for i in aua["frontmatter_issues"]:
+            codes.setdefault(i["path"], set()).add(i["issue"])
+        check(
+            any(x["source"] == "broken.md" for x in aua["broken_links"]),
+            "audit broken_links",
+            str(aua["broken_links"]),
+        )
+        check("legacy.md" in aua["orphans"], "audit orphans", str(aua["orphans"]))
+        check(
+            any("Duplicate" in str(x) or "dup1.md" in str(x) for x in aua["duplicate_titles"])
+            or len(aua["duplicate_titles"]) >= 1,
+            "audit duplicate_titles",
+            str(aua["duplicate_titles"]),
+        )
+        check("empty-dir" in aua["empty_dirs"], "audit empty_dirs", str(aua["empty_dirs"]))
+        check(
+            {"missing_created_at", "missing_updated_at"} <= codes.get("legacy.md", set())
+            or "missing_created_at" in codes.get("legacy.md", set()),
+            "audit missing timestamp warning",
+            str(codes.get("legacy.md")),
+        )
+        check(
+            "non_canonical_doc_type" in codes.get("badtype.md", set()),
+            "audit non_canonical_doc_type",
+            str(codes.get("badtype.md")),
+        )
+        new_warn = [
+            i
+            for i in aua["frontmatter_issues"]
+            if i["issue"] in ("missing_created_at", "missing_updated_at", "non_canonical_doc_type")
+        ]
+        check(
+            bool(new_warn)
+            and all(i.get("severity") == "warning" and i.get("detail") for i in new_warn),
+            "audit warnings carry severity=warning + detail",
+        )
+        check(
+            all(
+                {"path", "issue", "severity", "detail"} <= set(i)
+                and i["severity"] in ("error", "warning")
+                for i in aua["frontmatter_issues"]
+            ),
+            "audit frontmatter_issues uniform shape (path/issue/severity/detail)",
+            str(aua["frontmatter_issues"]),
+        )
+        check(
+            any("old.md" in str(x) for x in aua.get("stale_documents", [])),
+            "audit stale_documents older_than_days",
+            str(aua.get("stale_documents")),
+        )
+        check(
+            "legacy.md" in aua.get("unindexed_documents", []),
+            "audit unindexed_documents",
+            str(aua.get("unindexed_documents")),
+        )
+        aul = await T.ok("okf_audit", bundle="audit", strict_frontmatter=False)
+        check(
+            not any(
+                i["issue"] in ("missing_created_at", "missing_updated_at", "non_canonical_doc_type")
+                for i in aul["frontmatter_issues"]
+            ),
+            "strict_frontmatter=False silences timestamp warnings",
+            str(aul["frontmatter_issues"]),
+        )
+
+        # break log.md to test log audit warnings
+        log_path = aud / "log.md"
+        log_before = log_path.read_text(encoding="utf-8")
+        log_path.write_text(
+            "---\ntitle: Broken log\n---\n\n- flat entry without date heading\n" + log_before,
+            encoding="utf-8",
+        )
+        aulog = await T.ok("okf_audit", bundle="audit")
+        logissues = {i["issue"] for i in aulog["frontmatter_issues"] if i["path"] == "log.md"}
+        check("log_has_frontmatter" in logissues, "audit flags log frontmatter", str(logissues))
+        check(
+            "log_entries_outside_date_heading" in logissues,
+            "audit flags log entries outside date heading",
+            str(logissues),
+        )
+        log_path.write_text(log_before, encoding="utf-8")
+
+        # ---------------- log tool
+        lg = await T.ok("okf_log", bundle="alpha", limit=5)
+        stamps = [e.split(" ", 2)[1] for e in lg["entries"] if e.startswith("- 20")]
+        check(
+            lg["count"] <= 5
+            and len(lg["entries"]) == lg["count"]
+            and stamps == sorted(stamps, reverse=True),
+            "okf_log returns newest-first entries with limit",
+            str(lg)[:200],
+        )
+        lg1 = await T.ok("okf_log", bundle="alpha", limit=1)
+        check(lg1["count"] == 1, "okf_log limit=1")
+
+        # structured items + seq + filters + paging
+        lg2 = await T.ok("okf_log", bundle="alpha", limit=2)
+        check(
+            len(lg2["items"]) == lg2["count"] == 2
+            and all("seq" in it and "raw" in it and "action" in it for it in lg2["items"])
+            and lg2["entries"] == [it["raw"] for it in lg2["items"]],
+            "okf_log returns structured items alongside entries",
+            str(lg2)[:200],
+        )
+        if lg2["has_more"]:
+            lg2b = await T.ok("okf_log", bundle="alpha", limit=2, offset=lg2["next_offset"])
+            check(
+                lg2b["offset"] == 2
+                and {it["seq"] for it in lg2b["items"]}.isdisjoint(
+                    {it["seq"] for it in lg2["items"]}
+                ),
+                "okf_log offset paging returns a disjoint page",
+                str(lg2b)[:200],
+            )
+        lgw = await T.ok("okf_log", bundle="alpha", limit=50, action="WRITE")
+        check(
+            lgw["count"] > 0 and all(it["action"] == "WRITE" for it in lgw["items"]),
+            "okf_log action filter",
+            str(lgw)[:200],
+        )
+        newest_seq = max(it["seq"] for it in lgw["items"])
+        lgc = await T.ok("okf_log", bundle="alpha", limit=50, since_seq=newest_seq - 1)
+        check(
+            lgc["count"] >= 1 and all(it["seq"] > newest_seq - 1 for it in lgc["items"]),
+            "okf_log since_seq cursor filter",
+            str(lgc)[:200],
+        )
+
+        # ---------------- guest ACL
+        bg = await G.ok("okf_bundles")
+        check(
+            bg["agent"] == "guest"
+            and {x["name"]: x["access"] for x in bg["bundles"]} == {"shared": "ro"},
+            "guest bundles map",
+            str(bg),
+        )
+        await T.ok("okf_write", title="Shared public", content="Public.\n", bundle="shared", slug="shared-public")
+        rg2 = await G.ok("okf_read", bundle="shared", path="shared-public.md")
+        check(rg2["frontmatter"]["title"] == "Shared public", "guest reads shared")
+        for tool, kwargs in [
+            ("okf_write", dict(title="No", content="x", bundle="shared", slug="guest-write")),
+            ("okf_update", dict(bundle="shared", path="shared-public.md", content="hack")),
+            ("okf_delete", dict(bundle="shared", path="shared-public.md")),
+            ("okf_move", dict(bundle="shared", from_path="shared-public.md", to_path="x.md")),
+            ("okf_reindex", dict(bundle="shared", dry_run=True)),
+        ]:
+            e = await G.err(tool, **kwargs)
+            check(e.get("code") == "access_denied", f"guest denied: {tool}", str(e))
+        e = await G.err("okf_read", bundle="alpha", path="first-doc.md")
+        check(e.get("code") == "not_found", "guest cannot read alpha", str(e))
+        e = await G.err("okf_read_many", bundle="alpha", paths=["first-doc.md"])
+        check(e.get("code") == "not_found", "guest cannot read_many alpha", str(e))
+        eg = await G.ok("okf_read_many", bundle="shared", paths=["shared-public.md", "absent.md"])
+        check(
+            eg["count"] == 1
+            and eg["items"][0]["path"] == "shared-public.md"
+            and [(x["path"], x["code"]) for x in eg["errors"]] == [("absent.md", "not_found")],
+            "guest read_many shared returns doc + error",
+            str(eg)[:200],
+        )
+        sg = await G.ok("okf_search", query="shared", limit=50)
+        check(
+            all(r["bundle"] == "shared" for r in sg["results"]),
+            "guest search limited to shared",
+        )
+
+        # ---------------- misc error/edge cases
+        # unknown tool / invalid params
+        try:
+            res = await T.session.call_tool("okf_nope", {})
+            check(bool(res.is_error), "unknown tool returns error")
+        except Exception:
+            check(True, "unknown tool returns error (protocol exception)")
+        try:
+            res = await T.session.call_tool("okf_write", {"content": "x"})
+            check(bool(res.is_error), "missing required arg returns error")
+        except Exception:
+            check(True, "missing required arg returns error (protocol exception)")
+
+        # browse nonexistent scope
+        e = await T.call("okf_browse", bundle="alpha", scope="no-such-scope")
+        check(
+            e[0] and e[1].get("error", {}).get("code") == "not_found",
+            "browse unknown scope -> not_found",
+            str(e[1]),
+        )
+
+        # symbol-only title
+        try:
+            wsym = await T.call("okf_write", title="!!!", content="x", bundle="alpha")
+            check(
+                wsym[0] is False and str(wsym[1].get("path", "")).endswith(".md"),
+                "symbol-only title handled",
+                str(wsym)[:200],
+            )
+        except Exception as exc:
+            check(False, "symbol-only title handled", str(exc))
+
+        # ---------------- bulk import + revert
+        src = str(root / "import-src")
+        plan_imp = await T.ok(
+            "okf_import",
+            source_dir=src,
+            bundle="alpha",
+            scope="imported",
+            import_id="smoke-import",
+        )
+        check(
+            plan_imp["dry_run"] is True
+            and sorted(e["path"] for e in plan_imp["would_create"])
+            == ["imported/Imported One.md", "imported/nested/Imported Two.md"],
+            "import dry-run plans nested files",
+            str(plan_imp.get("would_create")),
+        )
+        check(
+            not (aroot / "imported" / "Imported One.md").exists(),
+            "import dry-run writes nothing",
+        )
+        real_imp = await T.ok(
+            "okf_import",
+            source_dir=src,
+            bundle="alpha",
+            scope="imported",
+            dry_run=False,
+            import_id="smoke-import",
+        )
+        check(
+            len(real_imp["created"]) == 2
+            and real_imp["manifest_path"] == "_archive/imports/smoke-import.json"
+            and real_imp["content_hash"] == plan_imp["content_hash"],
+            "import real run creates files + manifest",
+            str(real_imp)[:200],
+        )
+        br_imp = await T.ok("okf_browse", bundle="alpha", scope="imported")
+        check(
+            br_imp["unindexed_documents"] == [],
+            "import refreshes auto-index",
+            str(br_imp.get("unindexed_documents")),
+        )
+        e_imp = await T.err(
+            "okf_import", source_dir=src, bundle="alpha", scope="imported"
+        )
+        check(
+            e_imp.get("code") == "conflict"
+            and e_imp.get("details", {}).get("rejected") is True
+            and sorted(c["path"] for c in e_imp.get("details", {}).get("conflicts", []))
+            == ["imported/Imported One.md", "imported/nested/Imported Two.md"],
+            "import conflict rejects whole batch in dry-run",
+            str(e_imp),
+        )
+        rev_plan = await T.ok("okf_import_revert", import_id="smoke-import", bundle="alpha")
+        check(
+            rev_plan["dry_run"] is True and len(rev_plan["would_archive"]) == 2,
+            "import revert dry-run plans both files",
+            str(rev_plan),
+        )
+        rev = await T.ok(
+            "okf_import_revert",
+            import_id="smoke-import",
+            bundle="alpha",
+            dry_run=False,
+        )
+        check(
+            len(rev["archived"]) == 2
+            and not (aroot / "imported" / "Imported One.md").exists()
+            and (aroot / "_archive" / "imported" / "Imported One.md").is_file(),
+            "import revert archives created files",
+            str(rev),
+        )
+
+        # final audit on the main bundle stays clean
+        au_final = await T.ok("okf_audit", bundle="alpha")
+        check(
+            au_final["broken_links"] == [],
+            "final alpha audit has no broken links",
+            str(au_final["broken_links"]),
+        )
+
+
+# ---------------------------------------------------------------- server wiring
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+CONFIG_TEMPLATE = """\
+server:
+  host: "127.0.0.1"
+  port: {port}
+  max_file_bytes: 20000
+  import_roots:
+    - "./import-src"
+
+bundles:
+  alpha:
+    path: "./alpha"
+    description: "E2E alpha bundle (rw test)"
+  bravo:
+    path: "./bravo"
+    description: "E2E bravo bundle (ro + rw test)"
+  shared:
+    path: "./shared"
+    description: "E2E shared bundle"
+  manual:
+    path: "./manual"
+    description: "Manual-index test bundle"
+  audit:
+    path: "./audit"
+    description: "Audit test bundle"
+
+agents:
+  alpha:
+    token: "${{E2E_TOKEN_ALPHA}}"
+    default_bundle: "alpha"
+    bundles:
+      alpha: "rw"
+      bravo: "ro"
+      shared: "rw"
+      manual: "rw"
+      audit: "rw"
+  bravo:
+    token: "${{E2E_TOKEN_BRAVO}}"
+    default_bundle: "bravo"
+    bundles:
+      bravo: "rw"
+      shared: "rw"
+  guest:
+    token: "${{E2E_TOKEN_GUEST}}"
+    default_bundle: "shared"
+    bundles:
+      shared: "ro"
+"""
+
+
+def prepare_workspace(root: Path, port: int) -> Path:
+    for name in BUNDLE_NAMES:
+        (root / name).mkdir(parents=True, exist_ok=True)
+    import_src = root / "import-src"
+    (import_src / "nested").mkdir(parents=True, exist_ok=True)
+    (import_src / "Imported One.md").write_text(
+        "# Imported One\n\nBulk imported body.\n", encoding="utf-8"
+    )
+    (import_src / "nested" / "Imported Two.md").write_text(
+        "# Imported Two\n\nNested imported body.\n", encoding="utf-8"
+    )
+    cfg_path = root / "config.yaml"
+    cfg_path.write_text(CONFIG_TEMPLATE.format(port=port), encoding="utf-8")
+    return cfg_path
+
+
+def wait_for_health(port: int, proc: subprocess.Popen, timeout: float = 30.0) -> None:
+    url = f"http://127.0.0.1:{port}/health"
+    deadline = time.monotonic() + timeout
+    last_err: object = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server process exited early with code {proc.returncode}")
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if payload.get("status") == "online":
+                        return
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            last_err = exc
+        time.sleep(0.2)
+    raise RuntimeError(f"server did not become healthy within {timeout}s (last error: {last_err})")
+
+
+def start_server(cfg_path: Path, port: int, log_path: Path):
+    env = os.environ.copy()
+    env["OKF_CONFIG_PATH"] = str(cfg_path)
+    env["PYTHONUNBUFFERED"] = "1"
+    for name, var in TOKEN_ENV_VARS.items():
+        env[var] = TOKENS[name]
+    log_fh = log_path.open("wb")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "server:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    return proc, log_fh
+
+
+def stop_server(proc: subprocess.Popen | None, log_fh) -> None:
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    if log_fh is not None:
+        log_fh.close()
+
+
+def print_log_tail(log_path: Path, lines: int = 40) -> None:
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    tail = "\n".join(text.splitlines()[-lines:])
+    if tail:
+        print("\n--- server log (tail) ---")
+        print(tail)
+
+
+def run_suite(keep_temp: bool = False, verbose: bool = False) -> int:
+    global URL, HEALTH, BUNDLE_ROOT
+
+    temp_root = Path(tempfile.mkdtemp(prefix="okf-e2e-"))
+    port = free_port()
+    log_path = temp_root / "server.log"
+    cfg_path = prepare_workspace(temp_root, port)
+
+    base = f"http://127.0.0.1:{port}"
+    URL = base + "/mcp"
+    HEALTH = base + "/health"
+    BUNDLE_ROOT = temp_root
+
+    proc: subprocess.Popen | None = None
+    log_fh = None
+    exit_code = 1
+    try:
+        proc, log_fh = start_server(cfg_path, port, log_path)
+        wait_for_health(port, proc)
+        asyncio.run(_run_checks())
+        ok = sum(1 for r in RESULTS if r[0])
+        fail = len(RESULTS) - ok
+        print(f"\n==== TOTAL: {len(RESULTS)} checks, {ok} passed, {fail} failed ====")
+        if fail:
+            print("FAILURES:")
+            for good, name, detail in RESULTS:
+                if not good:
+                    print(" -", name, "|", detail[:300])
+            print_log_tail(log_path)
+        exit_code = 0 if fail == 0 else 1
+    except Exception as exc:
+        print(f"\nE2E HARNESS ERROR: {type(exc).__name__}: {exc}")
+        if proc is not None and proc.poll() is not None:
+            print(f"server process exit code: {proc.returncode}")
+        print_log_tail(log_path)
+        exit_code = 1
+    finally:
+        stop_server(proc, log_fh)
+        if keep_temp:
+            print(f"temp dir kept: {temp_root}")
+        else:
+            shutil.rmtree(temp_root, ignore_errors=True)
+    return exit_code
+
+
+async def _run_checks() -> None:
+    await http_checks()
+    try:
+        await battery()
+    except CheckFailure as exc:
+        check(False, "unexpected tool call failure", str(exc))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Protocol-level E2E smoke test for the OKF MCP server.")
+    parser.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="keep the temporary workspace and server log for debugging",
+    )
+    args = parser.parse_args()
+    return run_suite(keep_temp=args.keep_temp)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

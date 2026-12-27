@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import posixpath
 import re
 import tempfile
 import threading
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +25,28 @@ AUTO_START = "<!-- okf:auto-index:start -->"
 AUTO_END = "<!-- okf:auto-index:end -->"
 RELATED_HEADING = "## Related"
 RESERVED_FILENAMES = frozenset({"index.md", "log.md"})
+# Reserved names in the OKF layout: reserved files plus the archive directory.
+# Single source of truth reused by write/update/move/delete/restore/reindex/import.
+RESERVED_NAMES = RESERVED_FILENAMES | frozenset({ARCHIVE_DIR})
+
+# Frontmatter keys owned by the server. They are never accepted from tool input
+# or from an imported source document; the server sets or clears them itself:
+#   * archive lifecycle markers: status, archived_at, archived_reason, replaced_by
+#   * provenance/batch markers: generated, import_id
+#   * timestamps: created_at, updated_at
+ARCHIVE_MARKER_FIELDS = ("status", "archived_at", "archived_reason", "replaced_by")
+SERVER_OWNED_FRONTMATTER_KEYS = frozenset(ARCHIVE_MARKER_FIELDS) | frozenset(
+    {"generated", "created_at", "updated_at", "import_id"}
+)
+# Imported Markdown trees are untrusted input: keys that look like identity,
+# ACL, or lifecycle metadata are dropped so they cannot be injected into a
+# bundle. Ordinary user metadata (tags, aliases, custom keys) is preserved.
+_IMPORT_BLOCKED_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:acl|acls|access|agent|agents|auth|by|group|groups|id|identity|"
+    r"owner|owners|permission|permissions|principal|principals|role|roles|secret|"
+    r"stale_after|status|superseded_by|token|user|users|verified)(?:$|[_-])"
+)
+IMPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 WINDOWS_RESERVED_STEMS = frozenset(
     {
         "con",
@@ -47,6 +71,10 @@ RECOMMENDED_TYPES = (
 # implementation; fuzzy (inflection / typo) hits use clearly lower weights and
 # always rank below documents that matched every token exactly.
 SEARCH_LIMIT_MAX = 50
+# Batch-read guards (okf_read_many / okf_browse(include_body=true)): hard caps
+# applied instead of failing the whole call; overflow sets ``truncated: true``.
+READ_MANY_MAX_PATHS = 50
+READ_MANY_MAX_BYTES = 1024 * 1024  # 1 MiB of JSON-serialized item/entry payload
 EXACT_FIELD_WEIGHTS = {"title": 8, "tags": 6, "desc": 4, "rel": 3, "body": 2}
 FUZZY_FIELD_WEIGHTS = {"title": 4, "tags": 3, "desc": 2, "rel": 1, "body": 1}
 FUZZY_PREFIX_LEN = 6  # shared word prefix used as a lightweight stem
@@ -63,6 +91,14 @@ _MD_LINK_RE = re.compile(
 _DEST_SPLIT_RE = re.compile(r'^\s*(<[^>]+>|[^\s]+)(.*)$')
 _FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})")
 _LOG_DATE_HEADING_RE = re.compile(r"(?m)^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$")
+_LOG_TS_PREFIX_RE = re.compile(
+    r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)[ \t]+"
+)
+_LOG_AGENT_ACTION_RE = re.compile(r"^\[([^\]]+)\][ \t]+([A-Za-z]+)(?:[ \t]+(.*))?$")
+_LOG_SEQ_SUFFIX_RE = re.compile(r"[ \t]+\[seq=(\d+)\][ \t]*$")
+_LOG_FILTER_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
 
 
 class OKFError(Exception):
@@ -87,21 +123,34 @@ class OKFStaleVersionError(OKFConflictError):
     """
 
 
+class OKFImportConflictError(OKFConflictError):
+    """Whole-batch import rejection when any destination path conflicts.
+
+    ``details`` carries the planned response (``would_create`` / ``would_skip``
+    / ``conflicts``) so callers see the same shape as a dry run.  Nothing is
+    written when this error is raised.
+    """
+
+    def __init__(self, message: str, *, details: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.details = details or {}
+
+
 class OKFSecurityError(OKFError):
     """Raised on path traversal, symlink escape, or reserved-path misuse."""
 
 
 _BUNDLE_LOCKS_GUARD = threading.Lock()
-_BUNDLE_LOCKS: Dict[str, threading.Lock] = {}
+_BUNDLE_LOCKS: Dict[str, Any] = {}
 
 
-def get_bundle_lock(bundle: BundleConfig) -> threading.Lock:
-    """Return a re-usable lock keyed by normalized resolved directory path."""
+def get_bundle_lock(bundle: BundleConfig) -> Any:
+    """Return a re-usable re-entrant lock keyed by normalized resolved directory path."""
     key = bundle.normalized_root
     with _BUNDLE_LOCKS_GUARD:
         lock = _BUNDLE_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _BUNDLE_LOCKS[key] = lock
         return lock
 
@@ -131,6 +180,20 @@ def document_etag(raw_text: str) -> str:
     return f"sha256:{digest}"
 
 
+def _json_payload_bytes(payload: Any) -> int:
+    """UTF-8 size of a JSON-serialized payload (batch-read byte budget accounting)."""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _read_error_code(exc: OKFError) -> str:
+    """Machine-readable code for a per-path read failure (same codes as okf_read)."""
+    if isinstance(exc, OKFSecurityError):
+        return "access_denied"
+    if isinstance(exc, OKFNotFoundError):
+        return "not_found"
+    return "validation"
+
+
 def _version_updated_at(frontmatter: Dict[str, Any], abs_path: Path) -> str:
     """Effective version timestamp: frontmatter updated_at → created_at → mtime."""
     ts = str(frontmatter.get("updated_at") or frontmatter.get("created_at") or "").strip()
@@ -153,6 +216,189 @@ def _parse_iso_dt(value: Any) -> Optional[datetime]:
         except ValueError:
             return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _parse_log_bound(value: Any, *, end_of_day: bool, name: str) -> datetime:
+    """Parse a ``since`` / ``until`` log filter value to an aware UTC datetime."""
+    text = value.strip() if isinstance(value, str) else ""
+    error = OKFError(f"Invalid '{name}' timestamp: {value!r} (expected ISO-8601 date or datetime).")
+    if not text or not _LOG_FILTER_TS_RE.match(text):
+        raise error
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise error from None
+        if end_of_day:
+            dt = dt + timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)
+        return dt
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise error from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _log_ts_sort_key(ts: Optional[str]) -> datetime:
+    parsed = _parse_iso_dt(ts)
+    return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _split_log_reason(text: str) -> Tuple[str, Optional[str]]:
+    """Split ``"<detail> — <reason>"`` into its two parts."""
+    if " — " in text:
+        main, reason = text.split(" — ", 1)
+        reason = reason.strip()
+        return main.strip(), (reason or None)
+    return text.strip(), None
+
+
+def _fill_log_summary_fields(record: Dict[str, Any], summary: str) -> None:
+    """Populate path/from_path/to_path/reason on a structured log record."""
+    text = (summary or "").strip()
+    action = record.get("action") or ""
+    if action in ("MOVE", "RESTORE"):
+        if " -> " in text:
+            src, dst = text.split(" -> ", 1)
+            record["from_path"] = src.strip() or None
+            record["to_path"] = dst.strip() or None
+            record["path"] = record["to_path"]
+        else:
+            record["path"] = text or None
+    elif action in ("ARCHIVE", "DELETE"):
+        main, reason = _split_log_reason(text)
+        record["reason"] = reason
+        if action == "ARCHIVE" and " -> " in main:
+            src, dst = main.split(" -> ", 1)
+            record["path"] = src.strip() or None
+            record["to_path"] = dst.strip() or None
+        else:
+            record["path"] = main or None
+    elif action in ("WRITE", "OVERWRITE"):
+        record["path"] = text.split(" — ", 1)[0].strip() or None
+    elif action == "UPDATE":
+        match = re.match(r"^(?P<path>.*?)[ \t]+\((?:replace|append)\)$", text)
+        record["path"] = ((match.group("path") if match else text).strip()) or None
+    else:
+        record["reason"] = text or None
+
+
+def _assign_log_seqs(records: List[Dict[str, Any]]) -> None:
+    """Assign ``seq`` to legacy lines (no ``[seq=N]``) without clobbering explicit ones."""
+    used = {int(r["seq"]) for r in records if r.get("seq") is not None}
+    legacy = [r for r in records if r.get("seq") is None]
+    legacy.sort(key=lambda r: (_log_ts_sort_key(r.get("ts")), r["_order"]))
+    candidate = 1
+    for record in legacy:
+        while candidate in used:
+            candidate += 1
+        record["seq"] = candidate
+        used.add(candidate)
+        candidate += 1
+
+
+def _parse_log_records(raw_text: str) -> List[Dict[str, Any]]:
+    """Parse ``log.md`` into structured records (newest-last file order preserved).
+
+    Every bullet entry becomes ``{seq, ts, agent, action, path, from_path, to_path,
+    reason, raw}`` plus internal ``_order``. Missing structured fields are ``None``;
+    ``ts`` falls back to the surrounding ``## YYYY-MM-DD`` heading date. Explicit
+    ``[seq=N]`` suffixes written by ``_append_log`` are kept, legacy entries get
+    sequential numbers derived from their chronological position.
+    """
+    body, _ = _strip_frontmatter(raw_text)
+    records: List[Dict[str, Any]] = []
+    current_date = ""
+    order = 0
+    for line in body.splitlines():
+        stripped = line.strip()
+        date_heading = re.match(r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped)
+        if date_heading:
+            current_date = date_heading.group(1)
+            continue
+        if re.match(r"^#{1,2}[ \t]", stripped):
+            current_date = ""
+            continue
+        if not stripped.startswith(("- ", "* ", "+ ")):
+            continue
+        order += 1
+        seq: Optional[int] = None
+        parse_src = stripped
+        m_seq = _LOG_SEQ_SUFFIX_RE.search(stripped)
+        if m_seq:
+            seq = int(m_seq.group(1))
+            parse_src = stripped[: m_seq.start()].rstrip()
+        record: Dict[str, Any] = {
+            "seq": seq,
+            "ts": None,
+            "agent": None,
+            "action": None,
+            "path": None,
+            "from_path": None,
+            "to_path": None,
+            "reason": None,
+            "raw": stripped,
+            "_order": order,
+        }
+        m_ts = _LOG_TS_PREFIX_RE.match(parse_src)
+        if m_ts:
+            record["ts"] = m_ts.group(1)
+            rest = parse_src[m_ts.end():]
+            m_aa = _LOG_AGENT_ACTION_RE.match(rest)
+            if m_aa:
+                record["agent"] = m_aa.group(1).strip() or None
+                record["action"] = m_aa.group(2).upper()
+                _fill_log_summary_fields(record, m_aa.group(3) or "")
+        if record["ts"] is None and current_date:
+            record["ts"] = current_date
+        records.append(record)
+    _assign_log_seqs(records)
+    return records
+
+
+def _next_log_seq(raw_text: str) -> int:
+    """Next per-bundle monotonic ``seq`` derived from the existing log text."""
+    records = _parse_log_records(raw_text)
+    return max((int(r["seq"]) for r in records), default=0) + 1
+
+
+def _public_log_item(record: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "seq": record["seq"],
+        "ts": record["ts"],
+        "agent": record["agent"],
+        "action": record["action"],
+        "path": record["path"],
+        "from_path": record["from_path"],
+        "to_path": record["to_path"],
+        "reason": record["reason"],
+        "raw": record["raw"],
+    }
+
+
+def _log_path_matches(record: Dict[str, Any], prefix: str) -> bool:
+    """True when any path side of the record (path/from_path/to_path) matches ``prefix``."""
+    norm = prefix.strip().replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm:
+        return True
+    low = norm.lower()
+    base = low.rstrip("/")
+    for field in ("path", "from_path", "to_path"):
+        candidate = record.get(field)
+        if not candidate:
+            continue
+        cand = str(candidate).lower()
+        if cand.startswith("./"):
+            cand = cand[2:]
+        if cand == low or cand == base or cand.startswith(base + "/"):
+            return True
+    return False
 
 
 def slugify(text: str, max_len: int = 80) -> str:
@@ -222,15 +468,51 @@ def normalize_rel_path(rel_path: str, *, allow_empty: bool = False, expect_md: b
 
 def _is_archived_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").strip("/")
-    return norm == ARCHIVE_DIR or norm.startswith(f"{ARCHIVE_DIR}/")
+    return norm.split("/", 1)[0] == ARCHIVE_DIR
 
 
 def _is_reserved_doc_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").strip("/").lower()
-    if norm == ARCHIVE_DIR or norm.startswith(f"{ARCHIVE_DIR}/"):
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if parts[0] in RESERVED_NAMES:
         return True
     name = posixpath.basename(norm)
-    return name in RESERVED_FILENAMES
+    return name in RESERVED_NAMES
+
+
+def _sanitize_import_frontmatter(
+    frontmatter: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Return (clean frontmatter, stripped keys) for an imported document.
+
+    Drops the shared server-owned keys (``SERVER_OWNED_FRONTMATTER_KEYS``) and
+    identity/ACL/lifecycle-looking keys (``_IMPORT_BLOCKED_KEY_RE``); ordinary
+    user metadata such as ``tags``, ``aliases`` or custom keys is preserved.
+    """
+    clean: Dict[str, Any] = {}
+    stripped: List[str] = []
+    for raw_key, value in (frontmatter or {}).items():
+        key = str(raw_key)
+        if key in SERVER_OWNED_FRONTMATTER_KEYS or _IMPORT_BLOCKED_KEY_RE.search(key.lower()):
+            stripped.append(key)
+            continue
+        clean[key] = value
+    return clean, sorted(stripped)
+
+
+def _server_owned_frontmatter(**fields: Any) -> Dict[str, Any]:
+    """Build server-owned frontmatter fields, validating against the shared list.
+
+    write/update/move/delete/restore/import stamp server-owned keys through this
+    helper or strip them with ``_sanitize_import_frontmatter``; the key list
+    lives only in ``SERVER_OWNED_FRONTMATTER_KEYS``.
+    """
+    unknown = set(fields) - SERVER_OWNED_FRONTMATTER_KEYS
+    if unknown:
+        raise ValueError(f"Unexpected server-owned frontmatter keys: {sorted(unknown)}")
+    return fields
 
 
 def _assert_inside_root(root: Path, candidate: Path) -> Path:
@@ -691,68 +973,79 @@ class OKFStore:
 
         ``log.md`` carries no frontmatter; entries sit under ``## YYYY-MM-DD``
         headings with newest dates first.  Legacy files are appended to in place.
+        Every new line ends with ``[seq=N]``: a per-bundle monotonically increasing
+        counter derived from the existing log under the bundle lock, so it survives
+        restarts and gives clients a stable incremental cursor (``since_seq``).
         Bulk operations (import) use this to rewrite ``log.md`` once per run.
         """
         if not summaries:
             return
-        log_path = self._safe_abs("log.md")
-        ts = _utc_now_iso()
-        today = ts[:10]
-        entry = "\n".join(
-            f"- {ts} [{agent_name}] {action} {summary}".rstrip() for summary in summaries
-        )
-        if not log_path.is_file():
-            _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
-            return
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            log_path = self._safe_abs("log.md")
+            ts = _utc_now_iso()
+            today = ts[:10]
+            if not log_path.is_file():
+                entry = "\n".join(
+                    f"- {ts} [{agent_name}] {action} {summary}".rstrip() + f" [seq={i + 1}]"
+                    for i, summary in enumerate(summaries)
+                )
+                _atomic_write_text(log_path, f"# Change Log\n\n## {today}\n\n{entry}\n")
+                return
 
-        existing = self._read_text_limited(log_path)
-        headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
-        today_heading = next((m for m in headings if m.group(1) == today), None)
-        if today_heading is not None:
-            tail = existing[today_heading.end():]
-            next_heading = re.search(r"(?m)^#{1,2}[ \t]", tail)
-            if next_heading is None:
-                section_body, rest = tail, ""
+            existing = self._read_text_limited(log_path)
+            seq = _next_log_seq(existing)
+            entry = "\n".join(
+                f"- {ts} [{agent_name}] {action} {summary}".rstrip() + f" [seq={seq + i}]"
+                for i, summary in enumerate(summaries)
+            )
+            headings = list(_LOG_DATE_HEADING_RE.finditer(existing))
+            today_heading = next((m for m in headings if m.group(1) == today), None)
+            if today_heading is not None:
+                tail = existing[today_heading.end():]
+                next_heading = re.search(r"(?m)^#{1,2}[ \t]", tail)
+                if next_heading is None:
+                    section_body, rest = tail, ""
+                else:
+                    section_body = tail[:next_heading.start()]
+                    rest = tail[next_heading.start():]
+                body = section_body.strip("\n")
+                section = f"## {today}\n\n"
+                if body:
+                    section += body + "\n"
+                section += entry + "\n"
+                updated = existing[:today_heading.start()] + section
+                if rest:
+                    updated += "\n" + rest
+                _atomic_write_text(log_path, updated)
+                return
+
+            # New date heading: keep dates descending (newest first). Without any
+            # existing date heading, insert right below the H1 title.
+            if headings:
+                older = [m for m in headings if m.group(1) < today]
+                if older:
+                    before = existing[:older[0].start()].rstrip("\n") + "\n\n"
+                    after = existing[older[0].start():]
+                else:
+                    before = existing.rstrip("\n") + "\n\n"
+                    after = ""
             else:
-                section_body = tail[:next_heading.start()]
-                rest = tail[next_heading.start():]
-            body = section_body.strip("\n")
-            section = f"## {today}\n\n"
-            if body:
-                section += body + "\n"
-            section += entry + "\n"
-            updated = existing[:today_heading.start()] + section
-            if rest:
-                updated += "\n" + rest
+                pos = 0
+                fm = _FRONTMATTER_RE.match(existing)
+                if fm:
+                    pos = fm.end()
+                h1 = re.search(r"(?m)^#[ \t]+[^\n]*(?:\n|$)", existing[pos:])
+                if h1:
+                    pos += h1.end()
+                before = existing[:pos].rstrip("\n")
+                if before:
+                    before += "\n\n"
+                after = existing[pos:].lstrip("\n")
+            updated = before + f"## {today}\n\n{entry}\n"
+            if after:
+                updated += "\n" + after
             _atomic_write_text(log_path, updated)
-            return
-
-        # New date heading: keep dates descending (newest first). Without any
-        # existing date heading, insert right below the H1 title.
-        if headings:
-            older = [m for m in headings if m.group(1) < today]
-            if older:
-                before = existing[:older[0].start()].rstrip("\n") + "\n\n"
-                after = existing[older[0].start():]
-            else:
-                before = existing.rstrip("\n") + "\n\n"
-                after = ""
-        else:
-            pos = 0
-            fm = _FRONTMATTER_RE.match(existing)
-            if fm:
-                pos = fm.end()
-            h1 = re.search(r"(?m)^#[ \t]+[^\n]*(?:\n|$)", existing[pos:])
-            if h1:
-                pos += h1.end()
-            before = existing[:pos].rstrip("\n")
-            if before:
-                before += "\n\n"
-            after = existing[pos:].lstrip("\n")
-        updated = before + f"## {today}\n\n{entry}\n"
-        if after:
-            updated += "\n" + after
-        _atomic_write_text(log_path, updated)
 
     def _render_dir_index_block(self, scope_rel: str) -> str:
         """Render the auto-managed index block for a given scope ('' = bundle root)."""
@@ -947,14 +1240,31 @@ class OKFStore:
 
     # --- Public Read Operations ---
 
-    def browse(self, scope: str = "") -> Dict[str, Any]:
+    def browse(
+        self,
+        scope: str = "",
+        *,
+        include_body: bool = False,
+        max_bytes: int = READ_MANY_MAX_BYTES,
+    ) -> Dict[str, Any]:
+        """Read a scope's index.md and list its folders and documents.
+
+        With ``include_body=True`` every ``documents`` entry also carries
+        ``body`` (the Markdown body) and ``etag`` (the document's version
+        handle), so one call yields the full working set. The total size of the
+        serialized entries is capped at ``max_bytes`` (clamped to
+        1..READ_MANY_MAX_BYTES, default 1 MiB); entries whose body did not fit
+        keep their metadata but carry ``body: null``, and the response gains a
+        top-level ``truncated: true``. With ``include_body=False`` (default)
+        the response is identical to previous releases.
+        """
         norm_scope = normalize_rel_path(scope, allow_empty=True)
         if _is_archived_path(norm_scope):
             raise OKFSecurityError("Use okf_search(include_archived=True) to inspect _archive.")
         target_dir = self.root if not norm_scope else self._safe_abs(norm_scope)
         if not target_dir.is_dir():
             if not norm_scope:
-                return {
+                missing: Dict[str, Any] = {
                     "bundle": self.bundle.name,
                     "scope": "",
                     "exists": False,
@@ -963,14 +1273,21 @@ class OKFStore:
                     "documents": [],
                     "unindexed_documents": [],
                 }
+                if include_body:
+                    missing["truncated"] = False
+                return missing
             raise OKFNotFoundError(f"Scope '{norm_scope}' not found in bundle '{self.bundle.name}'.")
+
+        budget = max(1, min(int(max_bytes), READ_MANY_MAX_BYTES))
+        used_bytes = 0
+        truncated = False
 
         idx_path = target_dir / "index.md"
         index_text = self._read_text_limited(idx_path) if idx_path.is_file() else None
         idx_rel = "index.md" if not norm_scope else f"{norm_scope}/index.md"
 
         folders: List[str] = []
-        documents: List[Dict[str, str]] = []
+        documents: List[Dict[str, Any]] = []
         for entry in sorted(target_dir.iterdir(), key=lambda p: p.name.lower()):
             if entry.name.startswith(".") or entry.name == ARCHIVE_DIR:
                 continue
@@ -982,14 +1299,35 @@ class OKFStore:
                 folders.append(entry.name)
             elif entry.is_file() and entry.name.lower().endswith(".md") and entry.name.lower() not in RESERVED_FILENAMES:
                 rel = entry.relative_to(self.root).as_posix()
+                raw: Optional[str] = None
                 try:
-                    parsed = parse_document(self._read_text_limited(entry))
+                    raw = self._read_text_limited(entry)
+                    parsed = parse_document(raw)
                     title = _extract_title(parsed.frontmatter, parsed.body, rel)
                     doc_type = str(parsed.frontmatter.get("type", "note"))
                     desc = str(parsed.frontmatter.get("description", ""))
                 except OKFError:
                     title, doc_type, desc = entry.stem, "note", ""
-                documents.append({"path": rel, "type": doc_type, "title": title, "description": desc})
+                doc: Dict[str, Any] = {
+                    "path": rel,
+                    "type": doc_type,
+                    "title": title,
+                    "description": desc,
+                }
+                if include_body:
+                    doc["etag"] = document_etag(raw) if raw is not None else None
+                    if raw is not None:
+                        candidate = dict(doc, body=parsed.body)
+                        size = _json_payload_bytes(candidate)
+                        if used_bytes + size <= budget:
+                            used_bytes += size
+                            doc["body"] = parsed.body
+                        else:
+                            doc["body"] = None
+                            truncated = True
+                    else:
+                        doc["body"] = None
+                documents.append(doc)
 
         indexed: set[str] = set()
         if index_text is not None:
@@ -1001,7 +1339,7 @@ class OKFStore:
             doc["path"] for doc in documents if doc["path"].lower() not in indexed
         ]
 
-        return {
+        result: Dict[str, Any] = {
             "bundle": self.bundle.name,
             "scope": norm_scope,
             "exists": True,
@@ -1011,6 +1349,9 @@ class OKFStore:
             "documents": documents,
             "unindexed_documents": unindexed_documents,
         }
+        if include_body:
+            result["truncated"] = truncated
+        return result
 
     def _document_version(self, abs_path: Path, raw_text: str) -> Dict[str, str]:
         """Current version handle of a stored document (``etag`` + ``updated_at``)."""
@@ -1086,6 +1427,93 @@ class OKFStore:
             "links": links,
             "etag": document_etag(raw),
             "updated_at": _version_updated_at(parsed.frontmatter, abs_path),
+        }
+
+    def read_many(
+        self,
+        paths: Sequence[str],
+        *,
+        max_paths: int = READ_MANY_MAX_PATHS,
+        max_bytes: int = READ_MANY_MAX_BYTES,
+    ) -> Dict[str, Any]:
+        """Batch-read several documents in one call (read-only, no side effects).
+
+        Items appear in request order and have exactly the same shape as a
+        single ``read()`` result (``bundle``, ``path``, ``title``,
+        ``frontmatter``, ``frontmatter_error``, ``body``, ``links``, ``etag``,
+        ``updated_at``). Every path goes through the same checks as ``read()``
+        (normalization, traversal / bundle escape, reserved names, ``_archive/``
+        visibility, file size limit).
+
+        A missing, denied or unreadable path never fails the whole call: it
+        produces an ``errors`` entry ``{path, code, message}`` with code
+        ``not_found``, ``access_denied`` or ``validation``. Duplicate paths are
+        read once (first occurrence wins). Guards: at most ``max_paths``
+        (default and hard cap 50) paths are processed — extras are reported as
+        errors with code ``limit_exceeded`` — and at most ``max_bytes``
+        (default and hard cap 1 MiB) of JSON-serialized items are returned; an
+        item that does not fit is skipped with error code ``truncated``. Any cap
+        hit sets ``truncated: true``.
+        """
+        limit_paths = max(1, min(int(max_paths), READ_MANY_MAX_PATHS))
+        budget = max(1, min(int(max_bytes), READ_MANY_MAX_BYTES))
+
+        items: List[Dict[str, Any]] = []
+        errors: List[Dict[str, str]] = []
+        truncated = False
+        used_bytes = 0
+        seen: set[str] = set()
+        processed = 0
+
+        for raw_path in list(paths or []):
+            path_str = str(raw_path)
+            try:
+                dedupe_key: Optional[str] = normalize_rel_path(path_str).lower()
+            except OKFError:
+                dedupe_key = None
+            if dedupe_key is not None:
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+            if processed >= limit_paths:
+                truncated = True
+                errors.append(
+                    {
+                        "path": path_str,
+                        "code": "limit_exceeded",
+                        "message": f"Skipped: path cap of {limit_paths} exceeded (cap {READ_MANY_MAX_PATHS}).",
+                    }
+                )
+                continue
+            processed += 1
+            try:
+                item = self.read(path_str)
+            except OKFError as exc:
+                errors.append(
+                    {"path": path_str, "code": _read_error_code(exc), "message": str(exc)}
+                )
+                continue
+            size = _json_payload_bytes(item)
+            if used_bytes + size > budget:
+                truncated = True
+                errors.append(
+                    {
+                        "path": item["path"],
+                        "code": "truncated",
+                        "message": f"Not included: max_bytes cap ({budget} bytes) reached.",
+                    }
+                )
+                continue
+            used_bytes += size
+            items.append(item)
+
+        return {
+            "bundle": self.bundle.name,
+            "count": len(items),
+            "items": items,
+            "errors": errors,
+            "truncated": truncated,
+            "limits": {"max_paths": limit_paths, "max_bytes": budget},
         }
 
     def search_all(
@@ -1268,33 +1696,92 @@ class OKFStore:
 
     def read_log(self, limit: int = 20) -> List[str]:
         """Return log entries newest first, across bullet styles and date headings."""
+        return self.read_log_page(limit=limit)["entries"]
+
+    def read_log_page(
+        self,
+        limit: int = 20,
+        *,
+        offset: int = 0,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        since_seq: Optional[int] = None,
+        path_prefix: Optional[str] = None,
+        action: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read ``log.md`` as structured items with filters and offset paging.
+
+        Returns both the raw ``entries`` list (existing shape) and structured
+        ``items`` carrying ``{seq, ts, agent, action, path, from_path, to_path,
+        reason, raw}``. Entries are newest first.
+
+        ``since`` / ``until`` are inclusive ISO-8601 bounds compared against the
+        entry timestamp (falling back to its ``## YYYY-MM-DD`` heading date; a
+        date-only ``until`` covers the whole day). ``since_seq`` keeps entries
+        with ``seq > since_seq``; ``path_prefix`` matches ``path``, ``from_path``
+        or ``to_path`` (so both sides of a MOVE/RESTORE match); ``action`` is a
+        case-insensitive action name (WRITE, OVERWRITE, UPDATE, MOVE, ARCHIVE,
+        DELETE, RESTORE, REINDEX).
+
+        Paging fields: ``total`` (matched entries), ``count`` (this page),
+        ``offset``, ``limit`` (clamped 1..100), ``has_more``, ``next_offset`` and
+        ``log_truncated`` (``True`` when more matching entries exist beyond the page).
+        """
         clamped = max(1, min(int(limit), 100))
+        off = max(0, int(offset or 0))
+        since_dt = _parse_log_bound(since, end_of_day=False, name="since") if since else None
+        until_dt = _parse_log_bound(until, end_of_day=True, name="until") if until else None
+        seq_after: Optional[int] = None
+        if since_seq is not None:
+            try:
+                seq_after = int(since_seq)
+            except (TypeError, ValueError):
+                raise OKFError("Invalid 'since_seq': expected an integer.") from None
+        action_filter = action.strip().upper() if isinstance(action, str) and action.strip() else None
+        path_filter = path_prefix if isinstance(path_prefix, str) and path_prefix.strip() else None
+
+        records: List[Dict[str, Any]] = []
         log_path = self._safe_abs("log.md")
-        if not log_path.is_file():
-            return []
-        raw = self._read_text_limited(log_path)
-        body, _ = _strip_frontmatter(raw)
-        entries: List[Tuple[str, int, str]] = []
-        current_date = ""
-        seq = 0
-        for line in body.splitlines():
-            stripped = line.strip()
-            date_heading = re.match(r"^##[ \t]+(\d{4}-\d{2}-\d{2})[ \t]*$", stripped)
-            if date_heading:
-                current_date = date_heading.group(1)
+        if log_path.is_file():
+            records = _parse_log_records(self._read_text_limited(log_path))
+
+        matched: List[Dict[str, Any]] = []
+        for record in records:
+            if seq_after is not None and int(record["seq"]) <= seq_after:
                 continue
-            if re.match(r"^#{1,2}[ \t]", stripped):
-                current_date = ""
+            if action_filter is not None and (record.get("action") or "").upper() != action_filter:
                 continue
-            if stripped.startswith(("- ", "* ", "+ ")):
-                ts_match = re.match(
-                    r"^[-*+][ \t]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", stripped
-                )
-                sort_key = ts_match.group(1) if ts_match else current_date
-                seq += 1
-                entries.append((sort_key, seq, stripped))
-        entries.sort(key=lambda item: (item[0], item[1]))
-        return [entry for _k, _s, entry in reversed(entries[-clamped:])]
+            if path_filter is not None and not _log_path_matches(record, path_filter):
+                continue
+            if since_dt is not None or until_dt is not None:
+                ts_dt = _parse_iso_dt(record.get("ts"))
+                if ts_dt is None:
+                    continue
+                ts_dt = ts_dt.astimezone(timezone.utc)
+                if since_dt is not None and ts_dt < since_dt:
+                    continue
+                if until_dt is not None and ts_dt > until_dt:
+                    continue
+            matched.append(record)
+
+        matched.sort(key=lambda r: (_log_ts_sort_key(r.get("ts")), int(r["seq"])), reverse=True)
+        total = len(matched)
+        page = matched[off: off + clamped]
+        items = [_public_log_item(record) for record in page]
+        entries = [item["raw"] for item in items]
+        has_more = off + len(items) < total
+        next_offset = off + len(items) if has_more else None
+        return {
+            "items": items,
+            "entries": entries,
+            "total": total,
+            "count": len(entries),
+            "limit": clamped,
+            "offset": off,
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "log_truncated": has_more,
+        }
 
     def audit(
         self,
@@ -1623,7 +2110,7 @@ class OKFStore:
 
         file_stem = slugify(slug if slug else clean_title)
         filename = f"{file_stem}.md"
-        if filename.lower() in RESERVED_FILENAMES:
+        if filename.lower() in RESERVED_NAMES:
             filename = f"{file_stem}-note.md"
         rel_path = filename if not norm_scope else f"{norm_scope}/{filename}"
 
@@ -1656,8 +2143,7 @@ class OKFStore:
                 fm["tags"] = norm_tags
             if resource:
                 fm["resource"] = resource.strip()
-            fm["created_at"] = created_at
-            fm["updated_at"] = now
+            fm.update(_server_owned_frontmatter(created_at=created_at, updated_at=now))
 
             body = (content or "").replace("\r\n", "\n").replace("\r", "\n")
             if not body.lstrip().startswith("# "):
@@ -1762,11 +2248,12 @@ class OKFStore:
                     fm.pop("resource", None)
 
             now = _utc_now_iso()
+            server_fields: Dict[str, Any] = {"updated_at": now}
             if not str(fm.get("created_at") or "").strip():
                 # Backfilled created_at for legacy documents: prefer the file's mtime
                 # over the call time so old documents do not look freshly created.
-                fm["created_at"] = _iso_from_mtime(abs_path) or now
-            fm["updated_at"] = now
+                server_fields["created_at"] = _iso_from_mtime(abs_path) or now
+            fm.update(_server_owned_frontmatter(**server_fields))
 
             body = parsed.body.replace("\r\n", "\n").replace("\r", "\n")
             if content is not None:
@@ -1867,7 +2354,7 @@ class OKFStore:
             if not parsed.fm_error:
                 fm = dict(parsed.frontmatter)
                 moved_updated_at = _utc_now_iso()
-                fm["updated_at"] = moved_updated_at
+                fm.update(_server_owned_frontmatter(updated_at=moved_updated_at))
                 new_src_text = dump_document(fm, parsed.body)
                 moved_etag = document_etag(new_src_text)
             self._check_write_size(new_src_text)
@@ -2029,18 +2516,21 @@ class OKFStore:
                 if not parsed.fm_error:
                     fm = dict(parsed.frontmatter)
                     now = _utc_now_iso()
-                    fm["status"] = "archived"
-                    fm["archived_at"] = now
-                    fm["updated_at"] = now
+                    archive_fields: Dict[str, Any] = {
+                        "status": "archived",
+                        "archived_at": now,
+                        "updated_at": now,
+                    }
                     if reason:
-                        fm["archived_reason"] = reason.strip()
+                        archive_fields["archived_reason"] = reason.strip()
                     if redirect_rel:
-                        fm["replaced_by"] = redirect_rel
+                        archive_fields["replaced_by"] = redirect_rel
                     # Backfill a missing created_at from the file's mtime (not the archive
                     # call time). updated_at is always the archive timestamp set above (#9).
                     mtime_iso = _iso_from_mtime(abs_path)
                     if mtime_iso and not str(fm.get("created_at") or "").strip():
-                        fm["created_at"] = mtime_iso
+                        archive_fields["created_at"] = mtime_iso
+                    fm.update(_server_owned_frontmatter(**archive_fields))
                     archived_text = dump_document(fm, parsed.body)
                 else:
                     archived_text = raw
@@ -2089,6 +2579,164 @@ class OKFStore:
                 "incoming_files_updated": updated_files,
                 "pruned_dirs": pruned_dirs,
                 **self._index_result_fields(index_updated, manual_indexes),
+            }
+
+    def restore(
+        self,
+        agent_name: str,
+        *,
+        path: str,
+        to_path: Optional[str] = None,
+        overwrite: bool = False,
+        rewrite_incoming: bool = True,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Restore an archived document from ``_archive/`` back into the live bundle.
+
+        ``path`` must be a Markdown document under ``_archive/``.  By default the
+        document returns to its original bundle-relative path (the archive path
+        without the ``_archive/`` prefix); pass ``to_path`` to restore it to another
+        live path.  If the destination already exists (case-insensitive) this raises
+        ``OKFConflictError`` unless ``overwrite=True``; nothing is written on a
+        conflict.  Frontmatter archive markers (the shared
+        ``ARCHIVE_MARKER_FIELDS``: ``status``, ``archived_at``,
+        ``archived_reason``, ``replaced_by``) are stripped, ``created_at`` is
+        kept and ``updated_at`` is bumped to the restore time.
+
+        Live documents whose links still point at the archived path are reported in
+        ``incoming_links``; with ``rewrite_incoming=True`` (default) those links are
+        rewritten back to the restored live path and the modified files are listed in
+        ``rewritten_back`` / ``incoming_files_updated``.  With
+        ``rewrite_incoming=False`` the links are only reported.  Auto-managed
+        ``index.md`` files for the destination scope are refreshed and a ``RESTORE``
+        entry is appended to ``log.md`` under today's date heading.
+
+        Optional ``expected_etag`` / ``expected_updated_at`` (from a prior ``read()``
+        of the archived copy) guard against restoring a copy that changed since it
+        was read: a mismatch raises ``OKFStaleVersionError`` before any file, link,
+        index or log change.  The response carries the restored document's ``etag``
+        and ``updated_at``.
+        """
+        src_rel = normalize_rel_path(path, expect_md=True)
+        if not _is_archived_path(src_rel):
+            raise OKFError(
+                f"okf_restore requires a path under '{ARCHIVE_DIR}/': '{src_rel}'."
+            )
+        rel_under_archive = src_rel[len(ARCHIVE_DIR) + 1 :]
+        if not rel_under_archive:
+            raise OKFSecurityError(f"Invalid archived path: '{src_rel}'.")
+        dst_rel = (
+            normalize_rel_path(to_path, expect_md=True)
+            if to_path is not None
+            else rel_under_archive
+        )
+        if _is_reserved_doc_path(dst_rel):
+            raise OKFSecurityError(
+                f"Cannot restore a document to reserved path: '{dst_rel}'."
+            )
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            src_abs = self._safe_abs(src_rel)
+            dst_abs = self._safe_abs(dst_rel)
+            if not src_abs.is_file():
+                raise OKFNotFoundError(
+                    f"Archived document '{src_rel}' not found in bundle '{self.bundle.name}'."
+                )
+
+            collision = _resolve_existing_ci_collision(dst_abs.parent, dst_abs.name)
+            if collision is None and dst_abs.exists():
+                collision = dst_abs
+            if collision is not None:
+                existing_rel = collision.relative_to(self.root).as_posix()
+                if not overwrite:
+                    raise OKFConflictError(
+                        f"Destination already exists: '{existing_rel}'. "
+                        "Pass overwrite=True to replace it."
+                    )
+                if not collision.is_file():
+                    raise OKFConflictError(
+                        f"Destination already exists and is not a document: '{existing_rel}'."
+                    )
+
+            raw = self._read_text_limited(src_abs)
+            self._check_expected_version(
+                src_rel,
+                src_abs,
+                raw,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
+
+            # Archived copies keep their outgoing links relative to the original path,
+            # so re-base them from rel_under_archive to the (possibly different) live path.
+            new_src_text, _out_count = rewrite_markdown_links(
+                raw, rel_under_archive, dst_rel, {}
+            )
+            parsed = parse_document(new_src_text)
+            now = _utc_now_iso()
+            if not parsed.fm_error:
+                fm = dict(parsed.frontmatter)
+                for archived_key in ARCHIVE_MARKER_FIELDS:
+                    fm.pop(archived_key, None)
+                fm.update(_server_owned_frontmatter(updated_at=now))
+                new_src_text = dump_document(fm, parsed.body)
+            restored_etag = document_etag(new_src_text)
+            self._check_write_size(new_src_text)
+
+            # Precompute ALL incoming link rewrites in memory before mutating disk.
+            incoming_links: List[str] = []
+            rewritten_back: List[str] = []
+            pending_updates: List[Tuple[Path, str, str]] = []
+            for other_rel, other_abs in self._iter_docs(include_archived=False):
+                if other_rel.lower() == dst_rel.lower():
+                    continue
+                other_text = self._read_text_limited(other_abs)
+                links_archive = any(
+                    (_resolve_md_link(other_rel, raw_t) or "").lower() == src_rel.lower()
+                    for _lt, raw_t in iter_markdown_links(other_text)
+                )
+                if not links_archive:
+                    continue
+                incoming_links.append(other_rel)
+                if rewrite_incoming:
+                    updated, cnt = rewrite_markdown_links(
+                        other_text, other_rel, other_rel, {src_rel: dst_rel}
+                    )
+                    if cnt > 0:
+                        self._check_write_size(updated)
+                        pending_updates.append((other_abs, other_rel, updated))
+                        rewritten_back.append(other_rel)
+
+            # Commit writes atomically: restore the file, drop the archived copy,
+            # then apply the incoming link rewrites.
+            _atomic_write_text(dst_abs, new_src_text)
+            src_abs.unlink()
+            updated_files: List[str] = []
+            for path_obj, rel_str, text_val in pending_updates:
+                _atomic_write_text(path_obj, text_val)
+                updated_files.append(rel_str)
+
+            idx_result = self._update_scope_chain_indexes(posixpath.dirname(dst_rel))
+            self._append_log(agent_name, "RESTORE", f"{src_rel} -> {dst_rel}")
+
+            return {
+                "bundle": self.bundle.name,
+                "from_path": src_rel,
+                "path": dst_rel,
+                "to_path": dst_rel,
+                "overwritten": collision is not None,
+                "rewrite_incoming": bool(rewrite_incoming),
+                "incoming_rewrite_target": dst_rel if rewrite_incoming else None,
+                "incoming_links": incoming_links,
+                "rewritten_back": rewritten_back,
+                "incoming_files_updated": updated_files,
+                "etag": restored_etag,
+                "updated_at": now,
+                **self._index_result_fields(
+                    idx_result["index_updated"], idx_result["manual_indexes"]
+                ),
             }
 
     def reindex(
@@ -2236,44 +2884,59 @@ class OKFStore:
         """
         raw = (source_dir or "").strip()
         if not raw:
-            return self.root
+            return self.root.resolve()
         candidate = Path(os.path.expanduser(raw))
         if candidate.is_absolute() or re.match(r"^[a-zA-Z]:", raw):
             try:
-                return _assert_inside_root(self.root, candidate)
+                resolved = _assert_inside_root(self.root, candidate)
             except OKFSecurityError:
-                for allowed in allowed_roots:
-                    try:
-                        return _assert_inside_root(Path(allowed), candidate)
-                    except OKFSecurityError:
-                        continue
+                resolved = None
+            if resolved is not None:
+                rel = resolved.relative_to(self.root.resolve()).as_posix()
+                if rel != "." and _is_reserved_doc_path(rel):
+                    raise OKFSecurityError(f"Cannot import from reserved path: '{rel}'.")
+                return resolved
+            for allowed in allowed_roots:
+                try:
+                    return _assert_inside_root(Path(allowed), candidate)
+                except OKFSecurityError:
+                    continue
             raise OKFSecurityError(
                 f"Import source '{source_dir}' is outside the bundle root and not in an allowed import root."
             )
         norm_rel = normalize_rel_path(raw, allow_empty=True)
-        if _is_archived_path(norm_rel):
-            raise OKFSecurityError("Cannot import from _archive/.")
+        if _is_reserved_doc_path(norm_rel):
+            raise OKFSecurityError(f"Cannot import from reserved path: '{norm_rel}'.")
         return self._safe_abs(norm_rel)
 
     def _scan_import_source(self, source_root: Path) -> List[Tuple[str, Path]]:
-        """List Markdown files under a source folder: hidden dirs, _archive and non-md are skipped."""
+        """List Markdown files under a source folder deterministically.
+
+        Hidden folders (``.obsidian``, ``.git``), ``_archive/``, non-Markdown
+        files and symlinks are skipped. Remaining files are sorted by POSIX path
+        (case-insensitive, then exact) so an import plan is stable across runs.
+        """
         files: List[Tuple[str, Path]] = []
         for dirpath, dirnames, filenames in os.walk(source_root):
-            dirnames[:] = sorted(
-                d for d in dirnames if not d.startswith(".") and d != ARCHIVE_DIR
-            )
             cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".") and d != ARCHIVE_DIR and not (cur / d).is_symlink()
+            )
             for fname in sorted(filenames):
                 if fname.startswith(".") or not fname.lower().endswith(".md"):
                     continue
                 full = cur / fname
+                if full.is_symlink():
+                    continue  # symlinked notes are not imported
                 try:
                     resolved = _assert_inside_root(source_root, full)
                 except OKFSecurityError:
                     continue  # symlink escaping the source root
                 rel_src = full.relative_to(source_root).as_posix()
                 files.append((rel_src, resolved))
-        files.sort(key=lambda pair: pair[0].lower())
+        files.sort(key=lambda pair: (pair[0].lower(), pair[0]))
         return files
 
     def import_markdown_folder(
@@ -2285,60 +2948,88 @@ class OKFStore:
         doc_type: str = "note",
         overwrite: bool = False,
         dry_run: bool = True,
+        import_id: Optional[str] = None,
         allowed_roots: Sequence[Path] = (),
     ) -> Dict[str, Any]:
         """Bulk-import a plain Markdown folder into the bundle as OKF documents.
 
-        One import call touches the whole tree in a single lock: per Markdown
-        file it derives a valid OKF frontmatter while preserving existing keys
-        (``title`` from the first H1 or the filename, ``type`` from
-        ``doc_type`` unless already set, ``description`` from the first prose
-        paragraph, ``created_at``/``updated_at`` from the file's mtime in UTC
-        ISO-8601). Hidden folders (``.obsidian``, ``.git``), ``_archive/``, and
-        non-Markdown files are skipped. Destination paths mirror the source
-        tree under ``scope``.
+        One import call plans the whole tree first and only then writes, so the
+        dry run, validation errors and the real run all see the same plan:
 
-        Collisions with existing documents are skipped and reported
-        (``would_skip`` with ``reason: "exists"``) unless ``overwrite=True``;
-        overwriting preserves the existing document's ``created_at`` and bumps
-        ``updated_at`` to the import time. Reserved names (``index.md``,
-        ``log.md``) and files with invalid YAML frontmatter are skipped too.
+        * Per Markdown file: ``title`` from the first H1 or the filename,
+          ``type`` from ``doc_type`` (default ``note``) unless already set,
+          ``description`` from the first prose paragraph, and
+          ``created_at``/``updated_at`` from the file's mtime (UTC ISO-8601).
+          Source frontmatter is parsed with ``yaml.safe_load``; ordinary keys
+          (``tags``, ``aliases``, custom fields) are preserved, while
+          ``SERVER_OWNED_FRONTMATTER_KEYS`` and identity/ACL/lifecycle-looking
+          keys are stripped (reported in ``stripped_keys``).
+        * Hidden folders (``.obsidian``, ``.git``), ``_archive/``, symlinks,
+          non-Markdown files and reserved names (``RESERVED_NAMES``) are never
+          imported. Destination paths mirror the source tree under ``scope``.
+        * Existing destination documents are never overwritten unless
+          ``overwrite=True``. Any conflict (existing path, duplicate target,
+          blocked path) rejects the **whole batch** with
+          ``OKFImportConflictError`` (error code ``conflict``) and writes
+          nothing; the error details carry the same response shape as the dry
+          run (``would_create`` / ``would_overwrite`` / ``would_skip`` /
+          ``conflicts``). With ``overwrite=True`` the existing ``created_at`` is
+          kept and ``updated_at`` is bumped to the import time.
+        * Files are processed in deterministic path order and the batch is
+          identified by ``import_id`` (validated when supplied, generated
+          otherwise). ``content_hash`` is the SHA-256 over the sorted
+          ``path + source SHA-256`` manifest lines, so identical input yields
+          the same hash. A real run stores the batch manifest under
+          ``_archive/imports/<import_id>.json`` (with pre-import backups for
+          overwritten files) so ``revert_import`` can undo the whole batch.
 
-        ``dry_run=True`` (default) only reports the plan (``would_create`` /
-        ``would_overwrite`` / ``would_skip``) and writes nothing. A real run
-        writes the documents, builds auto-index blocks for every touched scope
-        (and parent scopes), and appends one ``IMPORT`` entry per document to
-        ``log.md``.
+        ``dry_run=True`` (default) returns the same response shape as a real
+        run (``would_*`` plus empty ``created`` / ``overwritten`` / ``skipped``
+        and ``manifest_path: None``) and writes nothing. Validation and
+        conflict errors surface identically in dry run and real run.
         """
         norm_scope = normalize_rel_path(scope, allow_empty=True)
-        if _is_archived_path(norm_scope):
-            raise OKFSecurityError("Cannot import into _archive/.")
+        if norm_scope and _is_reserved_doc_path(norm_scope):
+            raise OKFSecurityError(
+                f"Reserved path cannot be used as an import scope: '{norm_scope}'."
+            )
         norm_type = normalize_type(doc_type)
+        if import_id is None:
+            import_id = (
+                f"imp-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
+                f"{uuid.uuid4().hex[:8]}"
+            )
+        else:
+            import_id = str(import_id).strip()
+            if not IMPORT_ID_RE.match(import_id):
+                raise OKFError(
+                    "Invalid import_id: use 1-64 letters, digits, '_' or '-', starting with a letter or digit."
+                )
         source_root = self._resolve_import_source(source_dir, allowed_roots)
         if not source_root.is_dir():
             raise OKFNotFoundError(
                 f"Import source directory not found in bundle '{self.bundle.name}': '{source_dir or '.'}'."
             )
 
+        try:
+            display_source = source_root.relative_to(self.root.resolve()).as_posix()
+            if display_source == ".":
+                display_source = ""
+        except ValueError:
+            display_source = str(source_root)
+
         lock = get_bundle_lock(self.bundle)
         with lock:
             source_files = self._scan_import_source(source_root)
-            would_create: List[Dict[str, str]] = []
-            would_overwrite: List[Dict[str, str]] = []
-            would_skip: List[Dict[str, str]] = []
-            created: List[Dict[str, str]] = []
-            overwritten: List[Dict[str, str]] = []
-            skipped: List[Dict[str, str]] = []
-            touched_targets: List[str] = []
-            log_summaries: List[str] = []
+            plan_create: List[Dict[str, Any]] = []
+            plan_overwrite: List[Dict[str, Any]] = []
+            plan_skip: List[Dict[str, str]] = []
+            conflicts: List[Dict[str, str]] = []
+            writes: List[Dict[str, Any]] = []
             planned_targets: set[str] = set()
+            hash_lines: List[str] = []
+            root_resolved = self.root.resolve()
             now = _utc_now_iso()
-
-            def _record_skip(source: str, target: str, reason: str) -> None:
-                entry = {"source": source, "path": target, "reason": reason}
-                would_skip.append(entry)
-                if not dry_run:
-                    skipped.append(entry)
 
             for rel_src, src_abs in source_files:
                 try:
@@ -2347,35 +3038,73 @@ class OKFStore:
                         expect_md=True,
                     )
                 except OKFSecurityError as exc:
-                    _record_skip(rel_src, rel_src, f"invalid_path: {exc}")
+                    plan_skip.append(
+                        {"source": rel_src, "path": rel_src, "reason": f"invalid_path: {exc}"}
+                    )
                     continue
                 if _is_reserved_doc_path(rel_target):
-                    _record_skip(rel_src, rel_target, "reserved_name")
+                    plan_skip.append(
+                        {"source": rel_src, "path": rel_target, "reason": "reserved_name"}
+                    )
                     continue
                 target_key = rel_target.lower()
                 if target_key in planned_targets:
-                    _record_skip(rel_src, rel_target, "duplicate_target")
+                    conflicts.append(
+                        {"source": rel_src, "path": rel_target, "reason": "duplicate_target"}
+                    )
                     continue
                 abs_target = self._safe_abs(rel_target)
+                blocked = None
+                probe = abs_target.parent
+                while probe != root_resolved and probe != probe.parent:
+                    if probe.exists() and not probe.is_dir():
+                        blocked = probe
+                        break
+                    probe = probe.parent
+                if blocked is not None:
+                    conflicts.append(
+                        {"source": rel_src, "path": rel_target, "reason": "path_blocked"}
+                    )
+                    continue
                 existing = _resolve_existing_ci_collision(
                     abs_target.parent, posixpath.basename(rel_target)
                 )
+                if existing is None and abs_target.exists():
+                    existing = abs_target
+                if existing is not None and not existing.is_file():
+                    conflicts.append(
+                        {
+                            "source": rel_src,
+                            "path": rel_target,
+                            "reason": "destination_not_file",
+                        }
+                    )
+                    continue
                 if existing is not None and not overwrite:
-                    _record_skip(rel_src, rel_target, "exists")
+                    conflicts.append({"source": rel_src, "path": rel_target, "reason": "exists"})
                     continue
 
                 try:
                     raw = self._read_text_limited(src_abs)
                 except OKFError as exc:
-                    _record_skip(rel_src, rel_target, f"unreadable: {exc}")
+                    plan_skip.append(
+                        {"source": rel_src, "path": rel_target, "reason": f"unreadable: {exc}"}
+                    )
                     continue
                 parsed = parse_document(raw)
                 if parsed.fm_error:
-                    _record_skip(rel_src, rel_target, f"invalid_frontmatter: {parsed.fm_error}")
+                    plan_skip.append(
+                        {
+                            "source": rel_src,
+                            "path": rel_target,
+                            "reason": f"invalid_frontmatter: {parsed.fm_error}",
+                        }
+                    )
                     continue
 
                 body = parsed.body.replace("\r\n", "\n").replace("\r", "\n")
-                title = _extract_title(parsed.frontmatter, body, rel_src)
+                clean_fm, stripped_keys = _sanitize_import_frontmatter(parsed.frontmatter)
+                title = _extract_title(clean_fm, body, rel_src)
                 source_mtime = _iso_from_mtime(src_abs)
 
                 existing_fm: Dict[str, Any] = {}
@@ -2387,64 +3116,211 @@ class OKFStore:
                     except OKFError:
                         existing_fm = {}
 
-                fm: Dict[str, Any] = dict(parsed.frontmatter)
-                if not fm:
+                fm: Dict[str, Any] = dict(clean_fm)
+                if not str(fm.get("type") or "").strip():
                     fm["type"] = norm_type
+                elif isinstance(fm.get("type"), str):
+                    fm["type"] = normalize_type(fm["type"])
+                if not str(fm.get("title") or "").strip():
                     fm["title"] = title
+                if not str(fm.get("description") or "").strip():
                     desc = _extract_first_paragraph(body)
                     if desc:
                         fm["description"] = desc
-                else:
-                    if not str(fm.get("title") or "").strip():
-                        fm["title"] = title
-                    if not str(fm.get("type") or "").strip():
-                        fm["type"] = norm_type
-                    elif isinstance(fm.get("type"), str):
-                        fm["type"] = normalize_type(fm["type"])
-                    if not str(fm.get("description") or "").strip():
-                        desc = _extract_first_paragraph(body)
-                        if desc:
-                            fm["description"] = desc
 
-                if not str(fm.get("created_at") or "").strip():
-                    created_existing = str(existing_fm.get("created_at") or "").strip()
-                    fm["created_at"] = created_existing or source_mtime or now
                 if existing is not None:
-                    # Overwriting an existing document is a modification event.
-                    fm["updated_at"] = now
-                elif not str(fm.get("updated_at") or "").strip():
-                    fm["updated_at"] = source_mtime or now
+                    created_at = (
+                        str(existing_fm.get("created_at") or "").strip()
+                        or source_mtime
+                        or now
+                    )
+                    updated_at = now
+                else:
+                    created_at = source_mtime or now
+                    updated_at = source_mtime or now
+                fm.update(
+                    _server_owned_frontmatter(
+                        created_at=created_at,
+                        updated_at=updated_at,
+                        import_id=import_id,
+                    )
+                )
 
                 rendered = dump_document(fm, body)
                 try:
                     self._check_write_size(rendered)
                 except OKFError as exc:
-                    _record_skip(rel_src, rel_target, f"too_large: {exc}")
+                    plan_skip.append(
+                        {"source": rel_src, "path": rel_target, "reason": f"too_large: {exc}"}
+                    )
                     continue
 
-                entry = {"source": rel_src, "path": rel_target, "title": title}
+                src_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                hash_lines.append(f"{target_key}\t{src_hash}\n")
+                entry: Dict[str, Any] = {
+                    "source": rel_src,
+                    "path": rel_target,
+                    "title": title,
+                    "sha256": src_hash,
+                }
+                if stripped_keys:
+                    entry["stripped_keys"] = stripped_keys
                 if existing is not None:
-                    would_overwrite.append(entry)
+                    plan_overwrite.append(entry)
                 else:
-                    would_create.append(entry)
+                    plan_create.append(entry)
                 planned_targets.add(target_key)
+                writes.append(
+                    {
+                        "rel_target": rel_target,
+                        "abs_target": abs_target,
+                        "rendered": rendered,
+                        "rendered_hash": hashlib.sha256(
+                            rendered.encode("utf-8")
+                        ).hexdigest(),
+                        "entry": entry,
+                        "existing": existing,
+                        "source_hash": src_hash,
+                        "is_overwrite": existing is not None,
+                    }
+                )
 
-                if dry_run:
-                    continue
+            content_hash = (
+                hashlib.sha256("".join(sorted(hash_lines)).encode("utf-8")).hexdigest()
+                if hash_lines
+                else None
+            )
+            manifest_rel = f"{ARCHIVE_DIR}/imports/{import_id}.json"
+            manifest_abs = self._safe_abs(manifest_rel)
+            if writes and manifest_abs.is_file():
+                try:
+                    old_manifest = json.loads(manifest_abs.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    old_manifest = {}
+                if not (isinstance(old_manifest, dict) and old_manifest.get("reverted_at")):
+                    conflicts.append(
+                        {
+                            "source": display_source,
+                            "path": manifest_rel,
+                            "reason": "import_id_exists",
+                        }
+                    )
 
-                _atomic_write_text(abs_target, rendered)
-                touched_targets.append(rel_target)
-                if existing is not None:
-                    overwritten.append(entry)
-                    log_summaries.append(f"{rel_target} — {title} (overwrite)")
-                else:
-                    created.append(entry)
-                    log_summaries.append(f"{rel_target} — {title}")
+            def _response(
+                *,
+                created: Optional[List[Dict[str, Any]]] = None,
+                overwritten: Optional[List[Dict[str, Any]]] = None,
+                skipped: Optional[List[Dict[str, str]]] = None,
+                rejected: bool = False,
+                manifest_path: Optional[str] = None,
+                index_updated: bool = False,
+                index_warning: Optional[str] = None,
+                log_entries: int = 0,
+            ) -> Dict[str, Any]:
+                return {
+                    "bundle": self.bundle.name,
+                    "source_dir": display_source,
+                    "scope": norm_scope,
+                    "doc_type": norm_type,
+                    "dry_run": bool(dry_run),
+                    "overwrite": bool(overwrite),
+                    "import_id": import_id,
+                    "content_hash": content_hash,
+                    "would_create": plan_create,
+                    "would_overwrite": plan_overwrite,
+                    "would_skip": plan_skip,
+                    "conflicts": conflicts,
+                    "created": created if created is not None else [],
+                    "overwritten": overwritten if overwritten is not None else [],
+                    "skipped": skipped if skipped is not None else [],
+                    "rejected": rejected,
+                    "manifest_path": manifest_path,
+                    "index_updated": index_updated,
+                    "index_warning": index_warning,
+                    "log_entries": log_entries,
+                }
+
+            if conflicts:
+                conflict_paths = ", ".join(sorted({c["path"] for c in conflicts}))
+                raise OKFImportConflictError(
+                    f"Import conflict: {len(conflicts)} destination path(s) conflict "
+                    f"({conflict_paths}). Nothing was written; resolve the conflicts or "
+                    "pass overwrite=True to replace existing documents.",
+                    details=_response(rejected=True),
+                )
+
+            if dry_run:
+                return _response()
+
+            created: List[Dict[str, Any]] = []
+            overwritten: List[Dict[str, Any]] = []
+            skipped: List[Dict[str, str]] = [dict(entry) for entry in plan_skip]
+            touched_targets: List[str] = []
+            log_summaries: List[str] = []
+            manifest_files: List[Dict[str, Any]] = []
+            manifest_path: Optional[str] = None
+
+            if writes:
+                for item in writes:
+                    rel_target = item["rel_target"]
+                    entry = dict(item["entry"])
+                    abs_target = item["abs_target"]
+                    existing = item["existing"]
+                    if item["is_overwrite"]:
+                        backup_rel = f"{ARCHIVE_DIR}/imports/{import_id}/{rel_target}"
+                        backup_abs = self._safe_abs(backup_rel)
+                        original_text = self._read_text_limited(existing)
+                        previous_hash = hashlib.sha256(
+                            original_text.encode("utf-8")
+                        ).hexdigest()
+                        _atomic_write_text(backup_abs, original_text)
+                        manifest_files.append(
+                            {
+                                "path": rel_target,
+                                "action": "overwritten",
+                                "sha256": item["rendered_hash"],
+                                "previous_sha256": previous_hash,
+                                "backup": backup_rel,
+                            }
+                        )
+                    else:
+                        manifest_files.append(
+                            {
+                                "path": rel_target,
+                                "action": "created",
+                                "sha256": item["rendered_hash"],
+                            }
+                        )
+                    _atomic_write_text(abs_target, item["rendered"])
+                    touched_targets.append(rel_target)
+                    if item["is_overwrite"]:
+                        overwritten.append(entry)
+                        log_summaries.append(f"{rel_target} — {entry['title']} (overwrite)")
+                    else:
+                        created.append(entry)
+                        log_summaries.append(f"{rel_target} — {entry['title']}")
+
+                manifest = {
+                    "import_id": import_id,
+                    "agent": agent_name,
+                    "bundle": self.bundle.name,
+                    "created_at": now,
+                    "source_dir": display_source,
+                    "scope": norm_scope,
+                    "content_hash": content_hash,
+                    "files": manifest_files,
+                    "reverted_at": None,
+                }
+                _atomic_write_text(
+                    manifest_abs,
+                    json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                )
+                manifest_path = manifest_rel
 
             index_updated = False
             manual_indexes: List[str] = []
             log_appended = 0
-            if not dry_run and touched_targets:
+            if touched_targets:
                 scopes: set[str] = set()
                 for rel_target in touched_targets:
                     cur = posixpath.dirname(rel_target)
@@ -2456,7 +3332,9 @@ class OKFStore:
                 for sc in sorted(scopes, key=lambda s: (s.count("/"), s)):
                     if sc and not self._safe_abs(sc).is_dir():
                         continue
-                    changed, status = self._update_index_for_scope(sc, allow_add_markers=False)
+                    changed, status = self._update_index_for_scope(
+                        sc, allow_add_markers=False
+                    )
                     if changed:
                         index_updated = True
                     if status == "skipped_manual_index":
@@ -2464,25 +3342,236 @@ class OKFStore:
                 self._append_log_entries(agent_name, "IMPORT", log_summaries)
                 log_appended = len(log_summaries)
 
+            return _response(
+                created=created,
+                overwritten=overwritten,
+                skipped=skipped,
+                manifest_path=manifest_path,
+                index_updated=index_updated,
+                index_warning=self._index_manual_warning(manual_indexes),
+                log_entries=log_appended,
+            )
+
+    def revert_import(
+        self,
+        agent_name: str,
+        *,
+        import_id: str,
+        dry_run: bool = True,
+    ) -> Dict[str, Any]:
+        """Revert an import batch recorded under ``_archive/imports/<import_id>.json``.
+
+        Documents created by the batch are archived to ``_archive/<path>`` with
+        the usual archive markers (recoverable via ``okf_restore``); documents
+        overwritten by the batch are replaced by their pre-import backups.
+        Files that were modified or removed since the import are skipped
+        (``modified_since_import`` / ``missing``) instead of being clobbered.
+        ``dry_run=True`` (default) reports ``would_restore`` / ``would_archive``
+        / ``would_skip`` and writes nothing. A batch can only be reverted once.
+        """
+        clean_id = (import_id or "").strip()
+        if not IMPORT_ID_RE.match(clean_id):
+            raise OKFError(
+                "Invalid import_id: use 1-64 letters, digits, '_' or '-', starting with a letter or digit."
+            )
+        manifest_rel = f"{ARCHIVE_DIR}/imports/{clean_id}.json"
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            manifest_abs = self._safe_abs(manifest_rel)
+            if not manifest_abs.is_file():
+                raise OKFNotFoundError(
+                    f"Import batch '{clean_id}' not found in bundle '{self.bundle.name}'."
+                )
             try:
-                display_source = source_root.relative_to(self.root).as_posix()
-                if display_source == ".":
-                    display_source = ""
-            except ValueError:
-                display_source = str(source_root)
+                manifest = json.loads(manifest_abs.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise OKFError(f"Unreadable import manifest for '{clean_id}': {exc}")
+            if not isinstance(manifest, dict):
+                raise OKFError(f"Invalid import manifest for '{clean_id}'.")
+            if manifest.get("reverted_at"):
+                raise OKFError(
+                    f"Import batch '{clean_id}' was already reverted at {manifest['reverted_at']}."
+                )
+
+            would_restore: List[Dict[str, str]] = []
+            would_archive: List[Dict[str, str]] = []
+            would_skip: List[Dict[str, str]] = []
+            actions: List[Dict[str, Any]] = []
+            for raw_item in manifest.get("files") or []:
+                if not isinstance(raw_item, dict):
+                    continue
+                item_path = str(raw_item.get("path") or "")
+                try:
+                    rel_path = normalize_rel_path(item_path, expect_md=True)
+                except OKFSecurityError as exc:
+                    would_skip.append(
+                        {
+                            "path": item_path,
+                            "action": "unknown",
+                            "reason": f"invalid_path: {exc}",
+                        }
+                    )
+                    continue
+                if _is_reserved_doc_path(rel_path):
+                    would_skip.append(
+                        {"path": rel_path, "action": "unknown", "reason": "reserved_name"}
+                    )
+                    continue
+                action = str(raw_item.get("action") or "")
+                abs_path = self._safe_abs(rel_path)
+                if not abs_path.is_file():
+                    would_skip.append(
+                        {"path": rel_path, "action": action, "reason": "missing"}
+                    )
+                    continue
+                current_text = self._read_text_limited(abs_path)
+                current_hash = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
+                expected_hash = str(raw_item.get("sha256") or "")
+                if expected_hash and current_hash != expected_hash:
+                    would_skip.append(
+                        {
+                            "path": rel_path,
+                            "action": action,
+                            "reason": "modified_since_import",
+                        }
+                    )
+                    continue
+                if action == "created":
+                    would_archive.append(
+                        {"path": rel_path, "archive_to": f"{ARCHIVE_DIR}/{rel_path}"}
+                    )
+                    actions.append(
+                        {
+                            "action": "archive",
+                            "path": rel_path,
+                            "abs": abs_path,
+                            "text": current_text,
+                        }
+                    )
+                elif action == "overwritten":
+                    backup_rel = str(raw_item.get("backup") or "").strip()
+                    if not backup_rel:
+                        would_skip.append(
+                            {"path": rel_path, "action": action, "reason": "backup_missing"}
+                        )
+                        continue
+                    backup_abs = self._safe_abs(backup_rel)
+                    if not backup_abs.is_file():
+                        would_skip.append(
+                            {"path": rel_path, "action": action, "reason": "backup_missing"}
+                        )
+                        continue
+                    original_text = self._read_text_limited(backup_abs)
+                    would_restore.append({"path": rel_path, "backup": backup_rel})
+                    actions.append(
+                        {
+                            "action": "restore",
+                            "path": rel_path,
+                            "abs": abs_path,
+                            "backup_abs": backup_abs,
+                            "backup_rel": backup_rel,
+                            "text": original_text,
+                        }
+                    )
+                else:
+                    would_skip.append(
+                        {
+                            "path": rel_path,
+                            "action": action or "unknown",
+                            "reason": "unknown_action",
+                        }
+                    )
+
+            now = _utc_now_iso()
+            restored: List[Dict[str, str]] = []
+            archived: List[Dict[str, str]] = []
+            skipped: List[Dict[str, str]] = [dict(entry) for entry in would_skip]
+            index_updated = False
+            manual_indexes: List[str] = []
+            log_appended = 0
+            if not dry_run and actions:
+                touched_paths: List[str] = []
+                prune_dirs: List[Path] = []
+                for act in actions:
+                    rel_path = act["path"]
+                    abs_path = act["abs"]
+                    if act["action"] == "restore":
+                        _atomic_write_text(abs_path, act["text"])
+                        act["backup_abs"].unlink()
+                        restored.append({"path": rel_path, "backup": act["backup_rel"]})
+                        touched_paths.append(rel_path)
+                    else:
+                        archive_rel = f"{ARCHIVE_DIR}/{rel_path}"
+                        archive_abs = self._safe_abs(archive_rel)
+                        if archive_abs.exists():
+                            ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                            stem, ext = posixpath.splitext(rel_path)
+                            archive_rel = f"{ARCHIVE_DIR}/{stem}-{ts_suffix}{ext}"
+                            archive_abs = self._safe_abs(archive_rel)
+                        parsed = parse_document(act["text"])
+                        if not parsed.fm_error:
+                            fm = dict(parsed.frontmatter)
+                            fm.update(
+                                _server_owned_frontmatter(
+                                    status="archived",
+                                    archived_at=now,
+                                    archived_reason=f"import {clean_id} reverted",
+                                    updated_at=now,
+                                )
+                            )
+                            archived_text = dump_document(fm, parsed.body)
+                        else:
+                            archived_text = act["text"]
+                        _atomic_write_text(archive_abs, archived_text)
+                        abs_path.unlink()
+                        archived.append({"path": rel_path, "archive_to": archive_rel})
+                        touched_paths.append(rel_path)
+                        prune_dirs.append(abs_path.parent)
+
+                scopes: set[str] = set()
+                for rel_path in touched_paths:
+                    cur = posixpath.dirname(rel_path)
+                    while True:
+                        scopes.add(cur)
+                        if not cur:
+                            break
+                        cur = posixpath.dirname(cur)
+                for sc in sorted(scopes, key=lambda s: (s.count("/"), s)):
+                    if sc and not self._safe_abs(sc).is_dir():
+                        continue
+                    changed, status = self._update_index_for_scope(
+                        sc, allow_add_markers=False
+                    )
+                    if changed:
+                        index_updated = True
+                    if status == "skipped_manual_index":
+                        manual_indexes.append("index.md" if not sc else f"{sc}/index.md")
+                for d in prune_dirs:
+                    self._prune_empty_dirs(d)
+
+                manifest["reverted_at"] = now
+                manifest["reverted_by"] = agent_name
+                manifest["reverted_paths"] = sorted(touched_paths)
+                _atomic_write_text(
+                    manifest_abs,
+                    json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                )
+                self._append_log(
+                    agent_name,
+                    "REVERT_IMPORT",
+                    f"{clean_id}: {len(restored)} restored, {len(archived)} archived",
+                )
+                log_appended = 1
 
             return {
                 "bundle": self.bundle.name,
-                "source_dir": display_source,
-                "scope": norm_scope,
-                "doc_type": norm_type,
+                "import_id": clean_id,
                 "dry_run": bool(dry_run),
-                "overwrite": bool(overwrite),
-                "would_create": would_create,
-                "would_overwrite": would_overwrite,
+                "would_restore": would_restore,
+                "would_archive": would_archive,
                 "would_skip": would_skip,
-                "created": created,
-                "overwritten": overwritten,
+                "restored": restored,
+                "archived": archived,
                 "skipped": skipped,
                 "index_updated": index_updated,
                 "index_warning": self._index_manual_warning(manual_indexes),

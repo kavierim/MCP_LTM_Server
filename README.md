@@ -4,15 +4,15 @@ A single-user, multi-bundle **Model Context Protocol (MCP)** memory server backe
 
 Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md`, `log.md`, and **relative Markdown links**—immediately readable and editable in **Obsidian**, **VS Code / Cursor**, **Git**, or any other AI tool.
 
-**Quick links:** [First 5 minutes](#first-5-minutes-quickstart) · [Troubleshooting & error codes](#troubleshooting--error-codes) · [Deploying safely](#deploying-safely) · [OKF v0.3 quick reference](docs/quick-reference.md)
+**Quick links:** [First 5 minutes](#first-5-minutes-quickstart) · [Offline validation](#validating-a-bundle-offline) · [Troubleshooting & error codes](#troubleshooting--error-codes) · [Deploying safely](#deploying-safely) · [OKF v0.3 quick reference](docs/quick-reference.md)
 
 ## Key Features
 
 - **Multiple Named OKF Bundles:** Point each bundle to any directory on disk (e.g., inside an Obsidian vault or a repository `docs/` folder).
 - **Per-Agent `ro` / `rw` Access Control:** Each agent connects with its own Bearer token and sees only the bundles granted to it—with explicit read-only (`ro`) or read-write (`rw`) permissions.
 - **Relative Markdown Links Everywhere:** No `[[wikilinks]]`, no absolute disk paths. Links are POSIX-relative (`../global/note.md`) so code editors, GitHub, and Obsidian graph view all work seamlessly.
-- **Optimistic Concurrency:** `okf_read` (and every write response) returns a version handle — `etag` (content hash) and `updated_at`. `okf_update`, `okf_move` and `okf_delete` accept optional `expected_etag` / `expected_updated_at` and fail with error code `stale_version` (writing nothing) instead of silently overwriting a document another agent changed.
-- **Safe Reorganization & Cleanup:** `okf_move` rewrites both incoming and outgoing relative links (skipping code blocks), `okf_delete` archives safely under `_archive/` by default (rewriting incoming links to the archived path by default, with optional `replace_links_with` for merging, and always reporting affected sources), and `okf_audit` reports broken links, stale links to `_archive/`, orphans, duplicates, missing frontmatter, empty directories, and stale docs.
+- **Optimistic Concurrency:** `okf_read` (and every write response) returns a version handle — `etag` (content hash) and `updated_at`. `okf_update`, `okf_move`, `okf_delete` and `okf_restore` accept optional `expected_etag` / `expected_updated_at` and fail with error code `stale_version` (writing nothing) instead of silently overwriting a document another agent changed.
+- **Safe Reorganization & Cleanup:** `okf_move` rewrites both incoming and outgoing relative links (skipping code blocks), `okf_delete` archives safely under `_archive/` by default (rewriting incoming links to the archived path by default, with optional `replace_links_with` for merging, and always reporting affected sources), `okf_restore` undoes an archive (moves the file back, clears archive frontmatter markers and rewrites links back to the live path), and `okf_audit` reports broken links, stale links to `_archive/`, orphans, duplicates, missing frontmatter, empty directories, and stale docs.
 - **Zero Database Runtime:** Pure filesystem storage with atomic writes (`temp` + `os.replace`) and per-directory locking keyed by normalized resolved path.
 - **Security Hardening:** Rejects overlapping/nested bundle roots, blocks path traversal and symlink escapes, uses constant-time token comparison (`hmac.compare_digest`), and rejects unresolved `${ENV_VAR}` or duplicate tokens.
 
@@ -31,28 +31,31 @@ Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md
 
 Managed sections in `index.md` sit between `<!-- okf:auto-index:start -->` and `<!-- okf:auto-index:end -->`, so human-written intro prose outside those markers is always preserved.
 
-**Index write rule:** every document present in a scope must also be listed in that scope's `index.md`. When an `index.md` has the auto-index marker block, `okf_write`, `okf_update`, `okf_move`, and `okf_delete` update the block automatically and their responses report `index_updated: true`. A hand-written `index.md` without markers is never modified automatically: those calls return `index_updated: false` plus an `index_warning` telling you to add the entry or run `okf_reindex(add_markers=true)`, and `okf_browse` / `okf_audit` report documents missing from an index under `unindexed_documents`.
+**Index write rule:** every document present in a scope must also be listed in that scope's `index.md`. When an `index.md` has the auto-index marker block, `okf_write`, `okf_update`, `okf_move`, `okf_delete` and `okf_restore` update the block automatically and their responses report `index_updated: true`. A hand-written `index.md` without markers is never modified automatically: those calls return `index_updated: false` plus an `index_warning` telling you to add the entry or run `okf_reindex(add_markers=true)`, and `okf_browse` / `okf_audit` report documents missing from an index under `unindexed_documents`.
 
 **Converting a hand-written index:** run `okf_reindex(add_markers=true, dry_run=true)` first to preview the entries it would add (`would_add`) and remove (`would_remove`) per action, then `okf_reindex(add_markers=true, dry_run=false)` to append the marker block. The block is appended **after** existing content, so any old hand-written list remains behind (as duplicates) — remove it, or replace the manual list with the marker block by hand, since `index.md` is a reserved path and cannot be edited via `okf_update`. `okf_audit` reports `index_missing_markers` and `index_stale` so a missing or hand-broken marker block is never silent.
 
 Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 
-## MCP Tools (12)
+## MCP Tools (13)
 
 | Tool | Access | Purpose |
 | :--- | :---: | :--- |
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
-| `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope |
+| `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope; `include_body=true` adds each document's `body` and `etag` (see [Batch reads](#batch-reads-okf_read_many-and-okf_browseinclude_bodytrue)) |
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination. Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document, plus its version handle (`etag`, `updated_at`) |
-| `okf_log` | `ro` | Read the latest entries from `log.md` |
+| `okf_read_many` | `ro` | Batch `okf_read`: read up to 50 documents from one bundle in a single call; same item shape as `okf_read`, per-path `errors`, `truncated` flag and 1 MiB cap |
+| `okf_log` | `ro` | Read `log.md` newest first: legacy raw `entries` plus structured `items` (`seq`, `ts`, `agent`, `action`, `path`, `from_path`, `to_path`, `reason`, `raw`); filters `since` / `until` (ISO-8601), `since_seq` (stable cursor), `path_prefix` (matches either side of a move), `action` (incl. `RESTORE`); `offset` paging with `total`, `has_more`, `next_offset`, `log_truncated` |
 | `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, `unindexed_documents`, index marker/staleness issues, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
 | `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` (`index_updated` / `index_warning`); returns the new `etag` / `updated_at` |
 | `okf_update` | `rw` | Replace or append body and/or update frontmatter & `## Related` links (preserves unknown keys; reports `index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard (`stale_version` on mismatch); returns the new `etag` / `updated_at` |
 | `okf_move` | `rw` | Move/rename a document, rewriting incoming **and** outgoing relative links, updating indexes & pruning empty dirs (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard for the source document; returns the moved document's `etag` / `updated_at` |
 | `okf_delete` | `rw` | Archive under `_archive/` (default) or hard delete; always reports `incoming_links`; by default (`rewrite_incoming=True`) rewrites incoming links to the archived path, `replace_links_with` redirects them to a live doc instead (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard |
+| `okf_restore` | `rw` | Restore an archived document from `_archive/<path>` back to its original path (or `to_path`); removes `status` / `archived_at` / `archived_reason` / `replaced_by`, keeps `created_at`, bumps `updated_at`; existing destination → `conflict` unless `overwrite=true`; rewrites incoming links back (`rewritten_back`) unless `rewrite_incoming=false` (`index_updated` / `index_warning`); optional `expected_etag` / `expected_updated_at` guard |
 | `okf_reindex` | `rw` | Rebuild auto-index blocks (dry-run lists `would_add` / `would_remove` entries) and prune empty dirs (`dry_run=True` by default) |
-| `okf_import` | `rw` | Bulk-import a plain Markdown folder (Obsidian vault, `docs/`) into a scope: adds OKF frontmatter (title from first H1/filename, type, description from first paragraph, timestamps from mtime) while preserving existing keys; refreshes auto-index blocks and `log.md`; dry-run by default (`would_create` / `would_overwrite` / `would_skip`) |
+| `okf_import` | `rw` | Bulk-import a plain Markdown folder (Obsidian vault, `docs/`) into a scope: adds OKF frontmatter (title from first H1/filename, type, description from first paragraph, timestamps from mtime) while preserving ordinary keys and stripping server-owned/ACL-like keys; whole-batch conflict rejection; refreshes auto-index blocks and `log.md`; dry-run by default with the same response shape (`would_create` / `would_skip` / `conflicts`); returns `import_id`, `manifest_path`, `content_hash` |
+| `okf_import_revert` | `rw` | Revert a previous import batch by `import_id`: created documents are archived to `_archive/<path>` (restorable with `okf_restore`), overwritten documents are restored from pre-import backups, files changed since import are skipped; dry-run by default |
 
 Recommended `doc_type` values (canonical lowercase): `concept`, `decision`, `preference`, `howto`, `reference`, `note`, `todo`. See [docs/quick-reference.md](docs/quick-reference.md) for the OKF v0.3 document format: frontmatter fields, reserved files, `_archive/`, auto-index markers, and relative-link rules.
 
@@ -62,17 +65,18 @@ Recommended `doc_type` values (canonical lowercase): `concept`, `decision`, `pre
 - The default `rewrite_incoming=True` rewrites those relative links to the archived copy (`../_archive/<path>`), so they keep resolving and `okf_audit` stays free of `broken_links`; the rewritten files are listed in `incoming_files_updated`. Pass `rewrite_incoming=False` to leave the links untouched (they are still reported in `incoming_links`).
 - `replace_links_with="global/new-doc.md"` takes precedence over `rewrite_incoming` and points incoming links at that live document instead (useful when merging notes).
 - `okf_audit` classifies any link whose target only exists under `_archive/` — either rewritten to `_archive/...` or still pointing at the old active path — in `stale_links_to_archive` (`source`, `target`, `archived_path`) rather than `broken_links`, so post-archive links are distinguishable from genuine typos.
+- `okf_restore(path="_archive/<original-path>")` undoes an archive: the file returns to its original path (or `to_path`), archive frontmatter markers are cleared and live links that point at `_archive/<path>` are rewritten back to the restored path (`rewritten_back`, `incoming_files_updated`), so `stale_links_to_archive` shrinks. Pass `rewrite_incoming=False` to only report `incoming_links`. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. A `RESTORE` entry is appended to `log.md` under today's date heading.
 
 ### Optimistic concurrency (`expected_etag` / `expected_updated_at`)
 
-Multiple agents may write to the same `rw` bundle. Without a precondition, `okf_update` / `okf_move` / `okf_delete` are last-write-wins. To detect that another agent changed a document since you read it, `okf_read` returns a **version handle** (also included in `okf_write` / `okf_update` / `okf_move` responses):
+Multiple agents may write to the same `rw` bundle. Without a precondition, `okf_update` / `okf_move` / `okf_delete` / `okf_restore` are last-write-wins. To detect that another agent changed a document since you read it, `okf_read` returns a **version handle** (also included in `okf_write` / `okf_update` / `okf_move` / `okf_restore` responses):
 
 | Field | Format | Meaning |
 | :--- | :--- | :--- |
 | `etag` | `sha256:<16 hex>` | SHA-256 (first 16 hex chars) of the stored file text (frontmatter + body). Changes on **any** edit, including two writes inside the same second — the preferred precondition. |
 | `updated_at` | `YYYY-MM-DDTHH:MM:SSZ` | Effective version timestamp: frontmatter `updated_at`, else `created_at`, else the file's mtime. 1-second resolution, so it cannot see two writes within one second. |
 
-- Pass `expected_etag=<doc.etag>` and/or `expected_updated_at=<doc.updated_at>` to `okf_update`, `okf_move` (source document) or `okf_delete`. When both are given, both must match.
+- Pass `expected_etag=<doc.etag>` and/or `expected_updated_at=<doc.updated_at>` to `okf_update`, `okf_move` (source document), `okf_delete` or `okf_restore` (archived copy). When both are given, both must match.
 - A mismatch returns an MCP error (`isError: true`) and **writes nothing at all** — no document, `index.md`, or `log.md` change:
 
   ```json
@@ -90,16 +94,57 @@ Each query token must match (AND); matching is per field with exact substring hi
 - **Finnish inflection / typos (`fuzzy=True`, default):** a token with *no* exact hit may still match when a document word starts with the token's first 6 characters (e.g. `työkaluja` → `Työkalut`, tokens of ≥ 5 chars) or when a word is within Levenshtein distance ≤ 2 (tokens of ≥ 7 chars). Fuzzy hits use clearly lower weights (4/3/2/1/1) and are flagged with `"match": "fuzzy"`; documents that matched every token exactly always rank first and keep their previous scores. Pass `fuzzy=False` for exact-substring-only matching.
 - **Pagination:** `limit` is clamped to 1..50. The response carries `count`, `total`, `offset`, `limit`, `has_more` and `next_offset`; call again with `offset=<next_offset>` while `has_more` is true to reach results past 50.
 
+### Change log (`okf_log`)
+
+`okf_log(bundle, limit=20, offset=0, since=None, until=None, since_seq=None, path_prefix=None, action=None)` reads `log.md` newest first.
+
+- **Raw + structured:** `entries` is the legacy list of raw lines; `items` adds structured dicts `{seq, ts, agent, action, path, from_path, to_path, reason, raw}` (missing parts are `null`).
+- **`seq` cursor:** each new log line ends with `[seq=N]`, a per-bundle monotonic counter derived under the bundle lock from the existing log, so it survives restarts. `since_seq=N` returns only entries with `seq > N` — reliable even when several entries share the same second-resolution timestamp. Legacy lines without `[seq=N]` get sequential numbers derived from their chronological position.
+- **Filters:** `since` / `until` are inclusive ISO-8601 date or datetime bounds compared against the entry timestamp (falling back to its `## YYYY-MM-DD` heading date; a date-only `until` covers the whole day). `path_prefix` matches `path`, `from_path` or `to_path`, so both sides of a `MOVE`/`RESTORE` match and a moved document keeps its provenance. `action` is case-insensitive (`WRITE`, `OVERWRITE`, `UPDATE`, `MOVE`, `ARCHIVE`, `DELETE`, `RESTORE`, `REINDEX`).
+- **Paging:** `limit` is clamped to 1..100 and applied after filters along with `offset`. The response carries `total` (matched entries), `count`, `offset`, `limit`, `has_more`, `next_offset` and `log_truncated` (true when more matching entries exist beyond this page).
+
+### Batch reads (`okf_read_many` and `okf_browse(include_body=true)`)
+
+`okf_browse` returns document metadata only, so loading a whole bundle used to cost one `okf_read` call per document. Two backward-compatible shortcuts load everything in one round-trip:
+
+- **`okf_read_many(bundle, paths=[...], max_bytes=1048576)`** — batch `okf_read`. `items` holds one entry per readable path, in request order, with the exact same shape as an `okf_read` result (`bundle`, `path`, `title`, `frontmatter`, `frontmatter_error`, `body`, `links`, `etag`, `updated_at`), so a 17-document bundle is one call instead of 17. Duplicate paths are read once (first occurrence wins). A missing, denied, reserved or unreadable path never fails the call: it produces an entry in `errors` — `{"path": ..., "code": "not_found" | "access_denied" | "validation", "message": ...}` — while the other items are still returned.
+- **`okf_browse(bundle, scope="", include_body=true, max_bytes=1048576)`** — each `documents` entry gains `body` (the Markdown body) and `etag` (the same version handle as `okf_read`), so browse + read collapses into one call. An entry whose body did not fit the cap keeps its metadata and `etag` but carries `"body": null`; the response then adds `"truncated": true`. With `include_body=false` (the default) the response is unchanged.
+
+Guards (both tools):
+
+| Limit | Value | Behaviour on overflow |
+| :--- | :--- | :--- |
+| Paths per call | 50 (`okf_read_many`) | only the first 50 paths are processed; extras appear in `errors` with code `limit_exceeded`; `truncated: true` |
+| Serialized payload | `max_bytes`, default and hard cap `1048576` (1 MiB); values are clamped to `1..1048576` | whole items that do not fit are skipped and reported in `errors` with code `truncated` (for `okf_browse`: `body: null`); `truncated: true`; the subset is deterministic for the same request |
+
+Both tools are read-only with the same ACL as `okf_read` (bundle must be granted to the agent; `ro` is enough; ungranted bundle → top-level `not_found` error), apply the same per-path rules as `okf_read` (normalization, traversal/bundle-escape rejection, reserved names, `_archive/` visibility, per-file size limit), and write nothing — no `log.md` or `index.md` entry. `okf_read_many` also reports `count` and `limits` (`{max_paths, max_bytes}`).
+
+Example:
+
+```json
+okf_read_many(bundle="notes", paths=["deployment-checklist.md", "global/use-uv.md", "missing.md"])
+{
+  "bundle": "notes",
+  "count": 2,
+  "items": [{"path": "deployment-checklist.md", "...": "same fields as okf_read"}, {"path": "global/use-uv.md", "...": "..."}],
+  "errors": [{"path": "missing.md", "code": "not_found", "message": "Document 'missing.md' not found in bundle 'notes'."}],
+  "truncated": false,
+  "limits": {"max_paths": 50, "max_bytes": 1048576}
+}
+```
+
 ### Bulk import (`okf_import`)
 
-`okf_import(source_dir, bundle=None, scope="", doc_type="note", overwrite=False, dry_run=True)` converts an existing Markdown tree (Obsidian vault, `docs/` folder) into OKF documents in one call:
+`okf_import(source_dir, bundle=None, scope="", doc_type="note", overwrite=False, dry_run=True, import_id=None)` converts an existing Markdown tree (Obsidian vault, `docs/` folder) into OKF documents in one call:
 
-- **Source path:** relative paths resolve inside the bundle root (`""` = the bundle root itself). An absolute path must resolve inside the bundle root or inside one of the directories listed in `server.import_roots` in `config.yaml`; anything else fails with `access_denied`. Hidden folders (`.obsidian/`, `.git/`), `_archive/`, reserved names (`index.md`, `log.md`), non-Markdown files, and symlinks escaping the source tree are skipped.
-- **Destination:** the source folder structure is mirrored under `scope` (e.g. `scope="notes"` + `vault/daily/2026-01-01.md` → `notes/daily/2026-01-01.md`).
-- **Per file:** existing frontmatter keys (tags, aliases, custom fields) are preserved; missing fields are derived — `title` from the first H1 or the filename, `type` from `doc_type` (default `note`, existing types normalized to canonical lowercase), `description` from the first prose paragraph, `created_at` / `updated_at` from the file's mtime in UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`). The body is kept verbatim.
-- **Collisions:** existing destination documents are skipped and reported (`reason: "exists"`) unless `overwrite=True`; overwriting keeps the existing document's `created_at` and bumps `updated_at` to the import time. Files with invalid YAML frontmatter are skipped (`invalid_frontmatter`) rather than rewritten.
-- **Dry run (default):** reports `would_create` / `would_overwrite` / `would_skip` (each entry has `source`, `path`, and `title` or `reason`) and writes nothing. A real run (`dry_run=False`) returns `created` / `overwritten` / `skipped`, refreshes the auto-index block of every touched folder (and parent scopes), and appends one `IMPORT` entry per document to `log.md` (`log_entries`).
-- **Typical onboarding:** put the vault path in `server.import_roots`, run `okf_import(source_dir="<vault>", scope="", dry_run=True)`, review the plan, then call it again with `dry_run=False`. The resulting bundle has indexed documents, timestamps, and no `okf_audit` frontmatter/timestamp warnings.
+- **Source path:** relative paths resolve inside the bundle root (`""` = the bundle root itself). An absolute path must resolve inside the bundle root or inside one of the directories listed in `server.import_roots` in `config.yaml`; anything else fails with `access_denied`. Hidden folders (`.obsidian/`, `.git/`), `_archive/`, reserved names (`index.md`, `log.md`), non-Markdown files, and all symlinks are never imported.
+- **Destination:** the source folder structure is mirrored under `scope` (e.g. `scope="notes"` + `vault/daily/2026-01-01.md` → `notes/daily/2026-01-01.md`). Destination paths go through the same path/reserved/`_archive/`/symlink checks as the write tools.
+- **Per file:** ordinary frontmatter keys (tags, aliases, custom fields) are preserved; server-owned keys (`status`, `archived_at`, `archived_reason`, `replaced_by`, `generated`, `created_at`, `updated_at`, `import_id`) and identity/ACL/lifecycle-like keys are stripped (listed per file in `stripped_keys`). Missing fields are derived — `title` from the first H1 or the filename, `type` from `doc_type` (default `note`, existing types normalized to canonical lowercase), `description` from the first prose paragraph, `created_at` / `updated_at` from the file's mtime in UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`). The body is kept verbatim. Source YAML is parsed with `yaml.safe_load`; files with invalid frontmatter are skipped (`invalid_frontmatter`).
+- **Conflicts (hard rule):** an existing destination is never overwritten without `overwrite=True`. Any conflict — existing path, case-insensitive duplicate target, or a blocked path — rejects the **whole batch** with error code `conflict` and writes nothing; the error `details` carry the same response shape as the dry run (`would_create` / `would_overwrite` / `would_skip` / `conflicts`). With `overwrite=True` the existing document's `created_at` is kept and `updated_at` is bumped to the import time.
+- **Determinism and batch identity:** files are planned in deterministic path order (case-insensitive). `content_hash` is the SHA-256 of the sorted `path + source SHA-256` lines, so the same input always produces the same hash. `import_id` names the batch (1–64 letters, digits, `_` or `-`); when omitted it is generated. A real run stores `_archive/imports/<import_id>.json` (returned as `manifest_path`) with per-file hashes and pre-import backups for overwritten files.
+- **Dry run (default):** returns the same response shape as a real run — `would_create` / `would_overwrite` / `would_skip` / `conflicts` plus empty `created` / `overwritten` / `skipped` — writes nothing, and surfaces validation/conflict/`access_denied` errors exactly like a real run. A real run (`dry_run=False`) returns `created` / `overwritten` / `skipped`, refreshes the auto-index block of every touched folder (and parent scopes), and appends one `IMPORT` entry per document to `log.md` (`log_entries`).
+- **Undo:** `okf_import_revert(import_id, bundle=None, dry_run=True)` reverts a batch: created documents move to `_archive/<path>` (archive markers added, recoverable with `okf_restore`), overwritten documents return from their pre-import backups, and files changed since the import are skipped (`modified_since_import`) rather than clobbered. A batch can be reverted once; indexes are refreshed and a `REVERT_IMPORT` entry is logged.
+- **Typical onboarding:** put the vault path in `server.import_roots`, run `okf_import(source_dir="<vault>", scope="", dry_run=True)`, review the plan (and any `would_skip` / `stripped_keys`), then call it again with `dry_run=False` and the same `import_id`. The resulting bundle has indexed documents, timestamps, and no `okf_audit` frontmatter/timestamp warnings.
 
 ## Setup
 
@@ -274,6 +319,24 @@ Directly from the virtual environment:
 .venv\Scripts\python -m unittest discover -s test -v    # Windows (PowerShell or cmd)
 ```
 
+Protocol-level end-to-end smoke test: boots an isolated `uvicorn server:app` on a random `127.0.0.1` port with a temporary config, temporary bundles and placeholder tokens, then exercises HTTP/auth, ACLs (`ro`/`rw`/guest), CRUD, move/archive links, indexes, audit, search (fuzzy/pagination), ETag concurrency and the change log over real Streamable HTTP MCP. Exits non-zero on any failure.
+
+```bash
+.venv/bin/python scripts/e2e_smoke.py
+```
+
+## Validating a bundle offline
+
+`scripts/validate_okf.py` is a standalone OKF v0.3 format linter (Python standard library + PyYAML, no server imports) for hand-edited or generated bundles. It checks that every frontmatter block is a YAML mapping, validates `generated`/`verified`/`stale_after`/`superseded_by` shapes and the §8/§9 rules for root `index.md`, subdirectory `index.md`, and `log.md`, and reports broken or escaping in-bundle links as warnings (links inside fenced code blocks and inline code are ignored). Documents under `_archive/` are skipped by default because archived notes carry `status: archived` and may omit `description`; pass `--archive` to include them.
+
+```bash
+.venv/bin/python scripts/validate_okf.py                 # validates ./vault
+.venv/bin/python scripts/validate_okf.py path/to/bundle  # explicit bundle root
+.venv/bin/python scripts/validate_okf.py path/to/bundle --archive
+```
+
+It prints `concepts`, `errors`, and `warnings` counts plus one line per finding, and exits `0` when there are no errors, `1` when any error is found, and `2` if the bundle root does not exist. Unlike `okf_audit` (server-side maintenance report: orphans, stale docs, index markers), this script is a pure format linter and runs without a running server.
+
 ## Troubleshooting & error codes
 
 ### HTTP (transport) errors
@@ -291,12 +354,12 @@ When a tool fails it returns an MCP error result (`isError: true`) whose payload
 
 | Code | Typical cause | Fix |
 | :--- | :--- | :--- |
-| `access_denied` | Write-class tool (`okf_write`, `okf_update`, `okf_move`, `okf_delete`, `okf_reindex`, `okf_import`) on a bundle granted `ro`; targeting reserved paths (`index.md`, `log.md`, anything under `_archive/`), including `okf_browse` on `_archive/`; path traversal, absolute path, hidden path segment, Windows-reserved name, or symlink escaping the bundle; `okf_import` source outside the bundle root and not in `server.import_roots` | Use a bundle granted `rw`, or ask for `rw` in `config.yaml`. Never target reserved paths. Pass bundle-relative POSIX paths (no leading `/`, no `..`, no `.hidden` segments). For `okf_import`, pass a relative path inside the bundle root or add the vault directory to `server.import_roots`. Use `okf_search(include_archived=True)` to inspect archived notes and `okf_reindex` to manage indexes. |
+| `access_denied` | Write-class tool (`okf_write`, `okf_update`, `okf_move`, `okf_delete`, `okf_restore`, `okf_reindex`, `okf_import`, `okf_import_revert`) on a bundle granted `ro`; targeting reserved paths (`index.md`, `log.md`, anything under `_archive/` — `okf_restore` accepts an `_archive/...` source path but no tool may write to or move a document to `_archive/`), including `okf_browse` on `_archive/`; path traversal, absolute path, hidden path segment, Windows-reserved name, or symlink escaping the bundle; `okf_import` source outside the bundle root and not in `server.import_roots` | Use a bundle granted `rw`, or ask for `rw` in `config.yaml`. Never target reserved paths. Pass bundle-relative POSIX paths (no leading `/`, no `..`, no `.hidden` segments). For `okf_import`, pass a relative path inside the bundle root or add the vault directory to `server.import_roots`. Use `okf_search(include_archived=True)` to inspect archived notes, `okf_restore` to bring one back, and `okf_reindex` to manage indexes. |
 | `not_found` | Unknown bundle name, or a bundle not granted to this agent; document, scope, or `replace_links_with` target does not exist | Call `okf_bundles` to list granted bundles and access modes. Check the path in `okf_browse`/`okf_search`; remember `.md` extension and case-insensitive filenames. Archived documents can still be read at `_archive/<original-path>`. |
 | `exists` | `okf_write` target filename (from `title` or `slug`, case-insensitive) already exists and `overwrite` is false | Use `okf_update` to modify the existing document, pass `overwrite=true` to replace it, or choose a different `slug`/title. |
-| `conflict` | `okf_move` destination already exists (case-insensitive) | Choose a different `to_path`, or move/delete the existing destination first. |
-| `validation` | Invalid arguments: `mode` not `replace`/`append` (update) or `archive`/`delete` (delete); empty title; identical source/destination in `okf_move`; `replace_links_with` pointing at the document being removed; unreadable YAML frontmatter in the document being updated; content or file over `server.max_file_bytes` (`Content exceeds size limit ...`, default 512 KB); omitting `bundle` when the agent has no `default_bundle` and cannot infer one | Fix the argument. Split large documents or raise `server.max_file_bytes` in `config.yaml`. Repair broken YAML by hand (tools refuse to update unreadable frontmatter). Set `default_bundle` on the agent or pass `bundle` explicitly. |
-| `stale_version` | `expected_etag` and/or `expected_updated_at` passed to `okf_update`, `okf_move`, or `okf_delete` no longer matches the stored document (another agent changed it) | Nothing was written. Re-read with `okf_read` and retry with the fresh `etag` / `updated_at` (or omit both parameters to return to last-write-wins). |
+| `conflict` | `okf_move` or `okf_restore` destination already exists (case-insensitive); `okf_import` has one or more destination conflicts (existing path, duplicate target, blocked path) and rejects the whole batch (error `details` carry the dry-run plan) | Choose a different `to_path`, pass `overwrite=true` (restore, import), or move/delete the existing destination first. |
+| `validation` | Invalid arguments: `mode` not `replace`/`append` (update) or `archive`/`delete` (delete); empty title; identical source/destination in `okf_move`; `replace_links_with` pointing at the document being removed; invalid `import_id`; unreadable YAML frontmatter in the document being updated; content or file over `server.max_file_bytes` (`Content exceeds size limit ...`, default 512 KB); omitting `bundle` when the agent has no `default_bundle` and cannot infer one | Fix the argument. Split large documents or raise `server.max_file_bytes` in `config.yaml`. Repair broken YAML by hand (tools refuse to update unreadable frontmatter). Set `default_bundle` on the agent or pass `bundle` explicitly. |
+| `stale_version` | `expected_etag` and/or `expected_updated_at` passed to `okf_update`, `okf_move`, `okf_delete`, or `okf_restore` no longer matches the stored document (another agent changed it) | Nothing was written. Re-read with `okf_read` and retry with the fresh `etag` / `updated_at` (or omit both parameters to return to last-write-wins). |
 
 ### Recovering from `okf_audit` findings
 
@@ -306,7 +369,7 @@ When a tool fails it returns an MCP error result (`isError: true`) whose payload
 | `unindexed_documents` | Documents in a scope are missing from that scope's `index.md` | If the index has markers, `okf_reindex(dry_run=false)` (or any write in that scope) updates it. If it is hand-written, add the entry by hand or convert it with `okf_reindex(add_markers=true)`; `index.md` is reserved and cannot be edited with `okf_update`. |
 | `index_missing_markers` | An `index.md` lacks the `<!-- okf:auto-index:start -->` / `<!-- okf:auto-index:end -->` block (or markers are out of order) | Preview with `okf_reindex(add_markers=true, dry_run=true)`, then apply with `okf_reindex(add_markers=true, dry_run=false)`. The block is appended after existing content, so remove any leftover manual list by hand. |
 | `broken_links` | Relative link target does not exist and there is no `_archive/` copy | Fix or replace the link (for `## Related`, `okf_update(links=[...])` rewrites it) or create/restore the target. |
-| `stale_links_to_archive` | Link points at a document that now lives only under `_archive/` | Expected after archiving the target. Repoint the link if you want a clean audit; links are reported with `source`, `target`, and `archived_path`. |
+| `stale_links_to_archive` | Link points at a document that now lives only under `_archive/` | Expected after archiving the target. Restore the target with `okf_restore` (rewrites the links back) or repoint the link if you want a clean audit; links are reported with `source`, `target`, and `archived_path`. |
 | `orphans` | Live document with no incoming relative links | Link to it from another document or from its `index.md` entry. |
 | `frontmatter_issues` | `severity: "error"` means unreadable document or invalid YAML frontmatter; `severity: "warning"` covers missing `title`/`type`/`created_at`/`updated_at`, `non_canonical_doc_type`, frontmatter on `log.md` or a subdirectory `index.md`, and `log.md` entries outside `## YYYY-MM-DD` headings | Fix errors first (repair YAML by hand). Update metadata via `okf_update` (`title`, `doc_type`, `description`, `tags`) or by hand; `okf_reindex` never rewrites document frontmatter. Pass `strict_frontmatter=false` to hide only the timestamp and canonical-type warnings. |
 | `duplicate_titles` / `empty_dirs` / `stale_documents` | Same normalized title used by several documents; empty subdirectories; documents older than `older_than_days` | Rename or merge duplicate titles. Preview pruning with `okf_reindex(prune_empty=true, dry_run=true)` then apply (`okf_move`/`okf_delete` also prune empty dirs). Refresh or archive stale notes. |
