@@ -2047,6 +2047,163 @@ class OKFStore:
                 **self._index_result_fields(index_updated, manual_indexes),
             }
 
+    def restore(
+        self,
+        agent_name: str,
+        *,
+        path: str,
+        to_path: Optional[str] = None,
+        overwrite: bool = False,
+        rewrite_incoming: bool = True,
+        expected_etag: Optional[str] = None,
+        expected_updated_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Restore an archived document from ``_archive/`` back into the live bundle.
+
+        ``path`` must be a Markdown document under ``_archive/``.  By default the
+        document returns to its original bundle-relative path (the archive path
+        without the ``_archive/`` prefix); pass ``to_path`` to restore it to another
+        live path.  If the destination already exists (case-insensitive) this raises
+        ``OKFConflictError`` unless ``overwrite=True``; nothing is written on a
+        conflict.  Frontmatter archive markers (``status``, ``archived_at``,
+        ``archived_reason``) are stripped, ``created_at`` is kept and ``updated_at``
+        is bumped to the restore time.
+
+        Live documents whose links still point at the archived path are reported in
+        ``incoming_links``; with ``rewrite_incoming=True`` (default) those links are
+        rewritten back to the restored live path and the modified files are listed in
+        ``rewritten_back`` / ``incoming_files_updated``.  With
+        ``rewrite_incoming=False`` the links are only reported.  Auto-managed
+        ``index.md`` files for the destination scope are refreshed and a ``RESTORE``
+        entry is appended to ``log.md`` under today's date heading.
+
+        Optional ``expected_etag`` / ``expected_updated_at`` (from a prior ``read()``
+        of the archived copy) guard against restoring a copy that changed since it
+        was read: a mismatch raises ``OKFStaleVersionError`` before any file, link,
+        index or log change.  The response carries the restored document's ``etag``
+        and ``updated_at``.
+        """
+        src_rel = normalize_rel_path(path, expect_md=True)
+        if not _is_archived_path(src_rel):
+            raise OKFError(
+                f"okf_restore requires a path under '{ARCHIVE_DIR}/': '{src_rel}'."
+            )
+        rel_under_archive = src_rel[len(ARCHIVE_DIR) + 1 :]
+        if not rel_under_archive:
+            raise OKFSecurityError(f"Invalid archived path: '{src_rel}'.")
+        dst_rel = (
+            normalize_rel_path(to_path, expect_md=True)
+            if to_path is not None
+            else rel_under_archive
+        )
+        if _is_reserved_doc_path(dst_rel):
+            raise OKFSecurityError(
+                f"Cannot restore a document to reserved path: '{dst_rel}'."
+            )
+
+        lock = get_bundle_lock(self.bundle)
+        with lock:
+            src_abs = self._safe_abs(src_rel)
+            dst_abs = self._safe_abs(dst_rel)
+            if not src_abs.is_file():
+                raise OKFNotFoundError(
+                    f"Archived document '{src_rel}' not found in bundle '{self.bundle.name}'."
+                )
+
+            collision = _resolve_existing_ci_collision(dst_abs.parent, dst_abs.name)
+            if collision is None and dst_abs.exists():
+                collision = dst_abs
+            if collision is not None:
+                existing_rel = collision.relative_to(self.root).as_posix()
+                if not overwrite:
+                    raise OKFConflictError(
+                        f"Destination already exists: '{existing_rel}'. "
+                        "Pass overwrite=True to replace it."
+                    )
+                if not collision.is_file():
+                    raise OKFConflictError(
+                        f"Destination already exists and is not a document: '{existing_rel}'."
+                    )
+
+            raw = self._read_text_limited(src_abs)
+            self._check_expected_version(
+                src_rel,
+                src_abs,
+                raw,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
+
+            # Archived copies keep their outgoing links relative to the original path,
+            # so re-base them from rel_under_archive to the (possibly different) live path.
+            new_src_text, _out_count = rewrite_markdown_links(
+                raw, rel_under_archive, dst_rel, {}
+            )
+            parsed = parse_document(new_src_text)
+            now = _utc_now_iso()
+            if not parsed.fm_error:
+                fm = dict(parsed.frontmatter)
+                for archived_key in ("status", "archived_at", "archived_reason"):
+                    fm.pop(archived_key, None)
+                fm["updated_at"] = now
+                new_src_text = dump_document(fm, parsed.body)
+            restored_etag = document_etag(new_src_text)
+            self._check_write_size(new_src_text)
+
+            # Precompute ALL incoming link rewrites in memory before mutating disk.
+            incoming_links: List[str] = []
+            rewritten_back: List[str] = []
+            pending_updates: List[Tuple[Path, str, str]] = []
+            for other_rel, other_abs in self._iter_docs(include_archived=False):
+                if other_rel.lower() == dst_rel.lower():
+                    continue
+                other_text = self._read_text_limited(other_abs)
+                links_archive = any(
+                    (_resolve_md_link(other_rel, raw_t) or "").lower() == src_rel.lower()
+                    for _lt, raw_t in iter_markdown_links(other_text)
+                )
+                if not links_archive:
+                    continue
+                incoming_links.append(other_rel)
+                if rewrite_incoming:
+                    updated, cnt = rewrite_markdown_links(
+                        other_text, other_rel, other_rel, {src_rel: dst_rel}
+                    )
+                    if cnt > 0:
+                        self._check_write_size(updated)
+                        pending_updates.append((other_abs, other_rel, updated))
+                        rewritten_back.append(other_rel)
+
+            # Commit writes atomically: restore the file, drop the archived copy,
+            # then apply the incoming link rewrites.
+            _atomic_write_text(dst_abs, new_src_text)
+            src_abs.unlink()
+            updated_files: List[str] = []
+            for path_obj, rel_str, text_val in pending_updates:
+                _atomic_write_text(path_obj, text_val)
+                updated_files.append(rel_str)
+
+            idx_result = self._update_scope_chain_indexes(posixpath.dirname(dst_rel))
+            self._append_log(agent_name, "RESTORE", f"{src_rel} -> {dst_rel}")
+
+            return {
+                "bundle": self.bundle.name,
+                "from_path": src_rel,
+                "path": dst_rel,
+                "to_path": dst_rel,
+                "overwritten": collision is not None,
+                "rewrite_incoming": bool(rewrite_incoming),
+                "incoming_rewrite_target": dst_rel if rewrite_incoming else None,
+                "incoming_links": incoming_links,
+                "rewritten_back": rewritten_back,
+                "incoming_files_updated": updated_files,
+                "etag": restored_etag,
+                "updated_at": now,
+                **self._index_result_fields(
+                    idx_result["index_updated"], idx_result["manual_indexes"]
+                ),
+            }
+
     def reindex(
         self,
         agent_name: str,
