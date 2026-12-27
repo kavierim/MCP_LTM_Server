@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import uvicorn
 from dotenv import load_dotenv
@@ -465,6 +465,11 @@ def okf_write(
     slug: Optional[str] = None,
     overwrite: bool = False,
     dry_run: bool = False,
+    status: Optional[str] = None,
+    verified: Optional[Union[Dict[str, str], List[Dict[str, str]]]] = None,
+    stale_after: Optional[str] = None,
+    superseded_by: Optional[str] = None,
+    verify: bool = False,
 ) -> CallToolResult:
     """
     Create a new OKF Markdown document (requires 'rw' access).
@@ -472,6 +477,16 @@ def okf_write(
     Links should be bundle-relative paths (e.g., 'global/uv.md'); they are stored as file-relative Markdown links.
     The response reports 'index_updated' (auto index.md updated) and 'index_warning' when a hand-written
     index.md was skipped and needs a manual entry or okf_reindex(add_markers=true).
+
+    Lifecycle/provenance frontmatter (OKF v0.3 §5): 'status' (draft | stable | deprecated; 'archived'
+    is rejected — use okf_delete(mode='archive')), 'verified' (one {by, at} event mapping or a list;
+    'by' is an OKF §7 actor such as 'human:name' or 'process:nightly', 'at' is an RFC 3339 timestamp
+    and defaults to the server clock), 'stale_after' (RFC 3339 timestamp or date), 'superseded_by'
+    (single concept path) and 'verify=True' (appends a verification event from the caller identity +
+    server clock; the client cannot pick its 'at'). 'generated' is server-set from the caller identity
+    ({by: 'process:<agent>', at: <server clock>}) and cannot be supplied. The response echoes the
+    stored frontmatter under 'frontmatter'.
+
     dry_run=True writes nothing (no file, index.md or log.md change) and returns the same payload with
     'dry_run': true and the would-be 'path'/'action'/'etag'/'updated_at'/'index_updated'; validation errors
     (exists, access_denied, reserved paths, size) are returned exactly as in a real call.
@@ -491,6 +506,11 @@ def okf_write(
             slug=slug,
             overwrite=overwrite,
             dry_run=dry_run,
+            status=status,
+            verified=verified,
+            stale_after=stale_after,
+            superseded_by=superseded_by,
+            verify=verify,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -512,6 +532,11 @@ def okf_update(
     expected_etag: Optional[str] = None,
     expected_updated_at: Optional[str] = None,
     dry_run: bool = False,
+    status: Optional[str] = None,
+    verified: Optional[Union[Dict[str, str], List[Dict[str, str]]]] = None,
+    stale_after: Optional[str] = None,
+    superseded_by: Optional[str] = None,
+    verify: bool = False,
 ) -> CallToolResult:
     """
     Update an existing OKF document (requires 'rw' access).
@@ -522,6 +547,16 @@ def okf_update(
     (response 'snapshot': {revision, revision_path, ts, size, sha256, etag, agent, reason});
     if the effective content (frontmatter without server timestamps + body) equals the stored
     document nothing is written and the response carries 'changed': false (otherwise true).
+
+    Lifecycle/provenance frontmatter (OKF v0.3 §5): 'status' (draft | stable | deprecated; '' removes
+    the key for implicit stable; 'archived' is rejected), 'verified' (replaces the event list with one
+    {by, at} mapping or a list of them), 'verify=True' (appends an event from caller identity + server
+    clock, keeping earlier events), 'stale_after' (RFC 3339 timestamp or date; '' clears) and
+    'superseded_by' (single path; '' clears). None leaves each field untouched. 'generated' is not a
+    parameter: generated.at (and generated.by) moves ONLY when the body content meaningfully changed
+    (whitespace-normalized compare) — format/whitespace-only edits keep it so existing verification
+    events stay current (OKF §5.2/§5.3); updated_at bumps on every real write. The response echoes the
+    stored frontmatter under 'frontmatter'.
 
     Optimistic concurrency (shared bundles): pass 'expected_etag' and/or
     'expected_updated_at' from an earlier okf_read (or from the 'etag'/'updated_at'
@@ -549,6 +584,11 @@ def okf_update(
             expected_etag=expected_etag,
             expected_updated_at=expected_updated_at,
             dry_run=dry_run,
+            status=status,
+            verified=verified,
+            stale_after=stale_after,
+            superseded_by=superseded_by,
+            verify=verify,
         )
         return _ok_result(result)
     except OKFError as exc:
@@ -614,6 +654,9 @@ def okf_delete(
     first and returns it as 'snapshot' (null for archive mode, whose archive copy is the backup).
     When archiving, the file is moved under '_archive/' with status='archived';
     'archived_at' and 'updated_at' are both set to the archive timestamp (and 'archived_reason' when given).
+    If the live document had an explicit 'status' (draft | stable | deprecated), it is recorded as
+    'archived_from_status' so okf_restore restores it; a document without a status gets no
+    'archived_from_status' and comes back without a 'status' key.
     Incoming relative links from live documents are always reported in 'incoming_links'.
     By default (rewrite_incoming=True) archiving rewrites those links to the '_archive/...' path so
     they keep working and okf_audit reports them under 'stale_links_to_archive' instead of broken_links;
@@ -664,7 +707,10 @@ def okf_restore(
     path (the archive path without the '_archive/' prefix); pass 'to_path' to restore it elsewhere.
     If the destination already exists the call fails with error code 'conflict' and writes nothing,
     unless overwrite=True. Archive frontmatter markers ('status', 'archived_at', 'archived_reason',
-    'replaced_by') are removed, 'created_at' is kept and 'updated_at' is bumped.
+    'replaced_by', 'archived_from_status') are removed, 'created_at' is kept and 'updated_at' is bumped.
+    A pre-archive status (draft | stable | deprecated) is restored from 'archived_from_status'; if the
+    document had no explicit status the 'status' key stays absent (implicit stable, never written as
+    'stable'). The response reports the effective 'status' and the stored 'frontmatter'.
     Live documents still linking at the archived path are reported in 'incoming_links'; by default
     (rewrite_incoming=True) those links are rewritten back to the restored live path and listed in
     'rewritten_back' / 'incoming_files_updated' (set rewrite_incoming=False to only report them).
@@ -804,7 +850,10 @@ def okf_audit(
     without marker blocks ('index_missing_markers') or with stale auto-index blocks ('index_stale').
     With strict_frontmatter=True (default) frontmatter_issues also reports warnings for
     missing created_at/updated_at timestamps and non-canonical (not lowercase) doc types;
-    pass strict_frontmatter=False for the legacy timestamp-blind report.
+    pass strict_frontmatter=False for the legacy timestamp-blind report. A live document
+    carrying status 'archived' or 'archived_from_status' is always flagged as a warning
+    (archive-only markers); valid lifecycle/provenance values (status, generated,
+    verified, stale_after, superseded_by) produce no findings.
     Every frontmatter_issues entry has the same shape: path, issue, severity
     ("error" for unreadable documents or invalid YAML frontmatter, "warning" for lint
     findings) and detail (human-readable sentence).
@@ -888,12 +937,15 @@ def okf_import(
 
     Per Markdown file: 'title' from the first H1 (fallback: filename), 'type' from
     'doc_type' (default note) unless already set, 'description' from the first
-    paragraph, 'created_at'/'updated_at' from the file's mtime (UTC ISO-8601).
-    Ordinary frontmatter keys (tags, aliases, custom fields) are preserved;
+    paragraph, 'created_at'/'updated_at' from the file's mtime (UTC ISO-8601), and a
+    server-set 'generated' block ({by: 'process:<agent>', at: <file mtime or import
+    time>}). Ordinary frontmatter keys (tags, aliases, custom fields) are preserved;
     server-owned keys (status, archived_at, archived_reason, replaced_by,
-    generated, created_at, updated_at, import_id) and identity/ACL/lifecycle-like
-    keys are stripped. Hidden folders (.obsidian, .git), _archive/, symlinks,
-    reserved names (index.md, log.md), and non-Markdown files are never imported.
+    archived_from_status, generated, created_at, updated_at, import_id, verified,
+    stale_after, superseded_by) and identity/ACL/lifecycle-like keys are stripped
+    (client-supplied status/generated/etc. are never imported). Hidden folders
+    (.obsidian, .git), _archive/, symlinks, reserved names (index.md, log.md), and
+    non-Markdown files are never imported.
 
     Files are planned in deterministic path order and hashed ('content_hash').
     Any destination conflict (existing path, duplicate target, blocked path)

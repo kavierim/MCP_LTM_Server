@@ -40,14 +40,30 @@ EMPTY_BASELINE_SUMMARY = "(empty bundle)"
 # Single source of truth reused by write/update/move/delete/restore/reindex/import.
 RESERVED_NAMES = RESERVED_FILENAMES | frozenset({ARCHIVE_DIR})
 
-# Frontmatter keys owned by the server. They are never accepted from tool input
-# or from an imported source document; the server sets or clears them itself:
-#   * archive lifecycle markers: status, archived_at, archived_reason, replaced_by
+# Frontmatter keys owned by the server. They are never accepted as arbitrary
+# frontmatter input or from an imported source document; the server sets or
+# clears them itself (through validated tool parameters where #48 defines one):
+#   * archive lifecycle markers: status, archived_at, archived_reason, replaced_by,
+#     archived_from_status
+#   * lifecycle/provenance fields (#48): verified, stale_after, superseded_by
 #   * provenance/batch markers: generated, import_id
 #   * timestamps: created_at, updated_at
 ARCHIVE_MARKER_FIELDS = ("status", "archived_at", "archived_reason", "replaced_by")
+ARCHIVED_FROM_STATUS_KEY = "archived_from_status"
+# OKF v0.3 §5.4 lifecycle values accepted from tool input (never "archived").
+LIFECYCLE_STATUS_VALUES = ("draft", "stable", "deprecated")
+DEFAULT_STATUS = "stable"
 SERVER_OWNED_FRONTMATTER_KEYS = frozenset(ARCHIVE_MARKER_FIELDS) | frozenset(
-    {"generated", "created_at", "updated_at", "import_id"}
+    {
+        "generated",
+        "created_at",
+        "updated_at",
+        "import_id",
+        "verified",
+        "stale_after",
+        "superseded_by",
+        ARCHIVED_FROM_STATUS_KEY,
+    }
 )
 # Imported Markdown trees are untrusted input: keys that look like identity,
 # ACL, or lifecycle metadata are dropped so they cannot be injected into a
@@ -303,6 +319,184 @@ def _parse_iso_dt(value: Any) -> Optional[datetime]:
         except ValueError:
             return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+_ACTOR_SLASH_RE = re.compile(r"^[^\s/:]+/[^\s/]+$")
+_ACTOR_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s]+$")
+_RFC3339_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_RFC3339_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _actor_from_agent(agent_name: str) -> str:
+    """OKF v0.3 §7 actor string for the authenticated caller.
+
+    MCP agent names are plain identifiers (``coder``, ``agent-a``); they are
+    emitted as the §7 ``process:<id>`` scheme. A caller already shaped like a
+    §7 actor (``human:reviewer``, ``producer/1.0``) is kept as-is.
+    """
+    name = str(agent_name or "").strip()
+    if _ACTOR_SLASH_RE.match(name) or _ACTOR_SCHEME_RE.match(name):
+        return name
+    return f"process:{name}"
+
+
+def _validate_actor(value: Any, field: str = "actor") -> str:
+    """Validate an OKF v0.3 §7 actor string (``producer/version`` or ``scheme:id``)."""
+    if not isinstance(value, str):
+        raise OKFError(
+            f"Invalid {field}: expected an OKF §7 actor string such as "
+            "'human:name', 'process:nightly' or 'agent/1.0'."
+        )
+    text = value.strip()
+    if not text or re.search(r"\s", text):
+        raise OKFError(
+            f"Invalid {field}: {value!r} is not an OKF §7 actor string "
+            "(expected '<producer>/<version>' or '<scheme>:<id>' without whitespace)."
+        )
+    if not (_ACTOR_SLASH_RE.match(text) or _ACTOR_SCHEME_RE.match(text)):
+        raise OKFError(
+            f"Invalid {field}: {value!r} is not an OKF §7 actor string "
+            "(expected '<producer>/<version>' or '<scheme>:<id>')."
+        )
+    return text
+
+
+def _validate_rfc3339(value: Any, field: str) -> str:
+    """Validate an RFC 3339 date-time (with offset) or date string; return it stripped."""
+    if not isinstance(value, str):
+        raise OKFError(f"Invalid {field}: expected an RFC 3339 timestamp or date string.")
+    text = value.strip()
+    if _RFC3339_DATE_RE.match(text):
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise OKFError(f"Invalid {field}: {value!r} is not a valid RFC 3339 date.") from None
+        return text
+    if _RFC3339_TS_RE.match(text):
+        normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            dt = datetime.fromisoformat(normalized)
+        except ValueError:
+            raise OKFError(
+                f"Invalid {field}: {value!r} is not a valid RFC 3339 timestamp."
+            ) from None
+        if dt.tzinfo is None:
+            raise OKFError(
+                f"Invalid {field}: {value!r} must carry a UTC offset (e.g. 'Z' or '+02:00')."
+            )
+        return text
+    raise OKFError(
+        f"Invalid {field}: {value!r} is not an RFC 3339 timestamp "
+        "(e.g. '2026-06-30T14:00:00Z') or date ('2026-06-30')."
+    )
+
+
+def _validate_status_input(value: Any) -> str:
+    """Validate a ``status`` argument; return '' for an explicit clear request."""
+    if not isinstance(value, str):
+        raise OKFError("Invalid status: expected one of 'draft', 'stable', 'deprecated'.")
+    text = value.strip()
+    if not text:
+        return ""
+    if text == "archived":
+        raise OKFError(
+            "Invalid status 'archived': that value is reserved for okf_delete(mode='archive')."
+        )
+    if text not in LIFECYCLE_STATUS_VALUES:
+        raise OKFError(
+            f"Invalid status {text!r}: expected one of 'draft', 'stable', 'deprecated'."
+        )
+    return text
+
+
+def _validate_stale_after_input(value: Any) -> str:
+    """Validate a ``stale_after`` argument (RFC 3339 timestamp or date); '' clears it."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise OKFError("Invalid stale_after: expected an RFC 3339 timestamp or date string.")
+    if not value.strip():
+        return ""
+    return _validate_rfc3339(value, "stale_after")
+
+
+def _validate_superseded_by_input(value: Any) -> str:
+    """Validate a ``superseded_by`` argument (single path per §6.2); '' clears it."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise OKFError("Invalid superseded_by: expected a single path string.")
+    text = value.strip()
+    if not text:
+        return ""
+    if any(ch.isspace() for ch in text) or any(ord(ch) < 32 for ch in text):
+        raise OKFError(
+            "Invalid superseded_by: path must be a single string without whitespace "
+            "(percent-encode spaces)."
+        )
+    if "://" not in text:
+        if "\\" in text:
+            raise OKFError("Invalid superseded_by: use forward slashes ('/') in paths.")
+        if any(segment == ".." for segment in text.split("/")):
+            raise OKFError("Invalid superseded_by: path must not contain '..' segments.")
+    return text
+
+
+def _normalize_verified_input(value: Any, *, default_at: str) -> List[Dict[str, str]]:
+    """Normalize a ``verified`` argument into a list of ``{by, at}`` events (§5.2).
+
+    Accepts one event mapping or a list of mappings; ``at`` defaults to the
+    server clock when omitted and is validated as RFC 3339 when supplied.
+    """
+    if value is None:
+        return []
+    items = value if isinstance(value, list) else [value]
+    events: List[Dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise OKFError(
+                "Invalid verified: expected a {by, at} mapping or a list of {by, at} mappings."
+            )
+        extra = set(item) - {"by", "at"}
+        if extra:
+            raise OKFError(
+                f"Invalid verified event: unexpected key(s) {sorted(extra)}; "
+                "only 'by' and 'at' are allowed."
+            )
+        if "by" not in item:
+            raise OKFError("Invalid verified event: 'by' is required (an OKF §7 actor string).")
+        by = _validate_actor(item.get("by"), "verified.by")
+        at_raw = item.get("at")
+        if at_raw is None or (isinstance(at_raw, str) and not at_raw.strip()):
+            at = default_at
+        else:
+            at = _validate_rfc3339(at_raw, "verified.at")
+        events.append({"by": by, "at": at})
+    return events
+
+
+def _existing_verified_events(value: Any) -> List[Dict[str, str]]:
+    """Best-effort read of stored ``verified`` events (lenient on hand-written input)."""
+    items = value if isinstance(value, list) else ([value] if isinstance(value, dict) else [])
+    events: List[Dict[str, str]] = []
+    for item in items:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("by"), str)
+            and isinstance(item.get("at"), str)
+            and item["by"].strip()
+            and item["at"].strip()
+        ):
+            events.append({"by": item["by"], "at": item["at"]})
+    return events
+
+
+def _normalized_body_for_change(text: str) -> str:
+    """Whitespace-normalized body text used to detect *meaningful* content edits (§5.2)."""
+    clean = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return " ".join(clean.split())
 
 
 def _parse_log_bound(value: Any, *, end_of_day: bool, name: str) -> datetime:
@@ -3157,6 +3351,32 @@ class OKFStore:
                                     ),
                                 }
                             )
+                # Archive markers must never survive on a live document (#48).
+                live_status = parsed.frontmatter.get("status")
+                if isinstance(live_status, str) and live_status.strip() == "archived":
+                    frontmatter_issues.append(
+                        {
+                            "path": rel,
+                            "issue": "archived_status_on_live_document",
+                            "severity": "warning",
+                            "detail": (
+                                "Live document carries status 'archived'; archived copies "
+                                "belong under _archive/ (use okf_delete / okf_restore)."
+                            ),
+                        }
+                    )
+                if ARCHIVED_FROM_STATUS_KEY in parsed.frontmatter:
+                    frontmatter_issues.append(
+                        {
+                            "path": rel,
+                            "issue": "archived_from_status_on_live_document",
+                            "severity": "warning",
+                            "detail": (
+                                f"Live document carries '{ARCHIVED_FROM_STATUS_KEY}', an "
+                                "archive-only marker removed by okf_restore."
+                            ),
+                        }
+                    )
 
             title = _extract_title(parsed.frontmatter, parsed.body, rel)
             norm_t = slugify(title)
@@ -3365,8 +3585,21 @@ class OKFStore:
         slug: Optional[str] = None,
         overwrite: bool = False,
         dry_run: bool = False,
+        status: Optional[str] = None,
+        verified: Optional[Any] = None,
+        stale_after: Optional[str] = None,
+        superseded_by: Optional[str] = None,
+        verify: bool = False,
     ) -> Dict[str, Any]:
         """Create (or overwrite) a document; updates the index.md chain and log.md.
+
+        Lifecycle/provenance frontmatter (#48, OKF v0.3 §5): optional ``status``
+        (``draft`` | ``stable`` | ``deprecated``), ``verified`` (one ``{by, at}``
+        event or a list of them), ``stale_after`` (RFC 3339 timestamp or date),
+        ``superseded_by`` (single path) and ``verify=True`` (appends a
+        verification event from the caller identity + server clock). ``generated``
+        is always set from the caller identity (``process:<agent>``) and the
+        server clock. ``archived`` is rejected as a status value.
 
         With ``dry_run=True`` nothing is written (no file, index, or log change):
         validation (``exists`` / size / reserved paths) runs exactly as in a real
@@ -3376,6 +3609,11 @@ class OKFStore:
         clean_title = (title or "").strip()
         if not clean_title:
             raise OKFError("Title must not be empty.")
+        if not isinstance(verify, bool):
+            raise OKFError("Invalid verify: expected a boolean.")
+        norm_status = _validate_status_input(status) if status is not None else ""
+        norm_stale_after = _validate_stale_after_input(stale_after)
+        norm_superseded_by = _validate_superseded_by_input(superseded_by)
         norm_scope = normalize_rel_path(scope, allow_empty=True)
         if _is_archived_path(norm_scope):
             raise OKFSecurityError("Cannot write directly into _archive/.")
@@ -3416,7 +3654,24 @@ class OKFStore:
                 fm["tags"] = norm_tags
             if resource:
                 fm["resource"] = resource.strip()
-            fm.update(_server_owned_frontmatter(created_at=created_at, updated_at=now))
+            actor = _actor_from_agent(agent_name)
+            verified_events = _normalize_verified_input(verified, default_at=now)
+            if verify:
+                verified_events.append({"by": actor, "at": now})
+            server_fields: Dict[str, Any] = {
+                "generated": {"by": actor, "at": now},
+                "created_at": created_at,
+                "updated_at": now,
+            }
+            if norm_status:
+                server_fields["status"] = norm_status
+            if verified_events:
+                server_fields["verified"] = verified_events
+            if norm_stale_after:
+                server_fields["stale_after"] = norm_stale_after
+            if norm_superseded_by:
+                server_fields["superseded_by"] = norm_superseded_by
+            fm.update(_server_owned_frontmatter(**server_fields))
 
             body = (content or "").replace("\r\n", "\n").replace("\r", "\n")
             if not body.lstrip().startswith("# "):
@@ -3453,6 +3708,7 @@ class OKFStore:
                 "type": fm["type"],
                 "etag": document_etag(rendered),
                 "updated_at": now,
+                "frontmatter": fm,
                 **self._index_result_fields(
                     idx_result["index_updated"], idx_result["manual_indexes"]
                 ),
@@ -3474,8 +3730,23 @@ class OKFStore:
         expected_etag: Optional[str] = None,
         expected_updated_at: Optional[str] = None,
         dry_run: bool = False,
+        status: Optional[str] = None,
+        verified: Optional[Any] = None,
+        stale_after: Optional[str] = None,
+        superseded_by: Optional[str] = None,
+        verify: bool = False,
     ) -> Dict[str, Any]:
         """Update an existing document.
+
+        Lifecycle/provenance frontmatter (#48, OKF v0.3 §5): ``status``
+        (``draft`` | ``stable`` | ``deprecated``; ``""`` removes the key),
+        ``verified`` (replaces the event list; one ``{by, at}`` mapping or a
+        list), ``verify=True`` (appends an event from caller identity + server
+        clock), ``stale_after`` (RFC 3339 timestamp or date; ``""`` clears) and
+        ``superseded_by`` (single path; ``""`` clears). ``None`` leaves a field
+        untouched. ``generated.at`` / ``generated.by`` are refreshed only when
+        the body content meaningfully changed (whitespace-normalized compare);
+        whitespace/format-only edits keep ``generated`` untouched.
 
         ``expected_etag`` / ``expected_updated_at`` (both optional, from a
         prior ``read()``) enable optimistic concurrency: if the stored document
@@ -3490,6 +3761,17 @@ class OKFStore:
         """
         if mode not in ("replace", "append"):
             raise OKFError("Invalid mode: expected 'replace' or 'append'.")
+        if not isinstance(verify, bool):
+            raise OKFError("Invalid verify: expected a boolean.")
+        status_given = status is not None
+        norm_status = _validate_status_input(status) if status_given else ""
+        stale_after_given = stale_after is not None
+        norm_stale_after = _validate_stale_after_input(stale_after) if stale_after_given else ""
+        superseded_by_given = superseded_by is not None
+        norm_superseded_by = (
+            _validate_superseded_by_input(superseded_by) if superseded_by_given else ""
+        )
+        verified_given = verified is not None
         norm_path = normalize_rel_path(rel_path)
         if _is_reserved_doc_path(norm_path):
             raise OKFSecurityError(f"Reserved path cannot be modified via okf_update: '{norm_path}'.")
@@ -3540,12 +3822,34 @@ class OKFStore:
                     fm.pop("resource", None)
 
             now = _utc_now_iso()
-            server_fields: Dict[str, Any] = {"updated_at": now}
-            if not str(fm.get("created_at") or "").strip():
-                # Backfilled created_at for legacy documents: prefer the file's mtime
-                # over the call time so old documents do not look freshly created.
-                server_fields["created_at"] = _iso_from_mtime(abs_path) or now
-            fm.update(_server_owned_frontmatter(**server_fields))
+            actor = _actor_from_agent(agent_name)
+            if status_given:
+                if norm_status:
+                    fm["status"] = norm_status
+                else:
+                    fm.pop("status", None)
+            if verified_given or verify:
+                events = (
+                    _normalize_verified_input(verified, default_at=now)
+                    if verified_given
+                    else _existing_verified_events(fm.get("verified"))
+                )
+                if verify:
+                    events.append({"by": actor, "at": now})
+                if events:
+                    fm["verified"] = events
+                else:
+                    fm.pop("verified", None)
+            if stale_after_given:
+                if norm_stale_after:
+                    fm["stale_after"] = norm_stale_after
+                else:
+                    fm.pop("stale_after", None)
+            if superseded_by_given:
+                if norm_superseded_by:
+                    fm["superseded_by"] = norm_superseded_by
+                else:
+                    fm.pop("superseded_by", None)
 
             body = parsed.body.replace("\r\n", "\n").replace("\r", "\n")
             if content is not None:
@@ -3568,6 +3872,20 @@ class OKFStore:
             if links is not None:
                 link_entries = self._build_link_entries(norm_path, links)
                 body = _upsert_related_section(body, link_entries)
+
+            # §5.2: generated.at (and generated.by) move only on a meaningful
+            # content change; whitespace/format-only edits keep them untouched.
+            meaningful_body_change = _normalized_body_for_change(
+                parsed.body
+            ) != _normalized_body_for_change(body)
+            server_fields: Dict[str, Any] = {"updated_at": now}
+            if not str(fm.get("created_at") or "").strip():
+                # Backfilled created_at for legacy documents: prefer the file's mtime
+                # over the call time so old documents do not look freshly created.
+                server_fields["created_at"] = _iso_from_mtime(abs_path) or now
+            if meaningful_body_change:
+                server_fields["generated"] = {"by": actor, "at": now}
+            fm.update(_server_owned_frontmatter(**server_fields))
 
             rendered = dump_document(fm, body)
             self._check_write_size(rendered)
@@ -3604,6 +3922,7 @@ class OKFStore:
                     "snapshot": None,
                     "etag": current_version["etag"],
                     "updated_at": current_version["updated_at"],
+                    "frontmatter": parsed.frontmatter,
                     **self._index_result_fields(False, []),
                 }
 
@@ -3641,6 +3960,7 @@ class OKFStore:
                 "snapshot": snapshot,
                 "etag": document_etag(rendered),
                 "updated_at": now,
+                "frontmatter": fm,
                 **self._index_result_fields(
                     idx_result["index_updated"], idx_result["manual_indexes"]
                 ),
@@ -3907,11 +4227,19 @@ class OKFStore:
                 if not parsed.fm_error:
                     fm = dict(parsed.frontmatter)
                     now = _utc_now_iso()
+                    prior_status = fm.get("status")
+                    fm.pop(ARCHIVED_FROM_STATUS_KEY, None)
                     archive_fields: Dict[str, Any] = {
                         "status": "archived",
                         "archived_at": now,
                         "updated_at": now,
                     }
+                    # Remember a status only when one was actually set (#48); an
+                    # unset status is implicit stable and stays unset on restore.
+                    if isinstance(prior_status, str):
+                        prior_text = prior_status.strip()
+                        if prior_text and prior_text != "archived":
+                            archive_fields[ARCHIVED_FROM_STATUS_KEY] = prior_text
                     if reason:
                         archive_fields["archived_reason"] = reason.strip()
                     if redirect_rel:
@@ -4025,8 +4353,12 @@ class OKFStore:
         ``OKFConflictError`` unless ``overwrite=True``; nothing is written on a
         conflict.  Frontmatter archive markers (the shared
         ``ARCHIVE_MARKER_FIELDS``: ``status``, ``archived_at``,
-        ``archived_reason``, ``replaced_by``) are stripped, ``created_at`` is
-        kept and ``updated_at`` is bumped to the restore time.
+        ``archived_reason``, ``replaced_by``, plus ``archived_from_status``)
+        are stripped, ``created_at`` is kept and ``updated_at`` is bumped to the
+        restore time. A pre-archive ``status`` (``draft`` / ``stable`` /
+        ``deprecated``) recorded in ``archived_from_status`` is restored (#48);
+        when the document had no explicit status, the ``status`` key stays
+        absent (implicit ``stable``).
 
         Live documents whose links still point at the archived path are reported in
         ``incoming_links``; with ``rewrite_incoming=True`` (default) those links are
@@ -4106,11 +4438,21 @@ class OKFStore:
             )
             parsed = parse_document(new_src_text)
             now = _utc_now_iso()
+            restored_fm: Dict[str, Any] = parsed.frontmatter
             if not parsed.fm_error:
                 fm = dict(parsed.frontmatter)
+                prior_status = fm.get(ARCHIVED_FROM_STATUS_KEY)
                 for archived_key in ARCHIVE_MARKER_FIELDS:
                     fm.pop(archived_key, None)
+                fm.pop(ARCHIVED_FROM_STATUS_KEY, None)
+                # Restore the pre-archive status (#48). An unset prior status
+                # stays unset (implicit stable): never write status: stable.
+                if isinstance(prior_status, str):
+                    prior_text = prior_status.strip()
+                    if prior_text and prior_text != "archived":
+                        fm["status"] = prior_text
                 fm.update(_server_owned_frontmatter(updated_at=now))
+                restored_fm = fm
                 new_src_text = dump_document(fm, parsed.body)
             restored_etag = document_etag(new_src_text)
             self._check_write_size(new_src_text)
@@ -4172,6 +4514,8 @@ class OKFStore:
                 "incoming_files_updated": updated_files,
                 "etag": restored_etag,
                 "updated_at": now,
+                "status": restored_fm.get("status", DEFAULT_STATUS),
+                "frontmatter": restored_fm,
                 **self._index_result_fields(
                     idx_result["index_updated"], idx_result["manual_indexes"]
                 ),
@@ -4266,7 +4610,12 @@ class OKFStore:
             if not parsed.fm_error:
                 fm = dict(parsed.frontmatter)
                 for archived_key in ARCHIVE_MARKER_FIELDS:
+                    # A live document's own status value is restored with the
+                    # snapshot (#48); archive markers (status: archived etc.) are not.
+                    if archived_key == "status" and fm.get("status") in LIFECYCLE_STATUS_VALUES:
+                        continue
                     fm.pop(archived_key, None)
+                fm.pop(ARCHIVED_FROM_STATUS_KEY, None)
                 fm.update(_server_owned_frontmatter(updated_at=now))
                 restored_text = dump_document(fm, parsed.body)
             else:
@@ -4563,10 +4912,14 @@ class OKFStore:
           ``type`` from ``doc_type`` (default ``note``) unless already set,
           ``description`` from the first prose paragraph, and
           ``created_at``/``updated_at`` from the file's mtime (UTC ISO-8601).
-          Source frontmatter is parsed with ``yaml.safe_load``; ordinary keys
-          (``tags``, ``aliases``, custom fields) are preserved, while
-          ``SERVER_OWNED_FRONTMATTER_KEYS`` and identity/ACL/lifecycle-looking
-          keys are stripped (reported in ``stripped_keys``).
+          ``generated`` is set by the server from the caller identity
+          (``process:<agent>``) — new documents use the file mtime (or the import
+          time), overwrites keep an existing ``generated`` block only when the
+          body did not meaningfully change. Source frontmatter is parsed with
+          ``yaml.safe_load``; ordinary keys (``tags``, ``aliases``, custom
+          fields) are preserved, while ``SERVER_OWNED_FRONTMATTER_KEYS`` and
+          identity/ACL/lifecycle-looking keys are stripped (reported in
+          ``stripped_keys``).
         * Hidden folders (``.obsidian``, ``.git``), ``_archive/``, symlinks,
           non-Markdown files and reserved names (``RESERVED_NAMES``) are never
           imported. Destination paths mirror the source tree under ``scope``.
@@ -4711,11 +5064,13 @@ class OKFStore:
                 source_mtime = _iso_from_mtime(src_abs)
 
                 existing_fm: Dict[str, Any] = {}
+                existing_body = ""
                 if existing is not None and existing.is_file():
                     try:
                         ex_parsed = parse_document(self._read_text_limited(existing))
                         if not ex_parsed.fm_error:
                             existing_fm = ex_parsed.frontmatter
+                            existing_body = ex_parsed.body
                     except OKFError:
                         existing_fm = {}
 
@@ -4741,11 +5096,33 @@ class OKFStore:
                 else:
                     created_at = source_mtime or now
                     updated_at = source_mtime or now
+                # Provenance (#48): imported documents carry a server-set
+                # generated block; an overwrite keeps the old generated block
+                # only when the imported body did not meaningfully change.
+                actor = _actor_from_agent(agent_name)
+                old_generated = existing_fm.get("generated")
+                keep_old_generated = (
+                    existing is not None
+                    and isinstance(old_generated, dict)
+                    and isinstance(old_generated.get("by"), str)
+                    and bool(old_generated.get("by", "").strip())
+                    and isinstance(old_generated.get("at"), str)
+                    and bool(old_generated.get("at", "").strip())
+                    and _normalized_body_for_change(existing_body)
+                    == _normalized_body_for_change(body)
+                )
+                if keep_old_generated:
+                    generated = dict(old_generated)  # type: ignore[arg-type]
+                elif existing is not None:
+                    generated = {"by": actor, "at": now}
+                else:
+                    generated = {"by": actor, "at": source_mtime or now}
                 fm.update(
                     _server_owned_frontmatter(
                         created_at=created_at,
                         updated_at=updated_at,
                         import_id=import_id,
+                        generated=generated,
                     )
                 )
 

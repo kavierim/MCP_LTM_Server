@@ -34,13 +34,19 @@ Every non-reserved Markdown document starts with a YAML mapping delimited by `--
 | `resource` | When provided | Optional URI identifying the underlying asset. Passing `resource=""` to `okf_update` removes it. |
 | `created_at` | Always on create | UTC RFC 3339 timestamp `YYYY-MM-DDTHH:MM:SSZ`. Preserved on update; for legacy documents missing it, `okf_update` and archive backfill it from the file's mtime instead of the call time. |
 | `updated_at` | Always | Refreshed on every `okf_update`, `okf_move`, archive, and `okf_restore`. Used as the version timestamp returned by `okf_read` / `okf_search` when present. |
-| unknown keys | Preserved untouched | `okf_update` only modifies the keys above (plus archive keys below); all other frontmatter keys are round-tripped. This includes OKF provenance/trust/lifecycle/freshness keys such as `sources`, `generated`, `verified`, `status`, `stale_after`, and `superseded_by`, and any `x-` extension keys — the server neither validates nor updates them, except that archiving sets `status`. |
+| `generated` | Server, on create | `{by, at}`: `by` is the caller's OKF §7 actor string (`process:<agent name>`), `at` the server clock. On `okf_update` it moves **only** when the body content meaningfully changed (whitespace-normalized compare); format/whitespace-only edits keep `generated.at` so existing verification events stay current (§5.2/§5.3). `generated` is never a tool parameter. |
+| `status` | Optional (`status=`) | `draft` \| `stable` \| `deprecated` (§5.4). Absent means `stable`; `archived` is rejected (use `okf_delete(mode="archive")`). Writing `status: stable` stores it explicitly (a semantic no-op with the absent default). `okf_update(status="")` removes the key. |
+| `verified` | Optional (`verified=`, `verify=true`) | List of `{by, at}` verification events (§5.2); a single mapping is normalized to a one-element list. `by` is an OKF §7 actor (`human:<id>`, `team:<id>`, `process:<id>`, `<producer>/<version>`); `at` is an RFC 3339 timestamp (defaults to the server clock when omitted). `verify=true` appends an event from the caller identity + server clock (the client cannot choose its `at`); `verified=[]` clears the key. |
+| `stale_after` | Optional (`stale_after=`) | RFC 3339 timestamp or date (§5.5); the document is stale at or after it. `okf_update(stale_after="")` removes it. |
+| `superseded_by` | Optional (`superseded_by=`) | Single concept path (§6.2, e.g. `notes/newer.md`); meaningful with `status: deprecated`. `okf_update(superseded_by="")` removes it. |
+| unknown keys | Preserved untouched | `okf_update` only modifies the keys above (plus archive keys below); all other frontmatter keys are round-tripped, including `sources`, custom `x-` extension keys, and any unknown metadata. The server-owned lifecycle/provenance keys (`status`, `generated`, `verified`, `stale_after`, `superseded_by`, timestamps, archive markers) are written only through the validated tool parameters above (or server events like archiving). |
 
 Archive-specific keys set by `okf_delete(mode="archive")` (removed again by `okf_restore`, which keeps `created_at` and clears `replaced_by` along with the other archive markers):
 
 | Field | Value |
 | :--- | :--- |
 | `status` | `archived` |
+| `archived_from_status` | The prior explicit `status` (`draft` \| `stable` \| `deprecated`), added **only when the live document had a `status` key**; omitted for documents with implicit `stable`. |
 | `archived_at` | Archive timestamp (UTC RFC 3339) |
 | `updated_at` | Same as `archived_at` |
 | `archived_reason` | Added only when a `reason` argument is passed |
@@ -76,6 +82,22 @@ Body in Markdown.
 ```
 
 `okf_write` and `okf_update` prepend `# <title>` to the body when it does not already start with an H1. Passing `links` (or `okf_update(links=[...])`) replaces or creates the `## Related` section with a bullet list of relative links; `okf_update` with `links=None` leaves it alone, and `links=[]` removes the section. There is no `links` frontmatter key: links live in the Markdown body, and `okf_read` returns them parsed under `links`. Unknown hand-written frontmatter keys are ignored by link auditing and preserved on update.
+
+### Lifecycle and provenance (`#48`)
+
+`okf_write` / `okf_update` accept the OKF v0.3 §5 lifecycle and provenance fields directly instead of leaving them to hand edits:
+
+| Parameter | Values | Notes |
+| :--- | :--- | :--- |
+| `status` | `draft` \| `stable` \| `deprecated` | `archived` is rejected with a validation error (`okf_delete(mode="archive")` owns that value). `okf_update(status="")` removes the key (implicit `stable`). |
+| `verified` | `{by, at}` or a list of them | `by` is a §7 actor (`human:<id>`, `team:<id>`, `process:<id>`, `<producer>/<version>`); `at` is an RFC 3339 timestamp and defaults to the server clock. Replaces the stored list; `verified=[]` clears it. |
+| `verify` | `true` / `false` | Convenience flag: appends one event `{by: "process:<agent>", at: <server clock>}` (caller identity + server clock; the client cannot pick `at`). `okf_update(verify=true)` keeps earlier events. |
+| `stale_after` | RFC 3339 timestamp or `YYYY-MM-DD` | `okf_update(stale_after="")` removes it. |
+| `superseded_by` | single path (e.g. `notes/newer.md`) | `okf_update(superseded_by="")` removes it. |
+
+`generated` is not a parameter: the server sets `generated: {by: "process:<agent>", at: <server clock>}` on `okf_write` and `okf_import`, and on `okf_update` it bumps `generated.at`/`generated.by` **only when the body content meaningfully changed** (whitespace-normalized comparison). Whitespace-, format- or metadata-only updates keep `generated` untouched (so existing verification events stay current, §5.3) while `updated_at` still bumps. Responses of `okf_write` / `okf_update` / `okf_restore` echo the stored frontmatter under `frontmatter` (update also reports `changed`).
+
+`okf_audit` flags two invalid live-document states as warnings — `archived_status_on_live_document` (`status: archived` outside `_archive/`) and `archived_from_status_on_live_document` — and reports nothing for valid lifecycle/provenance values. `okf_import` keeps stripping all server-owned keys from source frontmatter (client `status`, `generated`, `verified`, `stale_after`, `superseded_by` etc. are dropped and listed in `stripped_keys`) and then writes its own `generated` block.
 
 ## Canonical `doc_type` values
 
@@ -156,7 +178,7 @@ Recovery workflow:
 
 - `source_dir` is relative to the bundle root (`""` = bundle root) or absolute inside the bundle root / a `server.import_roots` directory.
 - Destination paths mirror the source tree under `scope`; path, reserved-name, `_archive/` and symlink checks are the same as for the write tools.
-- Per file: ordinary frontmatter keys (tags, aliases, custom fields) are preserved; server-owned keys (`status`, `archived_at`, `archived_reason`, `replaced_by`, `generated`, `created_at`, `updated_at`, `import_id`) and identity/ACL/lifecycle-like keys are stripped and reported in `stripped_keys`. Missing `title` (first H1, else filename), `type` (`doc_type` or existing, normalized lowercase), `description` (first paragraph), `created_at` / `updated_at` (file mtime, UTC ISO-8601) are added. Body stays verbatim. YAML is read with `yaml.safe_load`.
+- Per file: ordinary frontmatter keys (tags, aliases, custom fields) are preserved; server-owned keys (`status`, `archived_at`, `archived_reason`, `replaced_by`, `archived_from_status`, `generated`, `created_at`, `updated_at`, `import_id`, `verified`, `stale_after`, `superseded_by`) and identity/ACL/lifecycle-like keys are stripped and reported in `stripped_keys`. Missing `title` (first H1, else filename), `type` (`doc_type` or existing, normalized lowercase), `description` (first paragraph), `created_at` / `updated_at` (file mtime, UTC ISO-8601) and a server-set `generated` block (`{by: "process:<agent>", at: <file mtime or import time>}`) are added. Body stays verbatim. YAML is read with `yaml.safe_load`.
 - Hidden dirs (`.obsidian/`, `.git/`), `_archive/`, `index.md`, `log.md`, symlinks and non-Markdown files are never imported. Files with invalid YAML frontmatter are reported in `would_skip` / `skipped` with `reason: "invalid_frontmatter"`.
 - **Hard conflict rule:** existing destinations are never overwritten without `overwrite=true`. Any conflict (existing path, duplicate case-insensitive target, blocked path) rejects the **whole batch** with error code `conflict` and writes nothing; `error.details` carries the dry-run plan (`would_create` / `would_overwrite` / `would_skip` / `conflicts`). With `overwrite=true` the existing `created_at` is kept and `updated_at` is bumped.
 - **Deterministic + reversible batch:** files are planned in deterministic path order; `content_hash` is the SHA-256 over the sorted `path + source SHA-256` lines. `import_id` (1–64 letters, digits, `_` or `-`, generated when omitted) names the batch; a real run writes `_archive/imports/<import_id>.json` with per-file hashes and pre-import backups for overwritten files.
@@ -177,14 +199,14 @@ Validation and preconditions are identical to a real call: `exists`, `conflict`,
 ## `_archive/` and archiving
 
 - `okf_delete(path)` defaults to `mode="archive"`: the file is moved to `_archive/<original-path>`. If that path is already occupied, the archive copy gets a `-YYYYMMDDTHHMMSSZ` suffix before `.md`.
-- Archiving rewrites the document's frontmatter (`status: archived`, `archived_at`, `updated_at`; optional `archived_reason` / `replaced_by`) and logs the action.
+- Archiving rewrites the document's frontmatter (`status: archived`, `archived_at`, `updated_at`; optional `archived_reason` / `replaced_by`; `archived_from_status` records the prior explicit `status` when one was set) and logs the action.
 - Live documents that link to the removed path are detected and returned in `incoming_links`:
   - default `rewrite_incoming=true`: those relative links are rewritten to the archived copy (`_archive/...` relative to the source file) and listed in `incoming_files_updated`;
   - `rewrite_incoming=false`: links are reported but left untouched;
   - `replace_links_with="other/live.md"`: takes precedence and redirects incoming links to that live document instead (useful when merging notes).
 - Archived documents remain readable at their archived path, log entries remain, and `okf_audit` classifies any link whose target exists only under `_archive/` as `stale_links_to_archive` (with `source`, `target`, `archived_path`) rather than `broken_links`.
 - `okf_delete(mode="delete")` permanently removes the file (no archive copy); the removed content is snapshotted first under `_archive/revisions/` (`snapshot` in the response).
-- `okf_restore(path="_archive/<original-path>")` undoes an archive: the file moves back to its original path (or `to_path`), `status` / `archived_at` / `archived_reason` / `replaced_by` are removed, `created_at` is kept and `updated_at` is bumped. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. Live links still pointing at `_archive/<path>` are rewritten back to the restored path by default (`rewritten_back`, `incoming_files_updated`; `rewrite_incoming=false` only reports `incoming_links`), auto-index files are refreshed and a `RESTORE` entry is logged under today's date heading. Optional `expected_etag` / `expected_updated_at` guard against a stale archived copy (`stale_version`).
+- `okf_restore(path="_archive/<original-path>")` undoes an archive: the file moves back to its original path (or `to_path`), `status` / `archived_at` / `archived_reason` / `replaced_by` / `archived_from_status` are removed, and the pre-archive status is restored from `archived_from_status`; if the document had no explicit status the `status` key stays absent (implicit `stable`, never written as `status: stable`). `created_at` is kept and `updated_at` is bumped; the response reports the effective `status` and the stored `frontmatter`. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. Live links still pointing at `_archive/<path>` are rewritten back to the restored path by default (`rewritten_back`, `incoming_files_updated`; `rewrite_incoming=false` only reports `incoming_links`), auto-index files are refreshed and a `RESTORE` entry is logged under today's date heading. Optional `expected_etag` / `expected_updated_at` guard against a stale archived copy (`stale_version`).
 
 ## Revision snapshots (`okf_history` / `okf_restore(revision=…)`)
 
