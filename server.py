@@ -17,6 +17,7 @@ from mcp.types import CallToolResult, TextContent
 from config import AgentProfile, BundleConfig, ConfigError, ConfigManager, ServerConfig
 from okf_store import (
     OKF_VERSION,
+    READ_MANY_MAX_BYTES,
     RECOMMENDED_TYPES,
     OKFConflictError,
     OKFError,
@@ -216,15 +217,27 @@ def okf_bundles() -> CallToolResult:
 
 
 @mcp.tool()
-def okf_browse(bundle: Optional[str] = None, scope: str = "") -> CallToolResult:
+def okf_browse(
+    bundle: Optional[str] = None,
+    scope: str = "",
+    include_body: bool = False,
+    max_bytes: int = READ_MANY_MAX_BYTES,
+) -> CallToolResult:
     """
     Read a bundle's index.md (root or subdirectory scope) and list folders/documents.
     'unindexed_documents' lists documents in the scope that are not linked from its index.md.
     Use this first to understand the structure of an OKF bundle before searching or writing.
+
+    With include_body=True each 'documents' entry also carries 'body' and 'etag' (same
+    values as okf_read), so one call yields the whole working set; the response then adds
+    a top-level 'truncated' flag. Serialized document entries are capped at max_bytes
+    (default and hard cap 1048576 = 1 MiB; values are clamped to 1..1048576): an entry
+    whose body does not fit keeps its metadata but carries 'body': null. With
+    include_body=False (default) the output is unchanged.
     """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-        return _ok_result(store.browse(scope))
+        return _ok_result(store.browse(scope, include_body=include_body, max_bytes=max_bytes))
     except OKFError as exc:
         return _error_result(exc)
 
@@ -311,6 +324,36 @@ def okf_read(bundle: str, path: str) -> CallToolResult:
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
         return _ok_result(store.read(path))
+    except OKFError as exc:
+        return _error_result(exc)
+
+
+@mcp.tool()
+def okf_read_many(
+    paths: List[str],
+    bundle: Optional[str] = None,
+    max_bytes: int = READ_MANY_MAX_BYTES,
+) -> CallToolResult:
+    """
+    Batch-read several OKF documents from one bundle in a single call (same ACL as okf_read,
+    read-only, no side effects). Instead of one round-trip per document, pass up to 50
+    paths (bundle-relative, e.g. from okf_browse) and get them all back at once.
+
+    Each entry of 'items' has the exact shape of an okf_read result ('bundle', 'path',
+    'title', 'frontmatter', 'frontmatter_error', 'body', 'links', 'etag', 'updated_at'),
+    in request order; duplicate paths are read once. A missing, denied, reserved or
+    unreadable path does not fail the call: it yields an entry in 'errors'
+    ({path, code, message} with code 'not_found' | 'access_denied' | 'validation').
+
+    Limits: at most 50 paths per call (extras are reported in 'errors' with code
+    'limit_exceeded') and at most max_bytes (default and hard cap 1048576 = 1 MiB,
+    clamped to 1..1048576) of JSON-serialized items; an item that does not fit is
+    skipped with error code 'truncated'. Any cap hit sets 'truncated': true. The
+    response also reports 'limits' ({max_paths, max_bytes}) and 'count'.
+    """
+    try:
+        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        return _ok_result(store.read_many(paths, max_bytes=max_bytes))
     except OKFError as exc:
         return _error_result(exc)
 

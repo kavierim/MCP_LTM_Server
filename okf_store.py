@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -47,6 +48,10 @@ RECOMMENDED_TYPES = (
 # implementation; fuzzy (inflection / typo) hits use clearly lower weights and
 # always rank below documents that matched every token exactly.
 SEARCH_LIMIT_MAX = 50
+# Batch-read guards (okf_read_many / okf_browse(include_body=true)): hard caps
+# applied instead of failing the whole call; overflow sets ``truncated: true``.
+READ_MANY_MAX_PATHS = 50
+READ_MANY_MAX_BYTES = 1024 * 1024  # 1 MiB of JSON-serialized item/entry payload
 EXACT_FIELD_WEIGHTS = {"title": 8, "tags": 6, "desc": 4, "rel": 3, "body": 2}
 FUZZY_FIELD_WEIGHTS = {"title": 4, "tags": 3, "desc": 2, "rel": 1, "body": 1}
 FUZZY_PREFIX_LEN = 6  # shared word prefix used as a lightweight stem
@@ -129,6 +134,20 @@ def document_etag(raw_text: str) -> str:
     """
     digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
     return f"sha256:{digest}"
+
+
+def _json_payload_bytes(payload: Any) -> int:
+    """UTF-8 size of a JSON-serialized payload (batch-read byte budget accounting)."""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _read_error_code(exc: OKFError) -> str:
+    """Machine-readable code for a per-path read failure (same codes as okf_read)."""
+    if isinstance(exc, OKFSecurityError):
+        return "access_denied"
+    if isinstance(exc, OKFNotFoundError):
+        return "not_found"
+    return "validation"
 
 
 def _version_updated_at(frontmatter: Dict[str, Any], abs_path: Path) -> str:
@@ -903,14 +922,31 @@ class OKFStore:
 
     # --- Public Read Operations ---
 
-    def browse(self, scope: str = "") -> Dict[str, Any]:
+    def browse(
+        self,
+        scope: str = "",
+        *,
+        include_body: bool = False,
+        max_bytes: int = READ_MANY_MAX_BYTES,
+    ) -> Dict[str, Any]:
+        """Read a scope's index.md and list its folders and documents.
+
+        With ``include_body=True`` every ``documents`` entry also carries
+        ``body`` (the Markdown body) and ``etag`` (the document's version
+        handle), so one call yields the full working set. The total size of the
+        serialized entries is capped at ``max_bytes`` (clamped to
+        1..READ_MANY_MAX_BYTES, default 1 MiB); entries whose body did not fit
+        keep their metadata but carry ``body: null``, and the response gains a
+        top-level ``truncated: true``. With ``include_body=False`` (default)
+        the response is identical to previous releases.
+        """
         norm_scope = normalize_rel_path(scope, allow_empty=True)
         if _is_archived_path(norm_scope):
             raise OKFSecurityError("Use okf_search(include_archived=True) to inspect _archive.")
         target_dir = self.root if not norm_scope else self._safe_abs(norm_scope)
         if not target_dir.is_dir():
             if not norm_scope:
-                return {
+                missing: Dict[str, Any] = {
                     "bundle": self.bundle.name,
                     "scope": "",
                     "exists": False,
@@ -919,14 +955,21 @@ class OKFStore:
                     "documents": [],
                     "unindexed_documents": [],
                 }
+                if include_body:
+                    missing["truncated"] = False
+                return missing
             raise OKFNotFoundError(f"Scope '{norm_scope}' not found in bundle '{self.bundle.name}'.")
+
+        budget = max(1, min(int(max_bytes), READ_MANY_MAX_BYTES))
+        used_bytes = 0
+        truncated = False
 
         idx_path = target_dir / "index.md"
         index_text = self._read_text_limited(idx_path) if idx_path.is_file() else None
         idx_rel = "index.md" if not norm_scope else f"{norm_scope}/index.md"
 
         folders: List[str] = []
-        documents: List[Dict[str, str]] = []
+        documents: List[Dict[str, Any]] = []
         for entry in sorted(target_dir.iterdir(), key=lambda p: p.name.lower()):
             if entry.name.startswith(".") or entry.name == ARCHIVE_DIR:
                 continue
@@ -938,14 +981,35 @@ class OKFStore:
                 folders.append(entry.name)
             elif entry.is_file() and entry.name.lower().endswith(".md") and entry.name.lower() not in RESERVED_FILENAMES:
                 rel = entry.relative_to(self.root).as_posix()
+                raw: Optional[str] = None
                 try:
-                    parsed = parse_document(self._read_text_limited(entry))
+                    raw = self._read_text_limited(entry)
+                    parsed = parse_document(raw)
                     title = _extract_title(parsed.frontmatter, parsed.body, rel)
                     doc_type = str(parsed.frontmatter.get("type", "note"))
                     desc = str(parsed.frontmatter.get("description", ""))
                 except OKFError:
                     title, doc_type, desc = entry.stem, "note", ""
-                documents.append({"path": rel, "type": doc_type, "title": title, "description": desc})
+                doc: Dict[str, Any] = {
+                    "path": rel,
+                    "type": doc_type,
+                    "title": title,
+                    "description": desc,
+                }
+                if include_body:
+                    doc["etag"] = document_etag(raw) if raw is not None else None
+                    if raw is not None:
+                        candidate = dict(doc, body=parsed.body)
+                        size = _json_payload_bytes(candidate)
+                        if used_bytes + size <= budget:
+                            used_bytes += size
+                            doc["body"] = parsed.body
+                        else:
+                            doc["body"] = None
+                            truncated = True
+                    else:
+                        doc["body"] = None
+                documents.append(doc)
 
         indexed: set[str] = set()
         if index_text is not None:
@@ -957,7 +1021,7 @@ class OKFStore:
             doc["path"] for doc in documents if doc["path"].lower() not in indexed
         ]
 
-        return {
+        result: Dict[str, Any] = {
             "bundle": self.bundle.name,
             "scope": norm_scope,
             "exists": True,
@@ -967,6 +1031,9 @@ class OKFStore:
             "documents": documents,
             "unindexed_documents": unindexed_documents,
         }
+        if include_body:
+            result["truncated"] = truncated
+        return result
 
     def _document_version(self, abs_path: Path, raw_text: str) -> Dict[str, str]:
         """Current version handle of a stored document (``etag`` + ``updated_at``)."""
@@ -1042,6 +1109,93 @@ class OKFStore:
             "links": links,
             "etag": document_etag(raw),
             "updated_at": _version_updated_at(parsed.frontmatter, abs_path),
+        }
+
+    def read_many(
+        self,
+        paths: Sequence[str],
+        *,
+        max_paths: int = READ_MANY_MAX_PATHS,
+        max_bytes: int = READ_MANY_MAX_BYTES,
+    ) -> Dict[str, Any]:
+        """Batch-read several documents in one call (read-only, no side effects).
+
+        Items appear in request order and have exactly the same shape as a
+        single ``read()`` result (``bundle``, ``path``, ``title``,
+        ``frontmatter``, ``frontmatter_error``, ``body``, ``links``, ``etag``,
+        ``updated_at``). Every path goes through the same checks as ``read()``
+        (normalization, traversal / bundle escape, reserved names, ``_archive/``
+        visibility, file size limit).
+
+        A missing, denied or unreadable path never fails the whole call: it
+        produces an ``errors`` entry ``{path, code, message}`` with code
+        ``not_found``, ``access_denied`` or ``validation``. Duplicate paths are
+        read once (first occurrence wins). Guards: at most ``max_paths``
+        (default and hard cap 50) paths are processed — extras are reported as
+        errors with code ``limit_exceeded`` — and at most ``max_bytes``
+        (default and hard cap 1 MiB) of JSON-serialized items are returned; an
+        item that does not fit is skipped with error code ``truncated``. Any cap
+        hit sets ``truncated: true``.
+        """
+        limit_paths = max(1, min(int(max_paths), READ_MANY_MAX_PATHS))
+        budget = max(1, min(int(max_bytes), READ_MANY_MAX_BYTES))
+
+        items: List[Dict[str, Any]] = []
+        errors: List[Dict[str, str]] = []
+        truncated = False
+        used_bytes = 0
+        seen: set[str] = set()
+        processed = 0
+
+        for raw_path in list(paths or []):
+            path_str = str(raw_path)
+            try:
+                dedupe_key: Optional[str] = normalize_rel_path(path_str).lower()
+            except OKFError:
+                dedupe_key = None
+            if dedupe_key is not None:
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+            if processed >= limit_paths:
+                truncated = True
+                errors.append(
+                    {
+                        "path": path_str,
+                        "code": "limit_exceeded",
+                        "message": f"Skipped: path cap of {limit_paths} exceeded (cap {READ_MANY_MAX_PATHS}).",
+                    }
+                )
+                continue
+            processed += 1
+            try:
+                item = self.read(path_str)
+            except OKFError as exc:
+                errors.append(
+                    {"path": path_str, "code": _read_error_code(exc), "message": str(exc)}
+                )
+                continue
+            size = _json_payload_bytes(item)
+            if used_bytes + size > budget:
+                truncated = True
+                errors.append(
+                    {
+                        "path": item["path"],
+                        "code": "truncated",
+                        "message": f"Not included: max_bytes cap ({budget} bytes) reached.",
+                    }
+                )
+                continue
+            used_bytes += size
+            items.append(item)
+
+        return {
+            "bundle": self.bundle.name,
+            "count": len(items),
+            "items": items,
+            "errors": errors,
+            "truncated": truncated,
+            "limits": {"max_paths": limit_paths, "max_bytes": budget},
         }
 
     def search_all(
