@@ -36,7 +36,7 @@ Every non-reserved Markdown document starts with a YAML mapping delimited by `--
 | `updated_at` | Always | Refreshed on every `okf_update`, `okf_move`, archive, and `okf_restore`. Used as the version timestamp returned by `okf_read` / `okf_search` when present. |
 | unknown keys | Preserved untouched | `okf_update` only modifies the keys above (plus archive keys below); all other frontmatter keys are round-tripped. This includes OKF provenance/trust/lifecycle/freshness keys such as `sources`, `generated`, `verified`, `status`, `stale_after`, and `superseded_by`, and any `x-` extension keys — the server neither validates nor updates them, except that archiving sets `status`. |
 
-Archive-specific keys set by `okf_delete(mode="archive")` (removed again by `okf_restore`, which keeps `created_at` and leaves `replaced_by` untouched):
+Archive-specific keys set by `okf_delete(mode="archive")` (removed again by `okf_restore`, which keeps `created_at` and clears `replaced_by` along with the other archive markers):
 
 | Field | Value |
 | :--- | :--- |
@@ -122,7 +122,7 @@ Each `index.md` may contain one managed block delimited by these exact HTML comm
 ```
 
 - The block is regenerated from the folder's current contents (subfolders with documents, plus non-reserved documents with their title, type, and description). Content outside the markers is preserved.
-- Every successful `okf_write`, `okf_update`, `okf_move`, `okf_delete`, and `okf_restore` updates the index chain for the affected scope and its parents. The tool response reports `index_updated: true` when an index changed and `index_warning` naming any hand-written index that was skipped.
+- Every successful `okf_write`, `okf_update`, `okf_move`, `okf_delete`, `okf_restore`, `okf_import`, and `okf_import_revert` updates the index chain for the affected scope and its parents. The tool response reports `index_updated: true` when an index changed and `index_warning` naming any hand-written index that was skipped.
 - A hand-written `index.md` without both markers is never modified automatically. The tool still reports `index_warning`, and `okf_audit` surfaces `index_missing_markers`; missing entries appear under `unindexed_documents`.
 - `okf_audit` also reports `index_stale` when a marker block exists but no longer matches the folder's contents.
 
@@ -140,6 +140,19 @@ Recovery workflow:
 - Caps never fail the call: extra paths → `errors` code `limit_exceeded`; payload over `max_bytes` (hard cap 1 MiB) → item skipped with code `truncated` (browse: `body: null`). Either cap sets `truncated: true` and returns a deterministic subset.
 - Both tools are read-only (no log/index writes) and apply the same ACL and path rules as `okf_read`.
 
+## Bulk import (`okf_import`)
+
+`okf_import(source_dir, bundle=None, scope="", doc_type="note", overwrite=False, dry_run=True, import_id=None)` imports a plain Markdown folder tree (Obsidian vault, `docs/`) into an `rw` bundle:
+
+- `source_dir` is relative to the bundle root (`""` = bundle root) or absolute inside the bundle root / a `server.import_roots` directory.
+- Destination paths mirror the source tree under `scope`; path, reserved-name, `_archive/` and symlink checks are the same as for the write tools.
+- Per file: ordinary frontmatter keys (tags, aliases, custom fields) are preserved; server-owned keys (`status`, `archived_at`, `archived_reason`, `replaced_by`, `generated`, `created_at`, `updated_at`, `import_id`) and identity/ACL/lifecycle-like keys are stripped and reported in `stripped_keys`. Missing `title` (first H1, else filename), `type` (`doc_type` or existing, normalized lowercase), `description` (first paragraph), `created_at` / `updated_at` (file mtime, UTC ISO-8601) are added. Body stays verbatim. YAML is read with `yaml.safe_load`.
+- Hidden dirs (`.obsidian/`, `.git/`), `_archive/`, `index.md`, `log.md`, symlinks and non-Markdown files are never imported. Files with invalid YAML frontmatter are reported in `would_skip` / `skipped` with `reason: "invalid_frontmatter"`.
+- **Hard conflict rule:** existing destinations are never overwritten without `overwrite=true`. Any conflict (existing path, duplicate case-insensitive target, blocked path) rejects the **whole batch** with error code `conflict` and writes nothing; `error.details` carries the dry-run plan (`would_create` / `would_overwrite` / `would_skip` / `conflicts`). With `overwrite=true` the existing `created_at` is kept and `updated_at` is bumped.
+- **Deterministic + reversible batch:** files are planned in deterministic path order; `content_hash` is the SHA-256 over the sorted `path + source SHA-256` lines. `import_id` (1–64 letters, digits, `_` or `-`, generated when omitted) names the batch; a real run writes `_archive/imports/<import_id>.json` with per-file hashes and pre-import backups for overwritten files.
+- `dry_run=true` (default) returns the same response shape as a real run (`would_create` / `would_overwrite` / `would_skip` / `conflicts` plus empty `created` / `overwritten` / `skipped`), writes nothing, and surfaces validation/conflict/`access_denied` errors identically. A real run refreshes auto-index blocks for every touched folder and parent scope and appends `IMPORT` entries to `log.md`.
+- `okf_import_revert(import_id, bundle=None, dry_run=true)` undoes a batch: created documents move to `_archive/<path>` with archive markers (restorable with `okf_restore`), overwritten documents return from their pre-import backups, and files modified since the import are skipped (`modified_since_import`). A batch can be reverted once; a `REVERT_IMPORT` entry is logged.
+
 ## `_archive/` and archiving
 
 - `okf_delete(path)` defaults to `mode="archive"`: the file is moved to `_archive/<original-path>`. If that path is already occupied, the archive copy gets a `-YYYYMMDDTHHMMSSZ` suffix before `.md`.
@@ -150,7 +163,7 @@ Recovery workflow:
   - `replace_links_with="other/live.md"`: takes precedence and redirects incoming links to that live document instead (useful when merging notes).
 - Archived documents remain readable at their archived path, log entries remain, and `okf_audit` classifies any link whose target exists only under `_archive/` as `stale_links_to_archive` (with `source`, `target`, `archived_path`) rather than `broken_links`.
 - `okf_delete(mode="delete")` permanently removes the file (no archive copy).
-- `okf_restore(path="_archive/<original-path>")` undoes an archive: the file moves back to its original path (or `to_path`), `status` / `archived_at` / `archived_reason` are removed, `created_at` is kept and `updated_at` is bumped. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. Live links still pointing at `_archive/<path>` are rewritten back to the restored path by default (`rewritten_back`, `incoming_files_updated`; `rewrite_incoming=false` only reports `incoming_links`), auto-index files are refreshed and a `RESTORE` entry is logged under today's date heading. Optional `expected_etag` / `expected_updated_at` guard against a stale archived copy (`stale_version`).
+- `okf_restore(path="_archive/<original-path>")` undoes an archive: the file moves back to its original path (or `to_path`), `status` / `archived_at` / `archived_reason` / `replaced_by` are removed, `created_at` is kept and `updated_at` is bumped. A destination that already exists (case-insensitive) returns `conflict` and writes nothing unless `overwrite=true`. Live links still pointing at `_archive/<path>` are rewritten back to the restored path by default (`rewritten_back`, `incoming_files_updated`; `rewrite_incoming=false` only reports `incoming_links`), auto-index files are refreshed and a `RESTORE` entry is logged under today's date heading. Optional `expected_etag` / `expected_updated_at` guard against a stale archived copy (`stale_version`).
 
 ## Relative link rules
 

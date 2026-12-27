@@ -165,9 +165,9 @@ async def battery() -> None:
         expected = {
             "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_read_many",
             "okf_write", "okf_update", "okf_move", "okf_delete", "okf_restore",
-            "okf_log", "okf_audit", "okf_reindex",
+            "okf_log", "okf_audit", "okf_reindex", "okf_import", "okf_import_revert",
         }
-        check(names == expected, "tools/list == 13 okf tools", str(sorted(names)))
+        check(names == expected, "tools/list == 15 okf tools", str(sorted(names)))
         upd = next(t for t in tools.tools if t.name == "okf_update")
         props = upd.input_schema.get("properties", {})
         check(
@@ -1178,6 +1178,78 @@ async def battery() -> None:
         except Exception as exc:
             check(False, "symbol-only title handled", str(exc))
 
+        # ---------------- bulk import + revert
+        src = str(root / "import-src")
+        plan_imp = await T.ok(
+            "okf_import",
+            source_dir=src,
+            bundle="alpha",
+            scope="imported",
+            import_id="smoke-import",
+        )
+        check(
+            plan_imp["dry_run"] is True
+            and sorted(e["path"] for e in plan_imp["would_create"])
+            == ["imported/Imported One.md", "imported/nested/Imported Two.md"],
+            "import dry-run plans nested files",
+            str(plan_imp.get("would_create")),
+        )
+        check(
+            not (aroot / "imported" / "Imported One.md").exists(),
+            "import dry-run writes nothing",
+        )
+        real_imp = await T.ok(
+            "okf_import",
+            source_dir=src,
+            bundle="alpha",
+            scope="imported",
+            dry_run=False,
+            import_id="smoke-import",
+        )
+        check(
+            len(real_imp["created"]) == 2
+            and real_imp["manifest_path"] == "_archive/imports/smoke-import.json"
+            and real_imp["content_hash"] == plan_imp["content_hash"],
+            "import real run creates files + manifest",
+            str(real_imp)[:200],
+        )
+        br_imp = await T.ok("okf_browse", bundle="alpha", scope="imported")
+        check(
+            br_imp["unindexed_documents"] == [],
+            "import refreshes auto-index",
+            str(br_imp.get("unindexed_documents")),
+        )
+        e_imp = await T.err(
+            "okf_import", source_dir=src, bundle="alpha", scope="imported"
+        )
+        check(
+            e_imp.get("code") == "conflict"
+            and e_imp.get("details", {}).get("rejected") is True
+            and sorted(c["path"] for c in e_imp.get("details", {}).get("conflicts", []))
+            == ["imported/Imported One.md", "imported/nested/Imported Two.md"],
+            "import conflict rejects whole batch in dry-run",
+            str(e_imp),
+        )
+        rev_plan = await T.ok("okf_import_revert", import_id="smoke-import", bundle="alpha")
+        check(
+            rev_plan["dry_run"] is True and len(rev_plan["would_archive"]) == 2,
+            "import revert dry-run plans both files",
+            str(rev_plan),
+        )
+        rev = await T.ok(
+            "okf_import_revert",
+            import_id="smoke-import",
+            bundle="alpha",
+            dry_run=False,
+        )
+        check(
+            len(rev["archived"]) == 2
+            and not (aroot / "imported" / "Imported One.md").exists()
+            and (aroot / "_archive" / "imported" / "Imported One.md").is_file(),
+            "import revert archives created files",
+            str(rev),
+        )
+
         # final audit on the main bundle stays clean
         au_final = await T.ok("okf_audit", bundle="alpha")
         check(
@@ -1199,6 +1271,8 @@ server:
   host: "127.0.0.1"
   port: {port}
   max_file_bytes: 20000
+  import_roots:
+    - "./import-src"
 
 bundles:
   alpha:
@@ -1244,6 +1318,14 @@ agents:
 def prepare_workspace(root: Path, port: int) -> Path:
     for name in BUNDLE_NAMES:
         (root / name).mkdir(parents=True, exist_ok=True)
+    import_src = root / "import-src"
+    (import_src / "nested").mkdir(parents=True, exist_ok=True)
+    (import_src / "Imported One.md").write_text(
+        "# Imported One\n\nBulk imported body.\n", encoding="utf-8"
+    )
+    (import_src / "nested" / "Imported Two.md").write_text(
+        "# Imported Two\n\nNested imported body.\n", encoding="utf-8"
+    )
     cfg_path = root / "config.yaml"
     cfg_path.write_text(CONFIG_TEMPLATE.format(port=port), encoding="utf-8")
     return cfg_path
