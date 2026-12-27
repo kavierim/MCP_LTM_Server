@@ -1549,6 +1549,135 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(legacy["updated_at"], "2023-11-14T22:13:20Z")
         self.assertRegex(legacy["etag"], r"^sha256:[0-9a-f]{16}$")
 
+    # --- Batch reads (issue #35) ---
+
+    def test_read_many_batch_matches_individual_reads_and_reports_errors(self) -> None:
+        self.store.write("agent-a", title="Alpha Doc", content="Alpha body.", scope="notes", slug="alpha")
+        self.store.write("agent-a", title="Beta Doc", content="Beta body.", scope="notes", slug="beta")
+        log_before = (self.root / "log.md").read_text(encoding="utf-8")
+        index_before = (self.root / "index.md").read_text(encoding="utf-8")
+
+        paths = [
+            "notes/beta.md",
+            "notes/missing.md",
+            "notes/alpha.md",
+            "../../escape.md",
+            "notes/alpha.md",  # duplicate: read once
+        ]
+        result = self.store.read_many(paths)
+
+        self.assertEqual(result["bundle"], "test")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual([item["path"] for item in result["items"]], ["notes/beta.md", "notes/alpha.md"])
+        # Same payload shape and values as individual okf_read calls.
+        self.assertEqual(result["items"][0], self.store.read("notes/beta.md"))
+        self.assertEqual(result["items"][1], self.store.read("notes/alpha.md"))
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["limits"], {"max_paths": 50, "max_bytes": 1024 * 1024})
+        self.assertEqual(
+            [(err["path"], err["code"]) for err in result["errors"]],
+            [("notes/missing.md", "not_found"), ("../../escape.md", "access_denied")],
+        )
+        for err in result["errors"]:
+            self.assertTrue(err["message"])
+
+        # Read-only and side-effect free: log.md and index.md untouched.
+        self.assertEqual((self.root / "log.md").read_text(encoding="utf-8"), log_before)
+        self.assertEqual((self.root / "index.md").read_text(encoding="utf-8"), index_before)
+        # Empty request is valid and empty.
+        empty = self.store.read_many([])
+        self.assertEqual(empty["count"], 0)
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["errors"], [])
+        self.assertFalse(empty["truncated"])
+
+    def test_read_many_caps_paths_bytes_and_is_deterministic(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        for i in range(55):
+            (self.root / f"doc-{i:02d}.md").write_text(
+                f"---\ntype: note\ntitle: Doc {i:02d}\ndescription: d\n---\n\nBody {i:02d}.\n",
+                encoding="utf-8",
+            )
+        paths = [f"doc-{i:02d}.md" for i in range(55)]
+
+        capped = self.store.read_many(paths)
+        self.assertTrue(capped["truncated"])
+        self.assertEqual(capped["count"], 50)
+        self.assertEqual([item["path"] for item in capped["items"]], paths[:50])
+        self.assertEqual([err["path"] for err in capped["errors"]], paths[50:])
+        self.assertTrue(all(err["code"] == "limit_exceeded" for err in capped["errors"]))
+        # Deterministic: the same request yields the identical subset.
+        self.assertEqual(capped, self.store.read_many(paths))
+
+        # Byte cap: whole items only, deterministic, skipped items reported.
+        one = self.store.read_many(["doc-00.md"])
+        item_bytes = len(json.dumps(one["items"][0], ensure_ascii=False).encode("utf-8"))
+        budget = item_bytes * 2 + 10
+        byte_capped = self.store.read_many(paths[:4], max_bytes=budget)
+        self.assertTrue(byte_capped["truncated"])
+        self.assertEqual(byte_capped["count"], 2)
+        self.assertEqual([item["path"] for item in byte_capped["items"]], ["doc-00.md", "doc-01.md"])
+        self.assertEqual([err["code"] for err in byte_capped["errors"]], ["truncated", "truncated"])
+        self.assertEqual(byte_capped["limits"]["max_bytes"], budget)
+        self.assertEqual(byte_capped, self.store.read_many(paths[:4], max_bytes=budget))
+
+        # max_bytes and max_paths are clamped to their hard caps.
+        clamped = self.store.read_many(["doc-00.md"], max_paths=999, max_bytes=10**9)
+        self.assertEqual(clamped["limits"], {"max_paths": 50, "max_bytes": 1024 * 1024})
+        self.assertEqual(clamped["count"], 1)
+        self.assertFalse(clamped["truncated"])
+
+    def test_browse_include_body_and_default_response_unchanged(self) -> None:
+        self.store.write("agent-a", title="Root One", content="First body.", slug="root-one")
+        self.store.write("agent-a", title="Root Two", content="Second body.", slug="root-two")
+        self.store.write("agent-a", title="Nested", content="Nested body.", scope="sub", slug="nested")
+
+        default_view = self.store.browse("")
+        self.assertEqual(default_view, self.store.browse("", include_body=False))
+        self.assertEqual(
+            set(default_view.keys()),
+            {
+                "bundle",
+                "scope",
+                "exists",
+                "has_index",
+                "index",
+                "folders",
+                "documents",
+                "unindexed_documents",
+            },
+        )
+        self.assertEqual([doc["path"] for doc in default_view["documents"]], ["root-one.md", "root-two.md"])
+        for doc in default_view["documents"]:
+            self.assertEqual(set(doc.keys()), {"path", "type", "title", "description"})
+
+        with_bodies = self.store.browse("", include_body=True)
+        self.assertFalse(with_bodies["truncated"])
+        self.assertEqual(
+            {k: v for k, v in with_bodies.items() if k not in ("documents", "truncated")},
+            {k: v for k, v in default_view.items() if k != "documents"},
+        )
+        docs = {doc["path"]: doc for doc in with_bodies["documents"]}
+        for rel in ("root-one.md", "root-two.md"):
+            full = self.store.read(rel)
+            self.assertEqual(docs[rel]["body"], full["body"])
+            self.assertEqual(docs[rel]["etag"], full["etag"])
+            self.assertEqual(docs[rel]["title"], full["title"])
+            self.assertEqual(docs[rel]["type"], full["frontmatter"]["type"])
+            self.assertEqual(docs[rel]["description"], str(full["frontmatter"].get("description", "")))
+
+        # Byte cap: metadata and etag stay, body becomes null, truncated is set.
+        tiny = self.store.browse("", include_body=True, max_bytes=1)
+        self.assertTrue(tiny["truncated"])
+        self.assertEqual([doc["path"] for doc in tiny["documents"]], ["root-one.md", "root-two.md"])
+        self.assertTrue(all(doc["body"] is None for doc in tiny["documents"]))
+        self.assertTrue(all(doc["etag"] for doc in tiny["documents"]))
+        self.assertEqual(tiny, self.store.browse("", include_body=True, max_bytes=1))
+        # A subdirectory scope works the same way.
+        scope_view = self.store.browse("sub", include_body=True)
+        self.assertEqual(len(scope_view["documents"]), 1)
+        self.assertIn("Nested body.", scope_view["documents"][0]["body"])
+
     def test_update_honours_expected_etag_and_updated_at(self) -> None:
         self.store.write("agent-a", title="Concurrent Update", content="Body v1.", scope="oc")
         path = "oc/concurrent-update.md"
@@ -2494,6 +2623,77 @@ agents:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
 
+    def test_okf_read_many_and_browse_include_body_over_mcp(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                w1 = self._tool_payload(server.okf_write(title="Proj One", content="One body."))
+                w2 = self._tool_payload(server.okf_write(title="Proj Two", content="Two body."))
+                paths = [w2["path"], "nope.md", w1["path"]]
+
+                many = server.okf_read_many(bundle="proj", paths=paths)
+                self.assertFalse(many.is_error)
+                payload = self._tool_payload(many)
+                self.assertEqual(payload["count"], 2)
+                self.assertEqual([item["path"] for item in payload["items"]], [w2["path"], w1["path"]])
+                self.assertEqual(
+                    payload["items"][0],
+                    self._tool_payload(server.okf_read(bundle="proj", path=w2["path"])),
+                )
+                self.assertEqual(
+                    payload["items"][1],
+                    self._tool_payload(server.okf_read(bundle="proj", path=w1["path"])),
+                )
+                self.assertEqual(
+                    [(err["path"], err["code"]) for err in payload["errors"]],
+                    [("nope.md", "not_found")],
+                )
+                self.assertFalse(payload["truncated"])
+
+                # ro bundles are readable; ungranted bundles are a top-level error.
+                ro = server.okf_read_many(bundle="standards", paths=["coding.md"])
+                self.assertFalse(ro.is_error)
+                self.assertEqual(self._tool_payload(ro)["count"], 1)
+                denied = server.okf_read_many(bundle="personal", paths=["x.md"])
+                self.assertTrue(denied.is_error)
+                self.assertEqual(self._tool_payload(denied)["error"]["code"], "not_found")
+
+                # Read-only tool: no log.md entry, bundle files unchanged.
+                log_before = (self.base / "b_proj" / "log.md").read_text(encoding="utf-8")
+                server.okf_read_many(bundle="proj", paths=[w1["path"]])
+                self.assertEqual((self.base / "b_proj" / "log.md").read_text(encoding="utf-8"), log_before)
+
+                # okf_browse without include_body is unchanged; include_body adds body+etag.
+                plain = self._tool_payload(server.okf_browse(bundle="proj"))
+                explicit = self._tool_payload(server.okf_browse(bundle="proj", include_body=False))
+                self.assertEqual(plain, explicit)
+                self.assertNotIn("truncated", plain)
+                self.assertTrue(all("body" not in doc for doc in plain["documents"]))
+                with_bodies = self._tool_payload(server.okf_browse(bundle="proj", include_body=True))
+                self.assertFalse(with_bodies["truncated"])
+                by_path = {doc["path"]: doc for doc in with_bodies["documents"]}
+                full_w1 = self._tool_payload(server.okf_read(bundle="proj", path=w1["path"]))
+                self.assertEqual(by_path[w1["path"]]["body"], full_w1["body"])
+                self.assertEqual(by_path[w1["path"]]["etag"], full_w1["etag"])
+                self.assertEqual(by_path[w1["path"]]["etag"], w1["etag"])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
     def test_streamable_http_initialize_and_tools_list(self) -> None:
         import importlib
         from fastapi.testclient import TestClient
@@ -2582,7 +2782,7 @@ agents:
                 self.assertEqual(list_resp.status_code, 200, list_resp.text)
                 tools = self._parse_mcp_response(list_resp)["result"]["tools"]
                 names = {tool["name"] for tool in tools}
-                self.assertEqual(len(names), 12)
+                self.assertEqual(len(names), 13)
                 self.assertEqual(
                     names,
                     {
@@ -2590,6 +2790,7 @@ agents:
                         "okf_browse",
                         "okf_search",
                         "okf_read",
+                        "okf_read_many",
                         "okf_write",
                         "okf_update",
                         "okf_move",
@@ -2608,6 +2809,14 @@ agents:
                     self.assertIn("expected_etag", props)
                     self.assertIn("expected_updated_at", props)
                 self.assertIn("etag", tools_by_name["okf_read"]["description"])
+                # Batch-read parameters are exposed in the tool schemas.
+                read_many_schema = tools_by_name["okf_read_many"]["inputSchema"]
+                self.assertIn("paths", read_many_schema["properties"])
+                self.assertIn("max_bytes", read_many_schema["properties"])
+                self.assertIn("paths", read_many_schema.get("required", []))
+                browse_props = tools_by_name["okf_browse"]["inputSchema"]["properties"]
+                self.assertIn("include_body", browse_props)
+                self.assertIn("max_bytes", browse_props)
 
                 # Tool calls carry the per-message agent context (ACL per token)
                 session_b = open_session("tok-b")

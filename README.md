@@ -37,14 +37,15 @@ Managed sections in `index.md` sit between `<!-- okf:auto-index:start -->` and `
 
 Hidden folders (`.obsidian/`, `.git/`, `.trash/`) are always ignored.
 
-## MCP Tools (12)
+## MCP Tools (13)
 
 | Tool | Access | Purpose |
 | :--- | :---: | :--- |
 | `okf_bundles` | `ro` | List bundles visible to this agent (`name`, `access`, `default`, `description`) |
-| `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope |
+| `okf_browse` | `ro` | Read `index.md`, list folders/documents, and flag `unindexed_documents` for a bundle scope; `include_body=true` adds each document's `body` and `etag` (see [Batch reads](#batch-reads-okf_read_many-and-okf_browseinclude_bodytrue)) |
 | `okf_search` | `ro` | Search across title, tags, description, path, and body (all accessible bundles if `bundle` is omitted); supports Finnish inflection/typo matching and `offset` pagination. Every hit has a non-empty `updated_at` and an `updated_at_source` (`frontmatter` or `mtime`), so recency sorting always works |
 | `okf_read` | `ro` | Read full YAML frontmatter, Markdown body, and relative links of a document, plus its version handle (`etag`, `updated_at`) |
+| `okf_read_many` | `ro` | Batch `okf_read`: read up to 50 documents from one bundle in a single call; same item shape as `okf_read`, per-path `errors`, `truncated` flag and 1 MiB cap |
 | `okf_log` | `ro` | Read `log.md` newest first: legacy raw `entries` plus structured `items` (`seq`, `ts`, `agent`, `action`, `path`, `from_path`, `to_path`, `reason`, `raw`); filters `since` / `until` (ISO-8601), `since_seq` (stable cursor), `path_prefix` (matches either side of a move), `action` (incl. `RESTORE`); `offset` paging with `total`, `has_more`, `next_offset`, `log_truncated` |
 | `okf_audit` | `ro` | Report broken links, stale links to `_archive/` (`stale_links_to_archive`), orphans, `unindexed_documents`, index marker/staleness issues, frontmatter issues (incl. `missing_created_at`, `missing_updated_at`, `non_canonical_doc_type` warnings; opt out with `strict_frontmatter=False`), duplicate titles, empty dirs, stale docs |
 | `okf_write` | `rw` | Create (or overwrite) a document; updates `index.md` chain and `log.md` (`index_updated` / `index_warning`); returns the new `etag` / `updated_at` |
@@ -99,6 +100,36 @@ Each query token must match (AND); matching is per field with exact substring hi
 - **`seq` cursor:** each new log line ends with `[seq=N]`, a per-bundle monotonic counter derived under the bundle lock from the existing log, so it survives restarts. `since_seq=N` returns only entries with `seq > N` — reliable even when several entries share the same second-resolution timestamp. Legacy lines without `[seq=N]` get sequential numbers derived from their chronological position.
 - **Filters:** `since` / `until` are inclusive ISO-8601 date or datetime bounds compared against the entry timestamp (falling back to its `## YYYY-MM-DD` heading date; a date-only `until` covers the whole day). `path_prefix` matches `path`, `from_path` or `to_path`, so both sides of a `MOVE`/`RESTORE` match and a moved document keeps its provenance. `action` is case-insensitive (`WRITE`, `OVERWRITE`, `UPDATE`, `MOVE`, `ARCHIVE`, `DELETE`, `RESTORE`, `REINDEX`).
 - **Paging:** `limit` is clamped to 1..100 and applied after filters along with `offset`. The response carries `total` (matched entries), `count`, `offset`, `limit`, `has_more`, `next_offset` and `log_truncated` (true when more matching entries exist beyond this page).
+
+### Batch reads (`okf_read_many` and `okf_browse(include_body=true)`)
+
+`okf_browse` returns document metadata only, so loading a whole bundle used to cost one `okf_read` call per document. Two backward-compatible shortcuts load everything in one round-trip:
+
+- **`okf_read_many(bundle, paths=[...], max_bytes=1048576)`** — batch `okf_read`. `items` holds one entry per readable path, in request order, with the exact same shape as an `okf_read` result (`bundle`, `path`, `title`, `frontmatter`, `frontmatter_error`, `body`, `links`, `etag`, `updated_at`), so a 17-document bundle is one call instead of 17. Duplicate paths are read once (first occurrence wins). A missing, denied, reserved or unreadable path never fails the call: it produces an entry in `errors` — `{"path": ..., "code": "not_found" | "access_denied" | "validation", "message": ...}` — while the other items are still returned.
+- **`okf_browse(bundle, scope="", include_body=true, max_bytes=1048576)`** — each `documents` entry gains `body` (the Markdown body) and `etag` (the same version handle as `okf_read`), so browse + read collapses into one call. An entry whose body did not fit the cap keeps its metadata and `etag` but carries `"body": null`; the response then adds `"truncated": true`. With `include_body=false` (the default) the response is unchanged.
+
+Guards (both tools):
+
+| Limit | Value | Behaviour on overflow |
+| :--- | :--- | :--- |
+| Paths per call | 50 (`okf_read_many`) | only the first 50 paths are processed; extras appear in `errors` with code `limit_exceeded`; `truncated: true` |
+| Serialized payload | `max_bytes`, default and hard cap `1048576` (1 MiB); values are clamped to `1..1048576` | whole items that do not fit are skipped and reported in `errors` with code `truncated` (for `okf_browse`: `body: null`); `truncated: true`; the subset is deterministic for the same request |
+
+Both tools are read-only with the same ACL as `okf_read` (bundle must be granted to the agent; `ro` is enough; ungranted bundle → top-level `not_found` error), apply the same per-path rules as `okf_read` (normalization, traversal/bundle-escape rejection, reserved names, `_archive/` visibility, per-file size limit), and write nothing — no `log.md` or `index.md` entry. `okf_read_many` also reports `count` and `limits` (`{max_paths, max_bytes}`).
+
+Example:
+
+```json
+okf_read_many(bundle="notes", paths=["deployment-checklist.md", "global/use-uv.md", "missing.md"])
+{
+  "bundle": "notes",
+  "count": 2,
+  "items": [{"path": "deployment-checklist.md", "...": "same fields as okf_read"}, {"path": "global/use-uv.md", "...": "..."}],
+  "errors": [{"path": "missing.md", "code": "not_found", "message": "Document 'missing.md' not found in bundle 'notes'."}],
+  "truncated": false,
+  "limits": {"max_paths": 50, "max_bytes": 1048576}
+}
+```
 
 ## Setup
 
