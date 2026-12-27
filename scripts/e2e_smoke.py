@@ -174,6 +174,14 @@ async def battery() -> None:
             "expected_etag" in props and "expected_updated_at" in props,
             "okf_update schema has concurrency params",
         )
+        for tool_name in ("okf_write", "okf_update", "okf_move", "okf_delete"):
+            t_ = next(t for t in tools.tools if t.name == tool_name)
+            t_props = t_.input_schema.get("properties", {})
+            check(
+                "dry_run" in t_props and t_props["dry_run"].get("default") is False,
+                f"{tool_name} schema has dry_run (default false)",
+                str(sorted(t_props)),
+            )
         s = next(t for t in tools.tools if t.name == "okf_search")
         check(
             "offset" in s.input_schema.get("properties", {})
@@ -477,6 +485,42 @@ async def battery() -> None:
             str(wb2),
         )
 
+        # ---------------- dry_run previews (no side effects, same payload shape)
+        aroot = root / "alpha"
+        log_before = (aroot / "log.md").read_text(encoding="utf-8")
+        idx_before = (aroot / "index.md").read_text(encoding="utf-8")
+        wd = await T.ok(
+            "okf_write", title="Preview Only", content="P.\n", bundle="alpha", slug="preview-only", dry_run=True
+        )
+        check(
+            wd.get("dry_run") is True
+            and wd.get("path") == "preview-only.md"
+            and wd.get("index_updated") is True
+            and not (aroot / "preview-only.md").exists(),
+            "write dry_run predicts path without creating the file",
+            str(wd),
+        )
+        ud = await T.ok(
+            "okf_update", bundle="alpha", path="first-doc.md", content="Changed.\n", dry_run=True
+        )
+        check(
+            ud.get("dry_run") is True
+            and ud.get("path") == "first-doc.md"
+            and str(ud.get("etag", "")).startswith("sha256:")
+            and "Changed." not in (aroot / "first-doc.md").read_text(encoding="utf-8"),
+            "update dry_run predicts new etag without writing",
+            str(ud),
+        )
+        check(
+            (aroot / "log.md").read_text(encoding="utf-8") == log_before
+            and (aroot / "index.md").read_text(encoding="utf-8") == idx_before,
+            "write/update dry_run leaves log.md and index.md byte-identical",
+        )
+        e = await T.err(
+            "okf_write", title="Dup", content="x", bundle="alpha", slug="first-doc", dry_run=True
+        )
+        check(e.get("code") == "exists", "write dry_run returns exists like a real call", str(e))
+
         # ---------------- move with link rewriting
         await T.ok("okf_write", title="Move me", content="Move target.\n", bundle="alpha", slug="move-me")
         await T.ok(
@@ -486,6 +530,45 @@ async def battery() -> None:
             bundle="alpha",
             slug="linker",
             links=["move-me.md"],
+        )
+        log_before = (aroot / "log.md").read_text(encoding="utf-8")
+        idx_before = (aroot / "index.md").read_text(encoding="utf-8")
+        linker_before = (aroot / "linker.md").read_text(encoding="utf-8")
+        md = await T.ok(
+            "okf_move", bundle="alpha", from_path="move-me.md", to_path="sub/moved.md", dry_run=True
+        )
+        check(
+            md.get("dry_run") is True
+            and md.get("to_path") == "sub/moved.md"
+            and "linker.md" in md.get("incoming_files_updated", [])
+            and (aroot / "move-me.md").is_file()
+            and not (aroot / "sub" / "moved.md").exists(),
+            "move dry_run predicts rewrites without moving anything",
+            str(md),
+        )
+        dd = await T.ok(
+            "okf_delete",
+            bundle="alpha",
+            path="move-me.md",
+            mode="archive",
+            reason="preview",
+            dry_run=True,
+        )
+        check(
+            dd.get("dry_run") is True
+            and dd.get("archived_to") == "_archive/move-me.md"
+            and "linker.md" in dd.get("incoming_links", [])
+            and "linker.md" in dd.get("incoming_files_updated", [])
+            and (aroot / "move-me.md").is_file()
+            and not (aroot / "_archive" / "move-me.md").exists(),
+            "archive dry_run reports incoming links without archiving",
+            str(dd),
+        )
+        check(
+            (aroot / "log.md").read_text(encoding="utf-8") == log_before
+            and (aroot / "index.md").read_text(encoding="utf-8") == idx_before
+            and (aroot / "linker.md").read_text(encoding="utf-8") == linker_before,
+            "move/archive dry_run leaves log.md, index.md and sources byte-identical",
         )
         mv = await T.ok("okf_move", bundle="alpha", from_path="move-me.md", to_path="sub/moved.md")
         check(

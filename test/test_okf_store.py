@@ -2152,6 +2152,438 @@ class TestOKFStore(unittest.TestCase):
             [seen[6]],
         )
 
+    # --- dry_run previews (#37) ---
+
+    FIXED_NOW = "2026-12-27T12:00:00Z"
+
+    def _snapshot(self) -> dict:
+        """Every path under the bundle root -> bytes (None for directories)."""
+        snap = {}
+        for p in self.root.rglob("*"):
+            rel = p.relative_to(self.root).as_posix()
+            snap[rel] = p.read_bytes() if p.is_file() else None
+        return snap
+
+    def _assert_parity(self, preview: dict, real: dict) -> None:
+        """A dry-run preview and the identical real call differ only in ``dry_run``."""
+        self.assertIs(preview["dry_run"], True)
+        self.assertIs(real["dry_run"], False)
+        self.assertEqual(
+            {k: v for k, v in preview.items() if k != "dry_run"},
+            {k: v for k, v in real.items() if k != "dry_run"},
+        )
+
+    def _seed_link_fixture(self) -> None:
+        """shared/other.md <- notes/target.md <- notes/caller.md (outgoing + incoming links)."""
+        self.store.write(
+            "agent-a", title="Other Doc", content="Other.\n", scope="shared", slug="other"
+        )
+        self.store.write(
+            "agent-a",
+            title="Target Doc",
+            content="Target.\n",
+            scope="notes",
+            slug="target",
+            links=["shared/other.md"],
+        )
+        self.store.write(
+            "agent-a",
+            title="Caller Doc",
+            content="Caller.\n",
+            scope="notes",
+            slug="caller",
+            links=["notes/target.md"],
+        )
+
+    def test_dry_run_write_previews_without_writing_and_matches_real_call(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            before = self._snapshot()
+            preview = self.store.write(
+                "agent-a",
+                title="Draft Idea",
+                content="Body.\n",
+                scope="drafts",
+                description="A previewed note",
+                dry_run=True,
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertFalse(self.root.exists())  # not even the bundle dir is created
+            self.assertEqual(preview["path"], "drafts/draft-idea.md")
+            self.assertEqual(preview["action"], "write")
+            self.assertEqual(preview["title"], "Draft Idea")
+            self.assertEqual(preview["type"], "note")
+            self.assertRegex(preview["etag"], r"^sha256:[0-9a-f]{16}$")
+            self.assertEqual(preview["updated_at"], self.FIXED_NOW)
+            self.assertTrue(preview["index_updated"])
+            self.assertIsNone(preview["index_warning"])
+
+            real = self.store.write(
+                "agent-a",
+                title="Draft Idea",
+                content="Body.\n",
+                scope="drafts",
+                description="A previewed note",
+            )
+            self._assert_parity(preview, real)
+
+        doc = self.store.read("drafts/draft-idea.md")
+        self.assertEqual(doc["etag"], real["etag"])
+        self.assertEqual(doc["updated_at"], self.FIXED_NOW)
+        self.assertIn(
+            "draft-idea.md", (self.root / "drafts" / "index.md").read_text(encoding="utf-8")
+        )
+        self.assertIn("[agent-a] WRITE drafts/draft-idea.md", self.store.read_log(limit=1)[0])
+
+        # Duplicate write without overwrite: same conflict in dry-run, nothing written.
+        before = self._snapshot()
+        with self.assertRaises(OKFConflictError):
+            self.store.write(
+                "agent-a", title="Draft Idea", content="Dup", scope="drafts", dry_run=True
+            )
+        self.assertEqual(self._snapshot(), before)
+
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview_ow = self.store.write(
+                "agent-a",
+                title="Draft Idea",
+                content="Replaced.\n",
+                scope="drafts",
+                overwrite=True,
+                dry_run=True,
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertEqual(preview_ow["action"], "overwrite")
+            self.assertTrue(preview_ow["index_updated"])
+            real_ow = self.store.write(
+                "agent-a",
+                title="Draft Idea",
+                content="Replaced.\n",
+                scope="drafts",
+                overwrite=True,
+            )
+            self._assert_parity(preview_ow, real_ow)
+
+    def test_dry_run_write_manual_index_warning_and_validation_errors(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        manual_text = "# Hand-Written Index\n\n- Old manual list\n"
+        (self.root / "index.md").write_text(manual_text, encoding="utf-8")
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.write("agent-a", title="Manual Doc", content="Body.", dry_run=True)
+            self.assertEqual(self._snapshot(), before)
+            self.assertFalse(preview["index_updated"])
+            self.assertIn("manual index.md", preview["index_warning"])
+            real = self.store.write("agent-a", title="Manual Doc", content="Body.")
+            self._assert_parity(preview, real)
+        self.assertEqual((self.root / "index.md").read_text(encoding="utf-8"), manual_text)
+
+        with self.assertRaises(OKFSecurityError):
+            self.store.write("agent-a", title="Bad", content="x", scope="_archive", dry_run=True)
+        with self.assertRaises(OKFError):
+            self.store.write("agent-a", title="   ", content="x", dry_run=True)
+        with self.assertRaises(OKFConflictError):
+            self.store.write("agent-a", title="Manual Doc", content="x", dry_run=True)
+
+    def test_dry_run_update_previews_without_writing_and_matches_real_call(self) -> None:
+        created = self.store.write(
+            "agent-a",
+            title="Original",
+            content="Original body.\n",
+            scope="notes",
+            description="Old desc",
+        )
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.update(
+                "agent-a",
+                rel_path="notes/original.md",
+                content="New body.\n",
+                title="Updated title",
+                dry_run=True,
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertEqual(preview["path"], "notes/original.md")
+            self.assertEqual(preview["title"], "Updated title")
+            self.assertEqual(preview["mode"], "replace")
+            self.assertEqual(preview["updated_at"], self.FIXED_NOW)
+            self.assertNotEqual(preview["etag"], created["etag"])
+            self.assertTrue(preview["index_updated"])
+            self.assertIsNone(preview["index_warning"])
+
+            real = self.store.update(
+                "agent-a",
+                rel_path="notes/original.md",
+                content="New body.\n",
+                title="Updated title",
+            )
+            self._assert_parity(preview, real)
+
+        doc = self.store.read("notes/original.md")
+        self.assertIn("New body.", doc["body"])
+        self.assertEqual(doc["etag"], real["etag"])
+        self.assertIn(
+            "- [Updated title](original.md)",
+            (self.root / "notes" / "index.md").read_text(encoding="utf-8"),
+        )
+
+        # A body-only update leaves the index row identical: preview predicts index_updated=false.
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            no_index_preview = self.store.update(
+                "agent-a", rel_path="notes/original.md", content="Body only.\n", dry_run=True
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertFalse(no_index_preview["index_updated"])
+            self.assertIsNone(no_index_preview["index_warning"])
+            no_index_real = self.store.update(
+                "agent-a", rel_path="notes/original.md", content="Body only.\n"
+            )
+            self._assert_parity(no_index_preview, no_index_real)
+        doc = self.store.read("notes/original.md")
+
+        # Optimistic concurrency: stale precondition fails in dry-run too, writes nothing.
+        before = self._snapshot()
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.update(
+                "agent-a",
+                rel_path="notes/original.md",
+                content="Stale.\n",
+                expected_etag="sha256:0000000000000000",
+                dry_run=True,
+            )
+        self.assertEqual(self._snapshot(), before)
+
+        ok_preview = self.store.update(
+            "agent-a",
+            rel_path="notes/original.md",
+            content="Appended.\n",
+            mode="append",
+            expected_etag=doc["etag"],
+            expected_updated_at=doc["updated_at"],
+            dry_run=True,
+        )
+        self.assertEqual(self._snapshot(), before)
+        self.assertIs(ok_preview["dry_run"], True)
+        self.assertEqual(ok_preview["mode"], "append")
+        self.assertNotIn("Appended.", self.store.read("notes/original.md")["body"])
+
+        with self.assertRaises(OKFNotFoundError):
+            self.store.update("agent-a", rel_path="missing.md", content="x", dry_run=True)
+        with self.assertRaises(OKFSecurityError):
+            self.store.update("agent-a", rel_path="index.md", content="x", dry_run=True)
+        with self.assertRaises(OKFError):
+            self.store.update(
+                "agent-a", rel_path="notes/original.md", mode="bogus", dry_run=True
+            )
+
+    def test_dry_run_update_manual_index_warning(self) -> None:
+        notes = self.root / "m"
+        notes.mkdir(parents=True, exist_ok=True)
+        manual_text = "# Manual\n\n- hand list\n"
+        (notes / "index.md").write_text(manual_text, encoding="utf-8")
+        (self.root / "index.md").write_text(manual_text, encoding="utf-8")
+        (notes / "doc.md").write_text(
+            "---\ntype: note\ntitle: Doc\n---\n\nBody.\n", encoding="utf-8"
+        )
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.update("agent-a", rel_path="m/doc.md", title="Doc 2", dry_run=True)
+            self.assertEqual(self._snapshot(), before)
+            self.assertFalse(preview["index_updated"])
+            self.assertIn("manual indexes not updated (m/index.md, index.md)", preview["index_warning"])
+            real = self.store.update("agent-a", rel_path="m/doc.md", title="Doc 2")
+            self._assert_parity(preview, real)
+        self.assertEqual((notes / "index.md").read_text(encoding="utf-8"), manual_text)
+        self.assertEqual((self.root / "index.md").read_text(encoding="utf-8"), manual_text)
+
+    def test_dry_run_move_previews_link_rewrites_and_matches_real_call(self) -> None:
+        self._seed_link_fixture()
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.move(
+                "agent-a", from_path="notes/target.md", to_path="moved/sub/renamed.md", dry_run=True
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertFalse((self.root / "moved").exists())
+            self.assertEqual(preview["from_path"], "notes/target.md")
+            self.assertEqual(preview["to_path"], "moved/sub/renamed.md")
+            self.assertEqual(preview["outgoing_links_rewritten"], 1)
+            self.assertEqual(preview["incoming_files_updated"], ["notes/caller.md"])
+            self.assertEqual(preview["pruned_dirs"], [])
+            self.assertEqual(preview["updated_at"], self.FIXED_NOW)
+            self.assertRegex(preview["etag"], r"^sha256:[0-9a-f]{16}$")
+            self.assertTrue(preview["index_updated"])
+            self.assertIsNone(preview["index_warning"])
+
+            real = self.store.move(
+                "agent-a", from_path="notes/target.md", to_path="moved/sub/renamed.md"
+            )
+            self._assert_parity(preview, real)
+
+        self.assertTrue((self.root / "moved" / "sub" / "renamed.md").is_file())
+        self.assertFalse((self.root / "notes" / "target.md").exists())
+        caller = self.store.read("notes/caller.md")
+        self.assertTrue(any(l["target"] == "moved/sub/renamed.md" for l in caller["links"]))
+        moved_doc = self.store.read("moved/sub/renamed.md")
+        self.assertTrue(any(l["target"] == "shared/other.md" for l in moved_doc["links"]))
+        self.assertIn(
+            "renamed.md",
+            (self.root / "moved" / "sub" / "index.md").read_text(encoding="utf-8"),
+        )
+
+        with self.assertRaises(OKFNotFoundError):
+            self.store.move("agent-a", from_path="missing.md", to_path="x.md", dry_run=True)
+        with self.assertRaises(OKFConflictError):
+            self.store.move(
+                "agent-a",
+                from_path="moved/sub/renamed.md",
+                to_path="notes/caller.md",
+                dry_run=True,
+            )
+        with self.assertRaises(OKFSecurityError):
+            self.store.move("agent-a", from_path="index.md", to_path="x.md", dry_run=True)
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.move(
+                "agent-a",
+                from_path="moved/sub/renamed.md",
+                to_path="other.md",
+                expected_etag="sha256:0000000000000000",
+                dry_run=True,
+            )
+        self.assertTrue((self.root / "moved" / "sub" / "renamed.md").is_file())
+
+    def test_dry_run_move_predicts_pruned_dirs_and_new_folder_indexes(self) -> None:
+        self.store.write("agent-a", title="Solo Doc", content="Solo.\n", scope="solo/deep")
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.move(
+                "agent-a", from_path="solo/deep/solo-doc.md", to_path="kept.md", dry_run=True
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertEqual(preview["pruned_dirs"], ["solo/deep", "solo"])
+            self.assertTrue(preview["index_updated"])
+            self.assertIsNone(preview["index_warning"])
+            real = self.store.move("agent-a", from_path="solo/deep/solo-doc.md", to_path="kept.md")
+            self._assert_parity(preview, real)
+        self.assertFalse((self.root / "solo").exists())
+        self.assertTrue((self.root / "kept.md").is_file())
+
+    def test_dry_run_delete_reports_incoming_links_without_touching_disk(self) -> None:
+        self._seed_link_fixture()
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.delete(
+                "agent-a", rel_path="notes/target.md", mode="archive", reason="obsolete", dry_run=True
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertFalse((self.root / "_archive").exists())
+            self.assertEqual(preview["mode"], "archive")
+            self.assertEqual(preview["archived_to"], "_archive/notes/target.md")
+            self.assertTrue(preview["rewrite_incoming"])
+            self.assertEqual(preview["incoming_rewrite_target"], "_archive/notes/target.md")
+            self.assertIsNone(preview["links_redirected_to"])
+            self.assertEqual(preview["incoming_links"], ["notes/caller.md"])
+            self.assertEqual(preview["incoming_files_updated"], ["notes/caller.md"])
+            self.assertEqual(preview["pruned_dirs"], [])
+            self.assertTrue(preview["index_updated"])
+            self.assertIsNone(preview["index_warning"])
+
+            real = self.store.delete(
+                "agent-a", rel_path="notes/target.md", mode="archive", reason="obsolete"
+            )
+            self._assert_parity(preview, real)
+
+        self.assertFalse((self.root / "notes" / "target.md").exists())
+        self.assertTrue((self.root / "_archive" / "notes" / "target.md").is_file())
+        caller = self.store.read("notes/caller.md")
+        self.assertTrue(any(l["target"] == "_archive/notes/target.md" for l in caller["links"]))
+
+    def test_dry_run_delete_rewrite_incoming_false_and_replace_links_with(self) -> None:
+        self._seed_link_fixture()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            before = self._snapshot()
+            preview = self.store.delete(
+                "agent-a",
+                rel_path="notes/target.md",
+                mode="archive",
+                rewrite_incoming=False,
+                dry_run=True,
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertEqual(preview["incoming_links"], ["notes/caller.md"])
+            self.assertEqual(preview["incoming_files_updated"], [])
+            self.assertIsNone(preview["incoming_rewrite_target"])
+            real = self.store.delete(
+                "agent-a", rel_path="notes/target.md", mode="archive", rewrite_incoming=False
+            )
+            self._assert_parity(preview, real)
+
+        # Fresh fixture for the redirect variant.
+        self._tmp.cleanup()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "bundle"
+        self.store = OKFStore(BundleConfig(name="test", path=self.root, description="Test bundle"))
+        self._seed_link_fixture()
+        before = self._snapshot()
+        redirect_preview = self.store.delete(
+            "agent-a",
+            rel_path="notes/target.md",
+            mode="archive",
+            replace_links_with="shared/other.md",
+            dry_run=True,
+        )
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(redirect_preview["links_redirected_to"], "shared/other.md")
+        self.assertEqual(redirect_preview["incoming_rewrite_target"], "shared/other.md")
+        self.assertEqual(redirect_preview["incoming_files_updated"], ["notes/caller.md"])
+        self.assertEqual(redirect_preview["archived_to"], "_archive/notes/target.md")
+
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            hard_preview = self.store.delete(
+                "agent-a", rel_path="notes/target.md", mode="delete", dry_run=True
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertIsNone(hard_preview["archived_to"])
+            self.assertIsNone(hard_preview["incoming_rewrite_target"])
+            self.assertEqual(hard_preview["incoming_links"], ["notes/caller.md"])
+            self.assertEqual(hard_preview["incoming_files_updated"], [])
+            hard_real = self.store.delete("agent-a", rel_path="notes/target.md", mode="delete")
+            self._assert_parity(hard_preview, hard_real)
+        self.assertFalse((self.root / "notes" / "target.md").exists())
+        self.assertFalse((self.root / "_archive").exists())
+
+    def test_dry_run_delete_predicts_pruned_dirs_and_errors(self) -> None:
+        self.store.write("agent-a", title="Keep", content="Keep.\n")
+        self.store.write("agent-a", title="Solo Doc", content="Solo.\n", scope="solo/deep")
+        before = self._snapshot()
+        with mock.patch("okf_store._utc_now_iso", return_value=self.FIXED_NOW):
+            preview = self.store.delete(
+                "agent-a", rel_path="solo/deep/solo-doc.md", mode="archive", dry_run=True
+            )
+            self.assertEqual(self._snapshot(), before)
+            self.assertEqual(preview["archived_to"], "_archive/solo/deep/solo-doc.md")
+            self.assertEqual(preview["incoming_links"], [])
+            self.assertEqual(preview["pruned_dirs"], ["solo/deep", "solo"])
+            self.assertTrue(preview["index_updated"])
+            real = self.store.delete("agent-a", rel_path="solo/deep/solo-doc.md", mode="archive")
+            self._assert_parity(preview, real)
+        self.assertFalse((self.root / "solo").exists())
+        self.assertTrue((self.root / "_archive" / "solo" / "deep" / "solo-doc.md").is_file())
+
+        with self.assertRaises(OKFNotFoundError):
+            self.store.delete("agent-a", rel_path="missing.md", dry_run=True)
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.delete(
+                "agent-a", rel_path="keep.md", expected_etag="sha256:0000000000000000", dry_run=True
+            )
+        with self.assertRaises(OKFSecurityError):
+            self.store.delete("agent-a", rel_path="index.md", dry_run=True)
+        with self.assertRaises(OKFSecurityError):
+            self.store.delete("agent-a", rel_path="../escape.md", dry_run=True)
+        with self.assertRaises(OKFError):
+            self.store.delete("agent-a", rel_path="keep.md", mode="bogus", dry_run=True)
+        self.assertTrue((self.root / "keep.md").is_file())
+
     def _seed_import_source(self, src: Path) -> Path:
         (src / "Sub Folder").mkdir(parents=True)
         (src / ".obsidian").mkdir()
@@ -3391,6 +3823,125 @@ agents:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
 
+    def test_dry_run_previews_over_mcp_write_nothing(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            proj = self.base / "b_proj"
+
+            def snap() -> dict:
+                if not proj.exists():
+                    return {}
+                return {
+                    p.relative_to(proj).as_posix(): p.read_bytes() if p.is_file() else None
+                    for p in proj.rglob("*")
+                }
+
+            try:
+                before = snap()
+                prev_w = self._tool_payload(
+                    server.okf_write(
+                        bundle="proj", title="Preview Note", content="Preview body.\n", dry_run=True
+                    )
+                )
+                self.assertIs(prev_w["dry_run"], True)
+                self.assertEqual(prev_w["path"], "preview-note.md")
+                self.assertTrue(prev_w["index_updated"])
+                self.assertEqual(snap(), before)
+                missing = server.okf_read(bundle="proj", path="preview-note.md")
+                self.assertTrue(missing.is_error)
+                self.assertEqual(self._tool_payload(missing)["error"]["code"], "not_found")
+
+                written = self._tool_payload(
+                    server.okf_write(bundle="proj", title="Preview Note", content="Preview body.\n")
+                )
+                self.assertIs(written["dry_run"], False)
+                self._tool_payload(
+                    server.okf_write(
+                        bundle="proj",
+                        title="Preview Caller",
+                        content="Caller.\n",
+                        links=["preview-note.md"],
+                    )
+                )
+
+                before = snap()
+                prev_u = self._tool_payload(
+                    server.okf_update(
+                        bundle="proj", path="preview-note.md", content="Changed.\n", dry_run=True
+                    )
+                )
+                self.assertIs(prev_u["dry_run"], True)
+                self.assertNotEqual(prev_u["etag"], written["etag"])
+                self.assertEqual(snap(), before)
+
+                prev_m = self._tool_payload(
+                    server.okf_move(
+                        bundle="proj",
+                        from_path="preview-note.md",
+                        to_path="moved/preview-note.md",
+                        dry_run=True,
+                    )
+                )
+                self.assertIs(prev_m["dry_run"], True)
+                self.assertEqual(prev_m["to_path"], "moved/preview-note.md")
+                self.assertEqual(prev_m["incoming_files_updated"], ["preview-caller.md"])
+                self.assertTrue(prev_m["index_updated"])
+                self.assertEqual(snap(), before)
+
+                prev_d = self._tool_payload(
+                    server.okf_delete(
+                        bundle="proj",
+                        path="preview-note.md",
+                        mode="archive",
+                        reason="preview",
+                        dry_run=True,
+                    )
+                )
+                self.assertIs(prev_d["dry_run"], True)
+                self.assertEqual(prev_d["archived_to"], "_archive/preview-note.md")
+                self.assertEqual(prev_d["incoming_links"], ["preview-caller.md"])
+                self.assertEqual(prev_d["incoming_files_updated"], ["preview-caller.md"])
+                self.assertTrue(prev_d["index_updated"])
+                self.assertEqual(snap(), before)
+
+                # Validation errors are identical in dry-run.
+                dup = server.okf_write(bundle="proj", title="Preview Note", content="Dup", dry_run=True)
+                self.assertTrue(dup.is_error)
+                self.assertEqual(self._tool_payload(dup)["error"]["code"], "exists")
+                stale = server.okf_update(
+                    bundle="proj",
+                    path="preview-note.md",
+                    content="Stale.\n",
+                    expected_etag="sha256:0000000000000000",
+                    dry_run=True,
+                )
+                self.assertTrue(stale.is_error)
+                self.assertEqual(self._tool_payload(stale)["error"]["code"], "stale_version")
+                denied = server.okf_delete(bundle="standards", path="coding.md", dry_run=True)
+                self.assertTrue(denied.is_error)
+                self.assertEqual(self._tool_payload(denied)["error"]["code"], "access_denied")
+                reserved = server.okf_delete(bundle="proj", path="index.md", dry_run=True)
+                self.assertTrue(reserved.is_error)
+                self.assertEqual(self._tool_payload(reserved)["error"]["code"], "access_denied")
+                self.assertEqual(snap(), before)
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
     def test_okf_read_many_and_browse_include_body_over_mcp(self) -> None:
         import importlib
 
@@ -3578,6 +4129,12 @@ agents:
                     props = tools_by_name[tool_name]["inputSchema"]["properties"]
                     self.assertIn("expected_etag", props)
                     self.assertIn("expected_updated_at", props)
+                # dry_run preview flag (#37) is exposed on the four mutating tools, defaulting to false.
+                for tool_name in ("okf_write", "okf_update", "okf_move", "okf_delete"):
+                    props = tools_by_name[tool_name]["inputSchema"]["properties"]
+                    self.assertIn("dry_run", props)
+                    self.assertIs(props["dry_run"].get("default"), False)
+                    self.assertNotIn("dry_run", tools_by_name["okf_restore"]["inputSchema"]["properties"])
                 self.assertIn("etag", tools_by_name["okf_read"]["description"])
                 # Batch-read parameters are exposed in the tool schemas.
                 read_many_schema = tools_by_name["okf_read_many"]["inputSchema"]

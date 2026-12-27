@@ -153,6 +153,17 @@ Recovery workflow:
 - `dry_run=true` (default) returns the same response shape as a real run (`would_create` / `would_overwrite` / `would_skip` / `conflicts` plus empty `created` / `overwritten` / `skipped`), writes nothing, and surfaces validation/conflict/`access_denied` errors identically. A real run refreshes auto-index blocks for every touched folder and parent scope and appends `IMPORT` entries to `log.md`.
 - `okf_import_revert(import_id, bundle=None, dry_run=true)` undoes a batch: created documents move to `_archive/<path>` with archive markers (restorable with `okf_restore`), overwritten documents return from their pre-import backups, and files modified since the import are skipped (`modified_since_import`). A batch can be reverted once; a `REVERT_IMPORT` entry is logged.
 
+## Dry-run previews (`dry_run`)
+
+`okf_write`, `okf_update`, `okf_move` and `okf_delete` accept `dry_run: bool = false` (default `false`, fully backward compatible). With `dry_run=true` the call does all the computation of a real call and writes nothing — no document, `index.md`, `log.md`, `_archive/` copy, directory pruning or link rewrite — and returns the same payload with `dry_run: true`:
+
+- `okf_write`: `path`, `action` (`write` / `overwrite`), `title`, `type`, `etag`, `updated_at`, `index_updated`, `index_warning`;
+- `okf_update`: `path`, `title`, `mode`, `etag`, `updated_at`, `index_updated`, `index_warning`;
+- `okf_move`: `from_path`, `to_path`, `outgoing_links_rewritten`, `incoming_files_updated`, `pruned_dirs`, `etag`, `updated_at`, `index_updated`, `index_warning`;
+- `okf_delete`: `path`, `mode`, `archived_to`, `rewrite_incoming`, `links_redirected_to`, `incoming_rewrite_target`, `incoming_links`, `incoming_files_updated`, `pruned_dirs`, `index_updated`, `index_warning`.
+
+Validation and preconditions are identical to a real call: `exists`, `conflict`, `stale_version` (`expected_etag` / `expected_updated_at`), `not_found`, `access_denied` / reserved paths and size limits fail the same way, and a preview that succeeds predicts exactly what the real call would do. `index_updated` / `index_warning` are computed from the would-be document set (auto-index refresh for the affected scope chain; hand-written `index.md` files are still skipped with a warning), and `pruned_dirs` lists the empty directories that would be removed. Real responses carry `"dry_run": false`, so callers see the same keys either way. `okf_reindex` keeps its own default `dry_run=true` and `would_*` action list; `okf_import` / `okf_import_revert` also default to `dry_run=true`; `okf_restore` does not accept `dry_run` (yet).
+
 ## `_archive/` and archiving
 
 - `okf_delete(path)` defaults to `mode="archive"`: the file is moved to `_archive/<original-path>`. If that path is already occupied, the archive copy gets a `-YYYYMMDDTHHMMSSZ` suffix before `.md`.
