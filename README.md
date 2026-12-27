@@ -262,6 +262,12 @@ Directly from the virtual environment:
 .venv\Scripts\python -m unittest discover -s test -v    # Windows (PowerShell or cmd)
 ```
 
+Protocol-level end-to-end smoke test: boots an isolated `uvicorn server:app` on a random `127.0.0.1` port with a temporary config, temporary bundles and placeholder tokens, then exercises HTTP/auth, ACLs (`ro`/`rw`/guest), CRUD, move/archive links, indexes, audit, search (fuzzy/pagination), ETag concurrency and the change log over real Streamable HTTP MCP. Exits non-zero on any failure.
+
+```bash
+.venv/bin/python scripts/e2e_smoke.py
+```
+
 ## Troubleshooting & error codes
 
 ### HTTP (transport) errors
