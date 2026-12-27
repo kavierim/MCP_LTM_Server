@@ -1604,8 +1604,17 @@ class OKFStore:
         DELETE, RESTORE, REINDEX).
 
         Paging fields: ``total`` (matched entries), ``count`` (this page),
-        ``offset``, ``limit`` (clamped 1..100), ``has_more``, ``next_offset`` and
-        ``log_truncated`` (``True`` when more matching entries exist beyond the page).
+        ``offset``, ``limit`` (clamped 1..100), ``has_more`` and ``next_offset``.
+        ``has_more`` / ``next_offset`` only mean another page exists; they never
+        imply data loss.
+
+        ``log_truncated`` / ``resync_required`` are ``False`` normally, including
+        when pagination has more pages. They become ``True`` only when an explicit
+        ``since_seq`` cursor cannot be served completely because earlier history is
+        no longer in the log (retained window starts above seq 1 — the log was
+        trimmed — and ``since_seq < min_retained_seq - 1``), or when no sequence
+        numbers can be parsed from a non-empty log. The client should then reload
+        without ``since_seq``.
         """
         clamped = max(1, min(int(limit), 100))
         off = max(0, int(offset or 0))
@@ -1651,6 +1660,16 @@ class OKFStore:
         entries = [item["raw"] for item in items]
         has_more = off + len(items) < total
         next_offset = off + len(items) if has_more else None
+        # Truncation means trimmed history / an unservable cursor, never "more pages".
+        log_truncated = False
+        if seq_after is not None and records:
+            known_seqs = [int(r["seq"]) for r in records if r.get("seq") is not None]
+            if not known_seqs:
+                log_truncated = True
+            else:
+                min_retained_seq = min(known_seqs)
+                if min_retained_seq > 1 and seq_after < min_retained_seq - 1:
+                    log_truncated = True
         return {
             "items": items,
             "entries": entries,
@@ -1660,7 +1679,8 @@ class OKFStore:
             "offset": off,
             "has_more": has_more,
             "next_offset": next_offset,
-            "log_truncated": has_more,
+            "log_truncated": log_truncated,
+            "resync_required": log_truncated,
         }
 
     def audit(

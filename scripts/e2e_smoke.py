@@ -1044,6 +1044,11 @@ async def battery() -> None:
             "okf_log returns structured items alongside entries",
             str(lg2)[:200],
         )
+        check(
+            lg2["log_truncated"] is False and lg2["resync_required"] is False,
+            "okf_log paging has_more leaves log_truncated False",
+            str(lg2)[:200],
+        )
         if lg2["has_more"]:
             lg2b = await T.ok("okf_log", bundle="alpha", limit=2, offset=lg2["next_offset"])
             check(
@@ -1067,6 +1072,41 @@ async def battery() -> None:
             "okf_log since_seq cursor filter",
             str(lgc)[:200],
         )
+        # log_truncated/resync_required only signal trimmed history behind since_seq.
+        alpha_log_path = aroot / "log.md"
+        alpha_log_before = alpha_log_path.read_text(encoding="utf-8")
+        alpha_log_path.write_text(
+            "## 2026-12-27\n"
+            "- 2026-12-27T10:00:00Z alpha WRITE trimmed/kept-a.md — Kept A [seq=5]\n"
+            "- 2026-12-27T10:00:01Z alpha WRITE trimmed/kept-b.md — Kept B [seq=6]\n",
+            encoding="utf-8",
+        )
+        try:
+            lgt = await T.ok("okf_log", bundle="alpha", limit=1)
+            check(
+                lgt["has_more"] is True
+                and lgt["log_truncated"] is False
+                and lgt["resync_required"] is False,
+                "okf_log trimmed log paging has_more -> log_truncated False",
+                str(lgt)[:200],
+            )
+            lgt_old = await T.ok("okf_log", bundle="alpha", limit=10, since_seq=0)
+            check(
+                lgt_old["log_truncated"] is True
+                and lgt_old["resync_required"] is True
+                and [it["seq"] for it in lgt_old["items"]] == [6, 5],
+                "okf_log since_seq below retained window -> truncated+resync",
+                str(lgt_old)[:200],
+            )
+            lgt_exact = await T.ok("okf_log", bundle="alpha", limit=10, since_seq=4)
+            check(
+                lgt_exact["log_truncated"] is False
+                and lgt_exact["resync_required"] is False,
+                "okf_log since_seq at retained boundary is complete",
+                str(lgt_exact)[:200],
+            )
+        finally:
+            alpha_log_path.write_text(alpha_log_before, encoding="utf-8")
 
         # ---------------- guest ACL
         bg = await G.ok("okf_bundles")

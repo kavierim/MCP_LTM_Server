@@ -597,8 +597,12 @@ def okf_log(
     UPDATE, MOVE, ARCHIVE, DELETE, RESTORE, REINDEX).
 
     Paging: 'offset' + 'limit' (clamped 1..100). The response carries 'total',
-    'count', 'offset', 'limit', 'has_more', 'next_offset' and 'log_truncated'
-    (true when more matching entries exist beyond this page).
+    'count', 'offset', 'limit', 'has_more' and 'next_offset'. 'has_more' only means
+    another page exists — it never implies lost data. 'log_truncated' and
+    'resync_required' stay false for normal paging; they turn true only when an
+    explicit 'since_seq' cursor is below the retained log window (history was
+    trimmed) or the log has no parseable seqs, in which case the caller should
+    reload without 'since_seq'.
     """
     try:
         _agent, bcfg, store = _resolve_bundle(bundle, require_write=False)
