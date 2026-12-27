@@ -199,9 +199,22 @@ async def battery() -> None:
         expected = {
             "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_read_many",
             "okf_write", "okf_update", "okf_move", "okf_delete", "okf_restore",
-            "okf_log", "okf_audit", "okf_reindex", "okf_import", "okf_import_revert",
+            "okf_history", "okf_log", "okf_audit", "okf_reindex", "okf_import",
+            "okf_import_revert",
         }
-        check(names == expected, "tools/list == 15 okf tools", str(sorted(names)))
+        check(names == expected, "tools/list == 16 okf tools", str(sorted(names)))
+        hist_tool = next(t for t in tools.tools if t.name == "okf_history")
+        check(
+            "path" in hist_tool.input_schema.get("properties", {})
+            and "limit" in hist_tool.input_schema.get("properties", {})
+            and "path" in hist_tool.input_schema.get("required", []),
+            "okf_history schema has path+limit",
+        )
+        restore_tool = next(t for t in tools.tools if t.name == "okf_restore")
+        check(
+            "revision" in restore_tool.input_schema.get("properties", {}),
+            "okf_restore schema has revision",
+        )
         upd = next(t for t in tools.tools if t.name == "okf_update")
         props = upd.input_schema.get("properties", {})
         check(
@@ -839,6 +852,175 @@ async def battery() -> None:
         )
         fin = await T.ok("okf_read", bundle="shared", path="race-doc.md")
         check("from " in fin["body"], "race winner content persisted")
+
+        # ---------------- revision snapshots (#49)
+        rv_w = await T.ok(
+            "okf_write",
+            title="Demo Document",
+            content="qqzzxx uniquemarker original body.\n",
+            bundle="alpha",
+            slug="revision-demo",
+        )
+        rvh0 = await T.ok("okf_history", bundle="alpha", path="revision-demo.md")
+        check(
+            rvh0["revisions"] == [] and rvh0["count"] == 0 and rvh0["total"] == 0,
+            "history empty for untouched document",
+            str(rvh0)[:200],
+        )
+        st_before = await T.ok("okf_bundles")
+        alpha_before = next(x for x in st_before["bundles"] if x["name"] == "alpha")
+        rv_u = await T.ok(
+            "okf_update", bundle="alpha", path="revision-demo.md", content="Fresh live body.\n"
+        )
+        snap = rv_u.get("snapshot") or {}
+        check(
+            rv_u.get("changed") is True and snap.get("reason") == "update-replace",
+            "update replace creates a snapshot",
+            str(rv_u)[:250],
+        )
+        rvh = await T.ok("okf_history", bundle="alpha", path="revision-demo.md")
+        item = rvh["revisions"][0] if rvh["revisions"] else {}
+        check(
+            rvh["count"] == 1
+            and rvh["total"] == 1
+            and item.get("revision") == snap.get("revision")
+            and item.get("sha256") == snap.get("sha256")
+            and item.get("size") == snap.get("size")
+            and item.get("etag") == rv_w["etag"]
+            and item.get("agent") == "alpha"
+            and item.get("reason") == "update-replace"
+            and item.get("revision_path", "").startswith("_archive/revisions/revision-demo.md/"),
+            "okf_history lists snapshot with matching size/sha256/etag",
+            str(rvh)[:300],
+        )
+        rv_noop = await T.ok(
+            "okf_update", bundle="alpha", path="revision-demo.md", content="Fresh live body.\n"
+        )
+        check(
+            rv_noop.get("changed") is False and rv_noop.get("snapshot") is None,
+            "identical replace is a no-op (changed=false)",
+            str(rv_noop)[:200],
+        )
+        rvh_noop = await T.ok("okf_history", bundle="alpha", path="revision-demo.md")
+        check(rvh_noop["total"] == 1, "no-op update adds no snapshot", str(rvh_noop)[:200])
+        s_snap = await T.ok("okf_search", query="qqzzxx", bundle="alpha")
+        check(s_snap["count"] == 0, "revision snapshot invisible to default search", str(s_snap)[:200])
+        au_rev = await T.ok("okf_audit", bundle="alpha")
+        check(
+            all(
+                "_archive/revisions" not in json.dumps(x)
+                for x in (
+                    au_rev["broken_links"],
+                    au_rev["stale_links_to_archive"],
+                    au_rev["frontmatter_issues"],
+                )
+            ),
+            "okf_audit ignores revision snapshots",
+            str(au_rev)[:200],
+        )
+        st_after = await T.ok("okf_bundles")
+        alpha_after = next(x for x in st_after["bundles"] if x["name"] == "alpha")
+        check(
+            alpha_after["document_count"] == alpha_before["document_count"]
+            and alpha_after["archived_count"] == alpha_before["archived_count"],
+            "revision snapshot leaves document/archived counts unchanged",
+            f"{alpha_before} -> {alpha_after}",
+        )
+        e_conf = await T.err(
+            "okf_restore", bundle="alpha", path="revision-demo.md", revision="latest"
+        )
+        check(
+            e_conf.get("code") == "conflict",
+            "restore revision over existing doc without guard -> conflict",
+            str(e_conf),
+        )
+        e_stale = await T.err(
+            "okf_restore",
+            bundle="alpha",
+            path="revision-demo.md",
+            revision="latest",
+            expected_etag="sha256:0000000000000000",
+        )
+        check(
+            e_stale.get("code") == "stale_version",
+            "restore revision with stale expected_etag -> stale_version",
+            str(e_stale),
+        )
+        rv_live = await T.ok("okf_read", bundle="alpha", path="revision-demo.md")
+        rv_res = await T.ok(
+            "okf_restore",
+            bundle="alpha",
+            path="revision-demo.md",
+            revision="latest",
+            expected_etag=rv_live["etag"],
+        )
+        rv_restored = await T.ok("okf_read", bundle="alpha", path="revision-demo.md")
+        check(
+            rv_res.get("action") == "restore_revision"
+            and rv_res.get("revision") == snap.get("revision")
+            and rv_res.get("overwritten") is True
+            and (rv_res.get("snapshot") or {}).get("reason") == "restore-overwrite"
+            and "qqzzxx uniquemarker" in rv_restored["body"]
+            and rv_restored["etag"] == rv_res.get("etag")
+            and rv_restored["frontmatter"]["updated_at"] == rv_res.get("updated_at"),
+            "restore revision brings the old body back",
+            str(rv_res)[:250],
+        )
+        rvvh = await T.ok("okf_history", bundle="alpha", path="revision-demo.md")
+        check(
+            rvvh["total"] == 2 and rvvh["revisions"][0].get("reason") == "restore-overwrite",
+            "restore snapshots the overwritten content first",
+            str(rvvh)[:250],
+        )
+        rv_log = await T.ok(
+            "okf_log", bundle="alpha", limit=50, path_prefix="revision-demo.md"
+        )
+        rv_actions = [it["action"] for it in rv_log["items"]]
+        check(
+            "SNAPSHOT" in rv_actions and "RESTORE" in rv_actions,
+            "revision log has SNAPSHOT and RESTORE entries",
+            str(rv_actions),
+        )
+        restore_item = next((it for it in rv_log["items"] if it["action"] == "RESTORE"), {})
+        check(
+            restore_item.get("from_path") == snap.get("revision_path")
+            and restore_item.get("to_path") == "revision-demo.md"
+            and restore_item.get("reason") == f"revision {snap.get('revision')}"
+            and "[size=" in restore_item.get("raw", "")
+            and "sha256=" in restore_item.get("raw", ""),
+            "RESTORE revision log entry has from/to/reason and fingerprint",
+            str(restore_item)[:250],
+        )
+        e_unknown_rev = await T.err(
+            "okf_restore",
+            bundle="alpha",
+            path="revision-demo.md",
+            revision="does-not-exist",
+            overwrite=True,
+        )
+        check(
+            e_unknown_rev.get("code") == "not_found",
+            "unknown revision -> not_found",
+            str(e_unknown_rev),
+        )
+        await T.ok(
+            "okf_write",
+            title="Revision delete",
+            content="DELETE-MARKER body.\n",
+            bundle="alpha",
+            slug="revision-delete",
+        )
+        d_rev = await T.ok(
+            "okf_delete", bundle="alpha", path="revision-delete.md", mode="delete"
+        )
+        h_rev = await T.ok("okf_history", bundle="alpha", path="revision-delete.md")
+        check(
+            (d_rev.get("snapshot") or {}).get("reason") == "delete-permanent"
+            and h_rev["total"] == 1
+            and h_rev["revisions"][0].get("reason") == "delete-permanent",
+            "permanent delete snapshots content",
+            str(d_rev)[:200],
+        )
 
         # ---------------- search
         await T.ok(

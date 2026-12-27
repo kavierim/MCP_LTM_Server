@@ -58,6 +58,9 @@ class ServerConfig:
     bundles: Dict[str, BundleConfig]
     agents: Dict[str, AgentProfile]
     max_file_bytes: int = 512 * 1024
+    # Revision snapshots kept per document path before destructive writes (#49);
+    # 0 disables snapshots. Configured via server.revisions_keep.
+    revisions_keep: int = 5
     # Extra directories that okf_import may read from (the bundle root itself
     # is always allowed). Configured via server.import_roots in config.yaml.
     import_roots: Tuple[Path, ...] = ()
@@ -156,6 +159,15 @@ def load_config(config_path: str | Path) -> ServerConfig:
     if max_file_bytes < 1024:
         raise ConfigError("'server.max_file_bytes' must be at least 1024 bytes.")
 
+    try:
+        revisions_keep = int(server_raw.get("revisions_keep", 5))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("'server.revisions_keep' must be an integer.") from exc
+    if revisions_keep < 0:
+        raise ConfigError(
+            "'server.revisions_keep' must be 0 or greater (0 disables revision snapshots)."
+        )
+
     bundles_raw = raw.get("bundles") or {}
     if not isinstance(bundles_raw, dict) or not bundles_raw:
         raise ConfigError("'bundles' must be a non-empty mapping.")
@@ -250,6 +262,7 @@ def load_config(config_path: str | Path) -> ServerConfig:
         bundles=bundles,
         agents=agents,
         max_file_bytes=max_file_bytes,
+        revisions_keep=revisions_keep,
         import_roots=tuple(import_roots),
     )
 
