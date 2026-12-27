@@ -221,6 +221,22 @@ async def battery() -> None:
             "expected_etag" in props and "expected_updated_at" in props,
             "okf_update schema has concurrency params",
         )
+        write_tool = next(t for t in tools.tools if t.name == "okf_write")
+        wprops = write_tool.input_schema.get("properties", {})
+        check(
+            all(
+                k in wprops
+                for k in ("status", "verified", "stale_after", "superseded_by", "verify")
+            )
+            and all(
+                k in props
+                for k in ("status", "verified", "stale_after", "superseded_by", "verify")
+            )
+            and "generated" not in wprops
+            and "generated" not in props,
+            "okf_write/okf_update schemas expose lifecycle/provenance params (generated stays server-owned)",
+            str(sorted(wprops)),
+        )
         for tool_name in ("okf_write", "okf_update", "okf_move", "okf_delete"):
             t_ = next(t for t in tools.tools if t.name == tool_name)
             t_props = t_.input_schema.get("properties", {})
@@ -325,6 +341,141 @@ async def battery() -> None:
         check(
             bool(fm.get("created_at")) and bool(fm.get("updated_at")),
             "write sets created_at/updated_at",
+        )
+        check(
+            isinstance(fm.get("generated"), dict)
+            and fm["generated"].get("by") == "process:alpha"
+            and bool(fm["generated"].get("at")),
+            "write sets generated from caller identity + server clock",
+            str(fm.get("generated")),
+        )
+
+        # ---------------- lifecycle/provenance frontmatter (#48)
+        lc = await T.ok(
+            "okf_write",
+            title="Lifecycle doc",
+            content="Lifecycle body.\n",
+            bundle="alpha",
+            slug="lifecycle-doc",
+            status="draft",
+            verified={"by": "human:reviewer", "at": "2026-12-28T09:00:00Z"},
+            stale_after="2027-01-31",
+            superseded_by="first-doc.md",
+            verify=True,
+        )
+        lfm = lc.get("frontmatter", {})
+        check(
+            lfm.get("status") == "draft"
+            and lfm.get("stale_after") == "2027-01-31"
+            and lfm.get("superseded_by") == "first-doc.md"
+            and len(lfm.get("verified", [])) == 2
+            and lfm["verified"][0].get("by") == "human:reviewer"
+            and lfm["verified"][-1].get("by") == "process:alpha"
+            and isinstance(lfm.get("generated"), dict)
+            and lfm["generated"].get("by") == "process:alpha",
+            "write stores status/verified/stale_after/superseded_by (+verify event)",
+            str(lfm),
+        )
+        lrd = await T.ok("okf_read", bundle="alpha", path="lifecycle-doc.md")
+        check(
+            lrd["frontmatter"].get("status") == "draft"
+            and lrd["frontmatter"].get("verified") == lfm.get("verified"),
+            "lifecycle frontmatter round-trips through read",
+            str(lrd["frontmatter"]),
+        )
+        gen0 = lrd["frontmatter"]["generated"]
+        lc_ws = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="lifecycle-doc.md",
+            content="# Lifecycle doc\n\nLifecycle   body.\n\n",
+        )
+        check(
+            lc_ws.get("changed") is True
+            and lc_ws["frontmatter"]["generated"] == gen0
+            and lc_ws["frontmatter"]["updated_at"],
+            "whitespace-only update keeps generated.at",
+            str(lc_ws)[:300],
+        )
+        lc3 = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="lifecycle-doc.md",
+            status="deprecated",
+            verify=True,
+        )
+        check(
+            lc3["frontmatter"].get("status") == "deprecated"
+            and len(lc3["frontmatter"].get("verified", [])) == 3
+            and lc3["frontmatter"]["verified"][-1].get("by") == "process:alpha"
+            and lc3["frontmatter"]["generated"] == gen0,
+            "update sets status + verify appends event, generated kept on metadata edit",
+            str(lc3["frontmatter"]),
+        )
+        # Let the clock tick so a meaningful edit gets a distinct generated.at.
+        await asyncio.sleep(1.1)
+        lc_real = await T.ok(
+            "okf_update",
+            bundle="alpha",
+            path="lifecycle-doc.md",
+            content="# Lifecycle doc\n\nMeaningfully new body.\n",
+        )
+        check(
+            lc_real["frontmatter"]["generated"].get("by") == "process:alpha"
+            and lc_real["frontmatter"]["generated"].get("at") != gen0.get("at"),
+            "meaningful body edit bumps generated.at",
+            str(lc_real["frontmatter"].get("generated")),
+        )
+        bad_status = await T.err(
+            "okf_update", bundle="alpha", path="lifecycle-doc.md", status="archived"
+        )
+        check(
+            bad_status.get("code") == "validation"
+            and "archived" in bad_status.get("message", ""),
+            "status=archived rejected as validation error",
+            str(bad_status),
+        )
+        bad_stale = await T.err(
+            "okf_update", bundle="alpha", path="lifecycle-doc.md", stale_after="soon"
+        )
+        check(
+            bad_stale.get("code") == "validation",
+            "malformed stale_after rejected as validation error",
+            str(bad_stale),
+        )
+
+        # Archive -> restore round-trip: explicit status restored, unset stays absent.
+        la = await T.ok("okf_delete", bundle="alpha", path="lifecycle-doc.md")
+        larch = await T.ok("okf_read", bundle="alpha", path=la["archived_to"])
+        check(
+            larch["frontmatter"].get("status") == "archived"
+            and larch["frontmatter"].get("archived_from_status") == "deprecated",
+            "archive records archived_from_status for explicit status",
+            str(larch["frontmatter"]),
+        )
+        lr = await T.ok("okf_restore", bundle="alpha", path=la["archived_to"])
+        check(
+            lr.get("status") == "deprecated"
+            and lr["frontmatter"].get("status") == "deprecated"
+            and "archived_from_status" not in lr["frontmatter"],
+            "restore brings back the prior explicit status",
+            str(lr["frontmatter"]),
+        )
+        await T.ok("okf_write", title="Plain lifecycle", content="Plain.\n", bundle="alpha", slug="plain-lifecycle")
+        pa = await T.ok("okf_delete", bundle="alpha", path="plain-lifecycle.md")
+        parch = await T.ok("okf_read", bundle="alpha", path=pa["archived_to"])
+        check(
+            "archived_from_status" not in parch["frontmatter"],
+            "archive omits archived_from_status when status was unset",
+            str(parch["frontmatter"]),
+        )
+        pr = await T.ok("okf_restore", bundle="alpha", path=pa["archived_to"])
+        check(
+            pr.get("status") == "stable"
+            and "status" not in pr["frontmatter"]
+            and "archived_from_status" not in pr["frontmatter"],
+            "restore of unset status removes the status key (implicit stable)",
+            str(pr["frontmatter"]),
         )
 
         # ---------------- batch read: okf_read_many + okf_browse(include_body=True)
