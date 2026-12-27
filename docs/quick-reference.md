@@ -99,6 +99,18 @@ Body in Markdown.
 
 `okf_audit` flags two invalid live-document states as warnings — `archived_status_on_live_document` (`status: archived` outside `_archive/`) and `archived_from_status_on_live_document` — and reports nothing for valid lifecycle/provenance values. `okf_import` keeps stripping all server-owned keys from source frontmatter (client `status`, `generated`, `verified`, `stale_after`, `superseded_by` etc. are dropped and listed in `stripped_keys`) and then writes its own `generated` block.
 
+### Searching by lifecycle and recency (`#50`)
+
+`okf_search` accepts four opt-in filters on top of `scope` / `doc_type` / `tags` / `fuzzy` / `include_archived` / paging (unchanged when omitted):
+
+| Parameter | Values | Matches |
+| :--- | :--- | :--- |
+| `status` | comma-separated `draft`, `stable`, `deprecated`, `archived` | the **effective** status: an absent `status` key counts as `stable` (so `status="stable"` also returns no-status documents); an unknown stored value is never `stable`; archived documents (under `_archive/` or `status: archived`) only match `"archived"` with `include_archived=true`. Anything else is a `validation` error. |
+| `current` | `true` / `false` (default `false`) | "current knowledge": effective `stable` only — excludes `draft`, `deprecated`, unknown values and archived; never swaps in a `superseded_by` replacement. |
+| `updated_since` / `updated_before` | ISO-8601 date or datetime (UTC), inclusive | the hit's effective `updated_at` (frontmatter `updated_at` → `created_at` → file `mtime` fallback, see `updated_at_source`). A date-only value means `00:00:00Z` of that day. |
+
+Hits now carry the raw stored `status` (`null` when absent) and raw `superseded_by` (or `null`) in addition to the existing fields. The other filters and paging apply after these, so `total` / `has_more` describe the filtered result set. Example — draft notes untouched since October: `okf_search(status="draft", updated_before="2026-11-01")`.
+
 ## Canonical `doc_type` values
 
 Use lowercase values (the server normalizes with `slugify`, so `Decision` is stored as `decision` and flagged by `okf_audit`):
