@@ -165,7 +165,11 @@ def _resolve_bundle(
         )
 
     bundle_cfg = cfg.bundles[target]
-    return agent, bundle_cfg, OKFStore(bundle_cfg, max_file_bytes=cfg.max_file_bytes)
+    return agent, bundle_cfg, OKFStore(
+        bundle_cfg,
+        max_file_bytes=cfg.max_file_bytes,
+        revisions_keep=cfg.revisions_keep,
+    )
 
 
 def _json(payload: object) -> str:
@@ -514,6 +518,10 @@ def okf_update(
     mode='replace' replaces body; mode='append' inserts content before ## Related.
     Passing None preserves existing metadata/links; passing a list (even []) replaces them.
     Unknown frontmatter keys are preserved untouched.
+    Destructive writes snapshot the previous content under '_archive/revisions/<path>/' first
+    (response 'snapshot': {revision, revision_path, ts, size, sha256, etag, agent, reason});
+    if the effective content (frontmatter without server timestamps + body) equals the stored
+    document nothing is written and the response carries 'changed': false (otherwise true).
 
     Optimistic concurrency (shared bundles): pass 'expected_etag' and/or
     'expected_updated_at' from an earlier okf_read (or from the 'etag'/'updated_at'
@@ -602,6 +610,8 @@ def okf_delete(
 ) -> CallToolResult:
     """
     Archive (default, safe) or permanently delete a document in an 'rw' bundle.
+    A permanent delete (mode='delete') snapshots the removed content under '_archive/revisions/'
+    first and returns it as 'snapshot' (null for archive mode, whose archive copy is the backup).
     When archiving, the file is moved under '_archive/' with status='archived';
     'archived_at' and 'updated_at' are both set to the archive timestamp (and 'archived_reason' when given).
     Incoming relative links from live documents are always reported in 'incoming_links'.
@@ -644,6 +654,7 @@ def okf_restore(
     to_path: Optional[str] = None,
     overwrite: bool = False,
     rewrite_incoming: bool = True,
+    revision: Optional[str] = None,
     expected_etag: Optional[str] = None,
     expected_updated_at: Optional[str] = None,
 ) -> CallToolResult:
@@ -659,22 +670,68 @@ def okf_restore(
     'rewritten_back' / 'incoming_files_updated' (set rewrite_incoming=False to only report them).
     Auto-managed index.md files are refreshed and a 'RESTORE' entry is appended to log.md.
 
+    Revision restore: pass 'revision' (a revision id from okf_history, a revision_path, or
+    'latest') with 'path' set to the live document path. The snapshot bytes are written back as
+    the live document (archive markers stripped, 'created_at' kept, 'updated_at' bumped), the
+    current content is snapshotted first ('snapshot' in the response, reason 'restore-overwrite'),
+    auto-index files are refreshed and a 'RESTORE' entry with [size=... sha256=...] is logged.
+    An existing document is only replaced with an explicit guard: expected_etag /
+    expected_updated_at must match the live document (else 'stale_version') or overwrite=True must
+    be passed; without either the call fails with 'conflict' and writes nothing.
+
     Optimistic concurrency: pass 'expected_etag' and/or 'expected_updated_at' of the archived copy
     (from okf_read) to refuse the restore with error code 'stale_version' if it changed since it was
     read (nothing is written on a mismatch).
     """
     try:
         agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
-        result = store.restore(
-            agent.name,
-            path=path,
-            to_path=to_path,
-            overwrite=overwrite,
-            rewrite_incoming=rewrite_incoming,
-            expected_etag=expected_etag,
-            expected_updated_at=expected_updated_at,
-        )
+        if revision is not None:
+            result = store.restore_revision(
+                agent.name,
+                rel_path=path,
+                revision=revision,
+                overwrite=overwrite,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
+        else:
+            result = store.restore(
+                agent.name,
+                path=path,
+                to_path=to_path,
+                overwrite=overwrite,
+                rewrite_incoming=rewrite_incoming,
+                expected_etag=expected_etag,
+                expected_updated_at=expected_updated_at,
+            )
         return _ok_result(result)
+    except OKFError as exc:
+        return _error_result(exc)
+
+
+@mcp.tool()
+def okf_history(
+    path: str,
+    bundle: Optional[str] = None,
+    limit: int = 20,
+) -> CallToolResult:
+    """
+    List revision snapshots of a live document, newest first (read-only; 'ro' access is enough).
+
+    Destructive writes keep the previous document content under '_archive/revisions/<path>/' as
+    '<ts>_<sha8>.snapshot' plus a '.json' sidecar: okf_update (mode='replace' and 'append'),
+    okf_delete(mode='delete') and an okf_restore(revision=...) overwrite. Snapshots are not
+    documents: they stay out of document counts, default search and okf_audit.
+
+    Returns {bundle, path, count, total, limit, revisions}; each revision is {revision,
+    revision_path, ts, size, sha256, etag, agent, reason, path} where 'reason' is one of
+    'update-replace' / 'update-append' / 'delete-permanent' / 'restore-overwrite'. A document that
+    was never destructively updated returns an empty list. Pass a revision id (or 'latest') to
+    okf_restore(path=..., revision=...) to write it back as the live document.
+    """
+    try:
+        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        return _ok_result(store.history(path, limit=limit))
     except OKFError as exc:
         return _error_result(exc)
 

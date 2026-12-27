@@ -133,6 +133,52 @@ agents: {}
         with self.assertRaises(ConfigError):
             load_config(bad_entry)
 
+    def test_revisions_keep_config(self) -> None:
+        cfg_path = self._write_cfg(
+            """
+bundles:
+  b1:
+    path: "./b1"
+agents: {}
+"""
+        )
+        self.assertEqual(load_config(cfg_path).revisions_keep, 5)
+        cfg_path = self._write_cfg(
+            """
+server:
+  revisions_keep: 2
+bundles:
+  b1:
+    path: "./b1"
+agents: {}
+"""
+        )
+        self.assertEqual(load_config(cfg_path).revisions_keep, 2)
+        cfg_path = self._write_cfg(
+            """
+server:
+  revisions_keep: 0
+bundles:
+  b1:
+    path: "./b1"
+agents: {}
+"""
+        )
+        self.assertEqual(load_config(cfg_path).revisions_keep, 0)
+        for bad in ("-1", "many"):
+            cfg_path = self._write_cfg(
+                f"""
+server:
+  revisions_keep: {bad}
+bundles:
+  b1:
+    path: "./b1"
+agents: {{}}
+"""
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
     def test_rejects_overlapping_bundles(self) -> None:
         cfg_path = self._write_cfg(
             """
@@ -414,10 +460,11 @@ class TestOKFStore(unittest.TestCase):
 
         page = self.store.read_log_page(limit=20)
         items = page["items"]
-        self.assertEqual([i["seq"] for i in items], [6, 5, 4, 3, 2, 1])
+        # write, write, update(append) + its SNAPSHOT, move, archive, restore
+        self.assertEqual([i["seq"] for i in items], [7, 6, 5, 4, 3, 2, 1])
         self.assertEqual(page["entries"], [i["raw"] for i in items])
-        self.assertEqual(page["total"], 6)
-        self.assertEqual(page["count"], 6)
+        self.assertEqual(page["total"], 7)
+        self.assertEqual(page["count"], 7)
         self.assertFalse(page["has_more"])
         self.assertIsNone(page["next_offset"])
         self.assertFalse(page["log_truncated"])
@@ -434,6 +481,12 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(by_action["WRITE"]["path"], "notes/alpha.md")
         self.assertEqual(by_action["WRITE"]["agent"], "agent-a")
         self.assertEqual(by_action["UPDATE"]["path"], "notes/alpha.md")
+        snapshot_item = by_action["SNAPSHOT"]
+        self.assertEqual(snapshot_item["path"], "notes/alpha.md")
+        self.assertEqual(snapshot_item["reason"], "update-append")
+        self.assertTrue(snapshot_item["to_path"].startswith("_archive/revisions/notes/alpha.md/"))
+        self.assertIn("[size=", snapshot_item["raw"])
+        self.assertRegex(snapshot_item["raw"], r"\[size=\d+ sha256=[0-9a-f]{64}\] \[seq=3\]$")
         self.assertEqual(by_action["MOVE"]["from_path"], "notes/beta.md")
         self.assertEqual(by_action["MOVE"]["to_path"], "archive-zone/beta-renamed.md")
         self.assertEqual(by_action["MOVE"]["path"], "archive-zone/beta-renamed.md")
@@ -448,7 +501,7 @@ class TestOKFStore(unittest.TestCase):
 
         # RESTORE is a first-class action value and path_prefix matches both sides.
         restores = self.store.read_log_page(limit=20, action="RESTORE")
-        self.assertEqual([i["seq"] for i in restores["items"]], [6])
+        self.assertEqual([i["seq"] for i in restores["items"]], [7])
         by_archive_path = self.store.read_log_page(limit=20, path_prefix="_archive/notes/alpha.md")
         self.assertEqual([i["action"] for i in by_archive_path["items"]], ["RESTORE", "ARCHIVE"])
 
@@ -475,15 +528,15 @@ class TestOKFStore(unittest.TestCase):
 
         # Cursor: since_seq returns only entries after the cursor (no drops/dups).
         after_one = self.store.read_log_page(limit=20, since_seq=1)
-        self.assertEqual([i["seq"] for i in after_one["items"]], [4, 3, 2])
+        self.assertEqual([i["seq"] for i in after_one["items"]], [5, 4, 3, 2])
         after_three = self.store.read_log_page(limit=20, since_seq=3)
-        self.assertEqual([i["seq"] for i in after_three["items"]], [4])
+        self.assertEqual([i["seq"] for i in after_three["items"]], [5, 4])
 
         # Time range filters are inclusive; date-only until covers the whole day.
         since_page = self.store.read_log_page(limit=20, since="2026-12-26T10:30:00Z")
-        self.assertEqual([i["seq"] for i in since_page["items"]], [4, 3])
+        self.assertEqual([i["seq"] for i in since_page["items"]], [5, 4, 3])
         until_day = self.store.read_log_page(limit=20, until="2026-12-26")
-        self.assertEqual(until_day["total"], 4)
+        self.assertEqual(until_day["total"], 5)
         early = self.store.read_log_page(limit=20, until="2026-12-25")
         self.assertEqual(early["items"], [])
         self.assertEqual(early["entries"], [])
@@ -491,18 +544,22 @@ class TestOKFStore(unittest.TestCase):
 
         # path_prefix matches both sides of a move and directory prefixes.
         moved_old = self.store.read_log_page(limit=20, path_prefix="proj/same-second-two.md")
-        self.assertEqual([i["seq"] for i in moved_old["items"]], [4, 2])
+        self.assertEqual([i["seq"] for i in moved_old["items"]], [5, 2])
         moved_new = self.store.read_log_page(limit=20, path_prefix="other/")
-        self.assertEqual([i["seq"] for i in moved_new["items"]], [4])
+        self.assertEqual([i["seq"] for i in moved_new["items"]], [5])
         directory = self.store.read_log_page(limit=20, path_prefix="proj")
-        self.assertEqual([i["seq"] for i in directory["items"]], [4, 3, 2, 1])
+        self.assertEqual([i["seq"] for i in directory["items"]], [5, 4, 3, 2, 1])
 
         # action filter is case-insensitive.
         updates = self.store.read_log_page(limit=20, action="update")
         self.assertEqual([i["action"] for i in updates["items"]], ["UPDATE"])
+        self.assertEqual([i["seq"] for i in updates["items"]], [4])
         self.assertEqual(updates["items"][0]["path"], "proj/same-second-one.md")
+        snapshots = self.store.read_log_page(limit=20, action="snapshot")
+        self.assertEqual([i["seq"] for i in snapshots["items"]], [3])
+        self.assertEqual(snapshots["items"][0]["reason"], "update-replace")
         moves = self.store.read_log_page(limit=20, action="MOVE")
-        self.assertEqual([i["seq"] for i in moves["items"]], [4])
+        self.assertEqual([i["seq"] for i in moves["items"]], [5])
         restores = self.store.read_log_page(limit=20, action="RESTORE")
         self.assertEqual(restores["items"], [])
 
@@ -2587,7 +2644,11 @@ class TestOKFStore(unittest.TestCase):
             hard_real = self.store.delete("agent-a", rel_path="notes/target.md", mode="delete")
             self._assert_parity(hard_preview, hard_real)
         self.assertFalse((self.root / "notes" / "target.md").exists())
-        self.assertFalse((self.root / "_archive").exists())
+        # Permanent delete leaves no archived copy, but it does keep a revision snapshot.
+        self.assertFalse((self.root / "_archive" / "notes" / "target.md").exists())
+        self.assertTrue(
+            (self.root / "_archive" / "revisions" / "notes" / "target.md").is_dir()
+        )
 
     def test_dry_run_delete_predicts_pruned_dirs_and_errors(self) -> None:
         self.store.write("agent-a", title="Keep", content="Keep.\n")
@@ -3460,6 +3521,419 @@ class TestBundleStats(unittest.TestCase):
         self.assertEqual(after_revert["last_updated"], self._newest_log_ts(self.store))
 
 
+class TestRevisionSnapshots(unittest.TestCase):
+    """Issue #49: snapshots before destructive writes + okf_history/restore(revision)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.bundle_cfg = BundleConfig(
+            name="revs", path=self.base / "b", description="Revision bundle"
+        )
+        reset_bundle_stats_cache()
+        self.store = OKFStore(self.bundle_cfg)
+
+    def tearDown(self) -> None:
+        reset_bundle_stats_cache()
+        self._tmp.cleanup()
+
+    def _doc_bytes(self, rel_path: str) -> bytes:
+        return (self.store.root / rel_path).read_bytes()
+
+    def _snap_files(self) -> List[Path]:
+        rev_root = self.store.root / "_archive" / "revisions"
+        if not rev_root.is_dir():
+            return []
+        return sorted(p for p in rev_root.rglob("*") if p.is_file())
+
+    def test_replace_creates_snapshot_and_history_lists_it(self) -> None:
+        written = self.store.write(
+            "agent-a", title="Doc", content="Original body.\n", scope="notes"
+        )
+        self.assertEqual(written["path"], "notes/doc.md")
+        self.assertEqual(self.store.history("notes/doc.md")["revisions"], [])
+        old_bytes = self._doc_bytes("notes/doc.md")
+        old_etag = self.store.read("notes/doc.md")["etag"]
+
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:00Z"):
+            upd = self.store.update(
+                "agent-a", rel_path="notes/doc.md", content="Replaced body.\n"
+            )
+        self.assertTrue(upd["changed"])
+        snap = upd["snapshot"]
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["reason"], "update-replace")
+        self.assertEqual(snap["agent"], "agent-a")
+        self.assertEqual(snap["ts"], "2026-12-28T10:00:00Z")
+        self.assertTrue(snap["revision"].startswith("20261228T100000Z_"))
+        self.assertEqual(
+            snap["revision_path"],
+            f"_archive/revisions/notes/doc.md/{snap['revision']}.snapshot",
+        )
+        self.assertEqual(snap["size"], len(old_bytes))
+        self.assertEqual(snap["sha256"], hashlib.sha256(old_bytes).hexdigest())
+        self.assertEqual(snap["etag"], old_etag)
+
+        # Snapshot holds the exact previous document bytes; sidecar carries metadata.
+        snap_abs = self.store.root / snap["revision_path"]
+        self.assertEqual(snap_abs.read_bytes(), old_bytes)
+        sidecar_path = snap_abs.with_suffix(".json")
+        self.assertTrue(sidecar_path.is_file())
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(sidecar.keys()),
+            {"path", "ts", "size", "sha256", "agent", "etag", "reason"},
+        )
+        self.assertEqual(sidecar["path"], "notes/doc.md")
+        self.assertEqual(sidecar["reason"], "update-replace")
+        self.assertEqual(sidecar["sha256"], snap["sha256"])
+
+        hist = self.store.history("notes/doc.md")
+        self.assertEqual(hist["count"], 1)
+        self.assertEqual(hist["total"], 1)
+        item = hist["revisions"][0]
+        for key in ("revision", "revision_path", "ts", "size", "sha256", "etag", "agent", "reason"):
+            self.assertEqual(item[key], snap[key])
+
+        page = self.store.read_log_page(limit=20, action="SNAPSHOT")
+        self.assertEqual(page["count"], 1)
+        entry = page["items"][0]
+        self.assertEqual(entry["path"], "notes/doc.md")
+        self.assertEqual(entry["to_path"], snap["revision_path"])
+        self.assertEqual(entry["reason"], "update-replace")
+        self.assertIn(f"[size={snap['size']} sha256={snap['sha256']}]", entry["raw"])
+
+    def test_append_delete_and_overwrite_snapshot_rules(self) -> None:
+        self.store.write("agent-a", title="Doc", content="One.\n", scope="notes")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:01Z"):
+            appended = self.store.update(
+                "agent-a", rel_path="notes/doc.md", content="Two.\n", mode="append"
+            )
+        self.assertEqual(appended["snapshot"]["reason"], "update-append")
+        self.assertEqual(self.store.history("notes/doc.md")["total"], 1)
+
+        # Permanent delete snapshots the removed content.
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:02Z"):
+            deleted = self.store.delete("agent-a", rel_path="notes/doc.md", mode="delete")
+        self.assertEqual(deleted["snapshot"]["reason"], "delete-permanent")
+        self.assertFalse((self.store.root / "notes/doc.md").exists())
+        hist = self.store.history("notes/doc.md")
+        self.assertEqual(hist["total"], 2)
+        newest = hist["revisions"][0]
+        self.assertEqual(newest["reason"], "delete-permanent")
+        self.assertEqual(newest["revision"], deleted["snapshot"]["revision"])
+
+        # Recreate the document: archiving is itself reversible, so no snapshot;
+        # write(overwrite=True) is not in the snapshot reason set either.
+        self.store.write(
+            "agent-a", title="Doc", content="Recreated body.\n", scope="notes", slug="doc"
+        )
+        archived = self.store.delete("agent-a", rel_path="notes/doc.md", mode="archive")
+        self.assertIsNone(archived["snapshot"])
+        self.assertEqual(self.store.history("notes/doc.md")["total"], 2)
+
+        self.store.write(
+            "agent-a", title="Doc", content="Second body.\n", scope="notes", slug="doc"
+        )
+        before = self.store.history("notes/doc.md")["total"]
+        self.store.write(
+            "agent-a",
+            title="Doc",
+            content="Overwritten body.\n",
+            scope="notes",
+            slug="doc",
+            overwrite=True,
+        )
+        self.assertEqual(self.store.history("notes/doc.md")["total"], before)
+
+    def test_noop_update_writes_nothing_and_reports_changed_false(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Stable body.\n", scope="notes")
+        doc = self.store.read("notes/doc.md")
+        hist_before = self.store.history("notes/doc.md")["total"]
+        log_before = self.store.read_log_page(limit=100)["total"]
+
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:00Z"):
+            same = self.store.update(
+                "agent-a", rel_path="notes/doc.md", content="Stable body.\n"
+            )
+        self.assertFalse(same["changed"])
+        self.assertIsNone(same["snapshot"])
+        self.assertEqual(same["etag"], doc["etag"])
+        self.assertEqual(same["updated_at"], doc["updated_at"])
+        self.assertEqual(self.store.read("notes/doc.md")["etag"], doc["etag"])
+        self.assertEqual(self.store.history("notes/doc.md")["total"], hist_before)
+        self.assertEqual(self.store.read_log_page(limit=100)["total"], log_before)
+        self.assertEqual(self._snap_files(), [])
+
+        preview = self.store.update(
+            "agent-a", rel_path="notes/doc.md", content="Stable body.\n", dry_run=True
+        )
+        self.assertFalse(preview["changed"])
+        self.assertIsNone(preview["snapshot"])
+        self.assertEqual(preview["etag"], doc["etag"])
+
+    def test_restore_revision_round_trip_body_log_index_and_etag(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T09:00:00Z"):
+            self.store.write("agent-a", title="Doc", content="Original body.\n", scope="notes")
+        original = self.store.read("notes/doc.md")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:00Z"):
+            upd = self.store.update(
+                "agent-a",
+                rel_path="notes/doc.md",
+                content="New body.\n",
+                title="New title",
+            )
+        rev_id = upd["snapshot"]["revision"]
+        current_before = self.store.read("notes/doc.md")
+        current_before_sha = hashlib.sha256(self._doc_bytes("notes/doc.md")).hexdigest()
+
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T11:00:00Z"):
+            res = self.store.restore_revision(
+                "agent-b", rel_path="notes/doc.md", revision="latest", overwrite=True
+            )
+        self.assertEqual(res["action"], "restore_revision")
+        self.assertEqual(res["revision"], rev_id)
+        self.assertEqual(res["from_path"], upd["snapshot"]["revision_path"])
+        self.assertTrue(res["overwritten"])
+        self.assertEqual(res["snapshot"]["reason"], "restore-overwrite")
+        self.assertEqual(res["updated_at"], "2026-12-28T11:00:00Z")
+        self.assertTrue(res["index_updated"])
+
+        live = self.store.read("notes/doc.md")
+        # Body and frontmatter match the snapshot, excluding updated_at.
+        self.assertEqual(live["body"], original["body"])
+        fm_live = {k: v for k, v in live["frontmatter"].items() if k != "updated_at"}
+        fm_orig = {k: v for k, v in original["frontmatter"].items() if k != "updated_at"}
+        self.assertEqual(fm_live, fm_orig)
+        self.assertEqual(live["frontmatter"]["created_at"], "2026-12-28T09:00:00Z")
+        self.assertEqual(live["frontmatter"]["updated_at"], "2026-12-28T11:00:00Z")
+        self.assertEqual(res["etag"], live["etag"])
+        live_bytes = self._doc_bytes("notes/doc.md")
+        self.assertEqual(res["size"], len(live_bytes))
+        self.assertEqual(res["sha256"], hashlib.sha256(live_bytes).hexdigest())
+        self.assertNotEqual(live["etag"], current_before["etag"])
+
+        # The overwritten content was snapshotted first.
+        hist = self.store.history("notes/doc.md")
+        self.assertEqual(hist["total"], 2)
+        newest = hist["revisions"][0]
+        self.assertEqual(newest["reason"], "restore-overwrite")
+        self.assertEqual(newest["revision"], res["snapshot"]["revision"])
+        self.assertEqual(newest["sha256"], current_before_sha)
+
+        # RESTORE log entry: structuring + fingerprint.
+        restores = self.store.read_log_page(limit=20, action="RESTORE")
+        self.assertEqual(restores["count"], 1)
+        item = restores["items"][0]
+        self.assertEqual(item["from_path"], upd["snapshot"]["revision_path"])
+        self.assertEqual(item["to_path"], "notes/doc.md")
+        self.assertEqual(item["path"], "notes/doc.md")
+        self.assertEqual(item["reason"], f"revision {rev_id}")
+        self.assertIn(f"[size={res['size']} sha256={res['sha256']}]", item["raw"])
+
+    def test_restore_revision_guards_conflict_stale_and_missing_doc(self) -> None:
+        self.store.write("agent-a", title="Doc", content="Original.\n", scope="notes")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:00Z"):
+            upd = self.store.update("agent-a", rel_path="notes/doc.md", content="Changed.\n")
+        rev_id = upd["snapshot"]["revision"]
+        live = self.store.read("notes/doc.md")
+
+        # Existing destination without overwrite or expected_etag -> conflict.
+        with self.assertRaises(OKFConflictError) as cm:
+            self.store.restore_revision("agent-a", rel_path="notes/doc.md", revision=rev_id)
+        self.assertIn("Destination already exists", str(cm.exception))
+        self.assertEqual(self.store.read("notes/doc.md")["etag"], live["etag"])
+        self.assertEqual(self.store.history("notes/doc.md")["total"], 1)
+
+        # Stale expected_etag -> stale_version, nothing written.
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.restore_revision(
+                "agent-a",
+                rel_path="notes/doc.md",
+                revision=rev_id,
+                expected_etag="sha256:0000000000000000",
+            )
+        self.assertEqual(self.store.read("notes/doc.md")["etag"], live["etag"])
+
+        # Matching expected_etag is enough (overwrite left False).
+        ok = self.store.restore_revision(
+            "agent-a", rel_path="notes/doc.md", revision=rev_id, expected_etag=live["etag"]
+        )
+        self.assertTrue(ok["overwritten"])
+        self.assertIn("Original.", self.store.read("notes/doc.md")["body"])
+
+        # Unknown revision / reserved path / archived path errors.
+        with self.assertRaises(OKFNotFoundError):
+            self.store.restore_revision(
+                "agent-a", rel_path="notes/doc.md", revision="nope", overwrite=True
+            )
+        with self.assertRaises(OKFSecurityError):
+            self.store.restore_revision(
+                "agent-a", rel_path="index.md", revision=rev_id, overwrite=True
+            )
+        with self.assertRaises(OKFError):
+            self.store.restore_revision(
+                "agent-a", rel_path="_archive/notes/doc.md", revision=rev_id, overwrite=True
+            )
+
+        # Permanent delete then restore the original revision: no conflict, no overwrite snapshot.
+        self.store.delete("agent-a", rel_path="notes/doc.md", mode="delete")
+        self.assertFalse((self.store.root / "notes/doc.md").exists())
+        with self.assertRaises(OKFStaleVersionError):
+            self.store.restore_revision(
+                "agent-a",
+                rel_path="notes/doc.md",
+                revision=rev_id,
+                expected_etag=live["etag"],
+            )
+        recreated = self.store.restore_revision(
+            "agent-a", rel_path="notes/doc.md", revision=rev_id
+        )
+        self.assertFalse(recreated["overwritten"])
+        self.assertIsNone(recreated["snapshot"])
+        self.assertIn("Original.", self.store.read("notes/doc.md")["body"])
+
+    def test_retention_prunes_oldest_per_path(self) -> None:
+        store = OKFStore(self.bundle_cfg, revisions_keep=3)
+        store.write("agent-a", title="Doc", content="Init.\n", scope="notes")
+        store.write("agent-a", title="Other", content="Other.\n", scope="notes")
+        for i in range(5):
+            with mock.patch(
+                "okf_store._utc_now_iso", return_value=f"2026-12-28T10:00:0{i}Z"
+            ):
+                store.update("agent-a", rel_path="notes/doc.md", content=f"Body {i}.\n")
+        hist = store.history("notes/doc.md")
+        self.assertEqual(hist["total"], 3)
+        self.assertEqual(hist["count"], 3)
+        self.assertEqual(
+            [item["ts"] for item in hist["revisions"]],
+            ["2026-12-28T10:00:04Z", "2026-12-28T10:00:03Z", "2026-12-28T10:00:02Z"],
+        )
+        rev_dir = store.root / "_archive/revisions/notes/doc.md"
+        self.assertEqual(len(list(rev_dir.glob("*.snapshot"))), 3)
+        self.assertEqual(len(list(rev_dir.glob("*.json"))), 3)
+
+        # Bundle-level count cap prunes oldest across paths.
+        with mock.patch.object(okf_store, "REVISIONS_BUNDLE_MAX_COUNT", 4):
+            with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T11:00:00Z"):
+                store.update("agent-a", rel_path="notes/other.md", content="Other two.\n")
+                store.update("agent-a", rel_path="notes/other.md", content="Other three.\n")
+            all_items = store._all_revisions()
+            self.assertEqual(len(all_items), 4)
+            self.assertTrue(all(item["revision_path"].endswith(".snapshot") for item in all_items))
+            self.assertEqual(store.history("notes/other.md")["total"], 2)
+            self.assertEqual(store.history("notes/doc.md")["total"], 2)
+
+        # Bundle-level byte cap keeps the newest snapshot and prunes older ones.
+        big_store_root = self.base / "b_bytes"
+        big_store = OKFStore(
+            BundleConfig(name="bytes", path=big_store_root, description="Bytes"), revisions_keep=10
+        )
+        big_store.write("agent-a", title="Big", content="x" * 400 + "\n", scope="b")
+        with mock.patch.object(okf_store, "REVISIONS_BUNDLE_MAX_BYTES", 600):
+            with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T12:00:00Z"):
+                big_store.update("agent-a", rel_path="b/big.md", content="y" * 400 + "\n")
+            with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T12:00:01Z"):
+                upd2 = big_store.update(
+                    "agent-a", rel_path="b/big.md", content="z" * 400 + "\n"
+                )
+            items = big_store._all_revisions()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["revision"], upd2["snapshot"]["revision"])
+
+    def test_revisions_keep_zero_disables_snapshots(self) -> None:
+        store = OKFStore(self.bundle_cfg, revisions_keep=0)
+        store.write("agent-a", title="Doc", content="One.\n", scope="notes")
+        upd = store.update("agent-a", rel_path="notes/doc.md", content="Two.\n")
+        self.assertIsNone(upd["snapshot"])
+        self.assertTrue(upd["changed"])
+        self.assertEqual(store.history("notes/doc.md")["revisions"], [])
+        self.assertFalse((store.root / "_archive" / "revisions").exists())
+        self.store = store
+
+    def test_snapshots_invisible_to_search_audit_stats_and_browse(self) -> None:
+        self.store.write(
+            "agent-a",
+            title="Doc",
+            content="UNIQUESNAPSHOTMARKER original body.\n",
+            scope="notes",
+        )
+        self.store.write("agent-a", title="Linker", content="See [Doc](doc.md).\n", scope="notes")
+        self.store.update(
+            "agent-a", rel_path="notes/doc.md", content="Fresh live body.\n"
+        )
+        self.assertEqual(self.store.search("UNIQUESNAPSHOTMARKER"), [])
+        stats = self.store.bundle_stats()
+        self.assertEqual(stats["document_count"], 2)
+        self.assertEqual(stats["archived_count"], 0)
+        report = self.store.audit()
+        self.assertEqual(report["document_count"], 2)
+        self.assertEqual(report["broken_links"], [])
+        self.assertEqual(report["stale_links_to_archive"], [])
+        serialized = json.dumps(report)
+        self.assertNotIn("_archive/revisions", serialized)
+        browse = self.store.browse()
+        for doc in browse["documents"]:
+            self.assertNotIn("_archive/revisions", doc["path"])
+        self.assertNotIn("UNIQUESNAPSHOTMARKER", json.dumps(browse))
+        self.assertTrue(self._snap_files())
+
+        # Permanent delete: snapshot exists, archived_count still excludes it.
+        self.store.delete("agent-a", rel_path="notes/doc.md", mode="delete")
+        stats2 = self.store.bundle_stats()
+        self.assertEqual(stats2["document_count"], 1)
+        self.assertEqual(stats2["archived_count"], 0)
+
+    def test_history_and_restore_reject_archive_paths_and_tolerate_bad_sidecar(self) -> None:
+        self.store.write("agent-a", title="Doc", content="One.\n", scope="notes")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:00Z"):
+            upd = self.store.update("agent-a", rel_path="notes/doc.md", content="Two.\n")
+        snap = upd["snapshot"]
+        with self.assertRaises(OKFError):
+            self.store.history("_archive/notes/doc.md")
+        with self.assertRaises(OKFError):
+            self.store.restore("agent-a", path="_archive/revisions/notes/doc.md")
+
+        # A missing or corrupt sidecar never hides an existing snapshot.
+        sidecar = (self.store.root / snap["revision_path"]).with_suffix(".json")
+        sidecar.write_text("{not json", encoding="utf-8")
+        hist = self.store.history("notes/doc.md")
+        self.assertEqual(hist["count"], 1)
+        item = hist["revisions"][0]
+        self.assertEqual(item["revision"], snap["revision"])
+        self.assertEqual(item["sha256"], snap["sha256"])
+        self.assertEqual(item["size"], snap["size"])
+        self.assertEqual(item["ts"], "2026-12-28T10:00:00Z")
+        self.assertIsNone(item["reason"])
+        sidecar.unlink()
+        self.assertEqual(self.store.history("notes/doc.md")["count"], 1)
+
+        # limit is clamped 1..100 and pages newest first.
+        limited = self.store.history("notes/doc.md", limit=0)
+        self.assertEqual(limited["limit"], 1)
+        with self.assertRaises(OKFError):
+            self.store.history("notes/doc.md", limit="many")  # type: ignore[arg-type]
+
+    def test_dry_run_update_predicts_snapshot_without_writing_it(self) -> None:
+        self.store.write("agent-a", title="Doc", content="One.\n", scope="notes")
+        before_files = self._snap_files()
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-28T10:00:00Z"):
+            preview = self.store.update(
+                "agent-a", rel_path="notes/doc.md", content="Two.\n", dry_run=True
+            )
+            self.assertEqual(self._snap_files(), before_files)
+            self.assertTrue(preview["dry_run"])
+            self.assertTrue(preview["changed"])
+            self.assertIsNotNone(preview["snapshot"])
+            real = self.store.update("agent-a", rel_path="notes/doc.md", content="Two.\n")
+        self.assertEqual(
+            {k: v for k, v in preview.items() if k != "dry_run"},
+            {k: v for k, v in real.items() if k != "dry_run"},
+        )
+        self.assertEqual(real["snapshot"], preview["snapshot"])
+        self.assertTrue((self.store.root / real["snapshot"]["revision_path"]).is_file())
+
+
 class TestServerACLIntegration(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -3789,6 +4263,110 @@ agents:
                     server.okf_read(bundle="proj", path="notes/restore-me.md")
                 )
                 self.assertIn("Valuable body.", live_doc["body"])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+    def test_revision_history_and_restore_over_mcp(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                # Read-only bundle: okf_history is a read tool and returns [] for an untouched doc.
+                hist_ro = server.okf_history(bundle="standards", path="coding.md")
+                self.assertFalse(hist_ro.is_error)
+                self.assertEqual(self._tool_payload(hist_ro)["revisions"], [])
+                # Restoring a revision needs rw access.
+                denied = server.okf_restore(
+                    bundle="standards", path="coding.md", revision="latest"
+                )
+                self.assertTrue(denied.is_error)
+                self.assertEqual(self._tool_payload(denied)["error"]["code"], "access_denied")
+
+                server.okf_write(
+                    bundle="proj", title="Rev Doc", content="Original body.", scope="rev"
+                )
+                updated = self._tool_payload(
+                    server.okf_update(
+                        bundle="proj", path="rev/rev-doc.md", content="New body."
+                    )
+                )
+                self.assertTrue(updated["changed"])
+                snap = updated["snapshot"]
+                self.assertEqual(snap["reason"], "update-replace")
+
+                hist = self._tool_payload(
+                    server.okf_history(bundle="proj", path="rev/rev-doc.md")
+                )
+                self.assertEqual(hist["count"], 1)
+                item = hist["revisions"][0]
+                self.assertEqual(item["revision"], snap["revision"])
+                self.assertEqual(item["sha256"], snap["sha256"])
+                self.assertEqual(item["size"], snap["size"])
+
+                # Existing document without overwrite/expected_etag -> conflict.
+                conflict = server.okf_restore(
+                    bundle="proj", path="rev/rev-doc.md", revision="latest"
+                )
+                self.assertTrue(conflict.is_error)
+                self.assertEqual(self._tool_payload(conflict)["error"]["code"], "conflict")
+
+                # Stale expectation -> stale_version.
+                stale = server.okf_restore(
+                    bundle="proj",
+                    path="rev/rev-doc.md",
+                    revision="latest",
+                    expected_etag="sha256:0000000000000000",
+                )
+                self.assertTrue(stale.is_error)
+                self.assertEqual(self._tool_payload(stale)["error"]["code"], "stale_version")
+
+                # Matching expected_etag restores the old body via the RESTORE revision path.
+                live = self._tool_payload(
+                    server.okf_read(bundle="proj", path="rev/rev-doc.md")
+                )
+                restored = server.okf_restore(
+                    bundle="proj",
+                    path="rev/rev-doc.md",
+                    revision="latest",
+                    expected_etag=live["etag"],
+                )
+                self.assertFalse(restored.is_error)
+                payload = self._tool_payload(restored)
+                self.assertEqual(payload["action"], "restore_revision")
+                self.assertEqual(payload["revision"], snap["revision"])
+                self.assertEqual(payload["snapshot"]["reason"], "restore-overwrite")
+                live_after = self._tool_payload(
+                    server.okf_read(bundle="proj", path="rev/rev-doc.md")
+                )
+                self.assertIn("Original body.", live_after["body"])
+
+                # Unknown revision -> not_found; untouched path -> empty list.
+                unknown = server.okf_restore(
+                    bundle="proj",
+                    path="rev/rev-doc.md",
+                    revision="does-not-exist",
+                    overwrite=True,
+                )
+                self.assertTrue(unknown.is_error)
+                self.assertEqual(self._tool_payload(unknown)["error"]["code"], "not_found")
+                empty = self._tool_payload(
+                    server.okf_history(bundle="proj", path="rev/never-touched.md")
+                )
+                self.assertEqual(empty["revisions"], [])
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
@@ -4329,7 +4907,7 @@ agents:
                 self.assertEqual(list_resp.status_code, 200, list_resp.text)
                 tools = self._parse_mcp_response(list_resp)["result"]["tools"]
                 names = {tool["name"] for tool in tools}
-                self.assertEqual(len(names), 15)
+                self.assertEqual(len(names), 16)
                 self.assertEqual(
                     names,
                     {
@@ -4343,6 +4921,7 @@ agents:
                         "okf_move",
                         "okf_delete",
                         "okf_restore",
+                        "okf_history",
                         "okf_log",
                         "okf_audit",
                         "okf_reindex",
@@ -4357,6 +4936,12 @@ agents:
                     props = tools_by_name[tool_name]["inputSchema"]["properties"]
                     self.assertIn("expected_etag", props)
                     self.assertIn("expected_updated_at", props)
+                # Revision snapshots (#49): okf_restore takes 'revision', okf_history lists snapshots.
+                self.assertIn("revision", tools_by_name["okf_restore"]["inputSchema"]["properties"])
+                history_props = tools_by_name["okf_history"]["inputSchema"]["properties"]
+                self.assertIn("path", history_props)
+                self.assertIn("limit", history_props)
+                self.assertIn("path", tools_by_name["okf_history"]["inputSchema"].get("required", []))
                 # dry_run preview flag (#37) is exposed on the four mutating tools, defaulting to false.
                 for tool_name in ("okf_write", "okf_update", "okf_move", "okf_delete"):
                     props = tools_by_name[tool_name]["inputSchema"]["properties"]
