@@ -248,8 +248,16 @@ async def battery() -> None:
         s = next(t for t in tools.tools if t.name == "okf_search")
         check(
             "offset" in s.input_schema.get("properties", {})
-            and "fuzzy" in s.input_schema.get("properties", {}),
-            "okf_search schema has offset+fuzzy",
+            and "fuzzy" in s.input_schema.get("properties", {})
+            and {
+                "status",
+                "current",
+                "updated_since",
+                "updated_before",
+            }.issubset(s.input_schema.get("properties", {}))
+            and s.input_schema["properties"]["current"].get("default") is False,
+            "okf_search schema has offset+fuzzy+status/current/date filters",
+            str(sorted(s.input_schema.get("properties", {}))),
         )
         rm_tool = next((t for t in tools.tools if t.name == "okf_read_many"), None)
         check(
@@ -1278,6 +1286,131 @@ async def battery() -> None:
             any(r["bundle"] == "bravo" for r in sm["results"]),
             "multi-bundle search includes ro bundle",
         )
+
+        # ---------------- search status/current + recency filters (#50)
+        for flt_slug, flt_status in (
+            ("flt-draft", "draft"),
+            ("flt-stable", "stable"),
+            ("flt-plain", None),
+        ):
+            flt_kwargs = {
+                "title": f"Filter {flt_slug}",
+                "content": f"flt50 doc {flt_slug}.\n",
+                "bundle": "alpha",
+                "scope": "filters50",
+                "slug": flt_slug,
+            }
+            if flt_status is not None:
+                flt_kwargs["status"] = flt_status
+            await T.ok("okf_write", **flt_kwargs)
+        # Out-of-band docs: one without timestamps (mtime fallback) and one with an
+        # unknown status value (never stable, never current, raw value visible).
+        fdir = aroot / "filters50"
+        fdir.mkdir(parents=True, exist_ok=True)
+        fleg = fdir / "flt-legacy.md"
+        fleg.write_text(
+            "---\ntype: note\ntitle: Filter legacy\ntags: [flt50]\n---\n\nflt50 legacy body.\n",
+            encoding="utf-8",
+        )
+        os.utime(fleg, (1795132800, 1795132800))  # 2026-11-20T00:00:00Z
+        funk = fdir / "flt-unknown.md"
+        funk.write_text(
+            "---\ntype: note\ntitle: Filter unknown\ntags: [flt50]\nstatus: Reference\n"
+            "updated_at: '2026-11-15T00:00:00Z'\n---\n\nflt50 unknown status body.\n",
+            encoding="utf-8",
+        )
+        flt_stable = await T.ok("okf_search", query="flt50", bundle="alpha", status="stable")
+        flt_by_path = {r["path"]: r for r in flt_stable["results"]}
+        check(
+            set(flt_by_path)
+            == {"filters50/flt-stable.md", "filters50/flt-plain.md", "filters50/flt-legacy.md"},
+            "search status=stable matches explicit+absent, not unknown",
+            str(sorted(flt_by_path)),
+        )
+        check(
+            flt_by_path["filters50/flt-stable.md"].get("status") == "stable"
+            and flt_by_path["filters50/flt-plain.md"].get("status") is None
+            and "superseded_by" in flt_by_path["filters50/flt-stable.md"],
+            "search hits carry raw status (null when absent) + superseded_by",
+            str({p: h.get("status") for p, h in flt_by_path.items()}),
+        )
+        flt_draft = await T.ok("okf_search", query="flt50", bundle="alpha", status="draft")
+        check(
+            {r["path"] for r in flt_draft["results"]} == {"filters50/flt-draft.md"},
+            "search status=draft",
+            str(flt_draft["results"])[:200],
+        )
+        flt_cur = await T.ok("okf_search", query="flt50", bundle="alpha", current=True)
+        check(
+            {r["path"] for r in flt_cur["results"]} == set(flt_by_path),
+            "search current=true excludes draft/unknown status",
+            str(sorted(r["path"] for r in flt_cur["results"])),
+        )
+        flt_union = await T.ok("okf_search", query="flt50", bundle="alpha", status="draft,stable")
+        check(flt_union["total"] == 4, "search status union draft,stable", str(flt_union.get("total")))
+        flt_page = await T.ok(
+            "okf_search", query="flt50", bundle="alpha", status="draft,stable", limit=2
+        )
+        check(
+            flt_page["total"] == 4
+            and flt_page["count"] == 2
+            and flt_page["has_more"] is True
+            and flt_page["next_offset"] == 2,
+            "search filtered paging total/has_more",
+            str({k: flt_page.get(k) for k in ("total", "count", "has_more", "next_offset")}),
+        )
+        flt_bad = await T.err("okf_search", query="flt50", bundle="alpha", status="bogus")
+        check(
+            flt_bad.get("code") == "validation",
+            "search status=bogus is a validation error",
+            str(flt_bad),
+        )
+        flt_bad_date = await T.err("okf_search", query="flt50", bundle="alpha", updated_since="eilen")
+        check(
+            flt_bad_date.get("code") == "validation",
+            "search malformed updated_since is a validation error",
+            str(flt_bad_date),
+        )
+        # Date-only bounds are 00:00:00Z and inclusive; legacy doc uses mtime fallback.
+        flt_before = await T.ok(
+            "okf_search", query="flt50", bundle="alpha", updated_before="2026-12-01"
+        )
+        flt_before_paths = {r["path"] for r in flt_before["results"]}
+        flt_legacy_hit = next(
+            (r for r in flt_before["results"] if r["path"] == "filters50/flt-legacy.md"), {}
+        )
+        check(
+            flt_before_paths == {"filters50/flt-legacy.md", "filters50/flt-unknown.md"}
+            and flt_legacy_hit.get("updated_at_source") == "mtime"
+            and flt_legacy_hit.get("updated_at") == "2026-11-20T00:00:00Z",
+            "search updated_before filters on effective updated_at (mtime fallback)",
+            str(sorted(flt_before_paths)) + str(flt_legacy_hit.get("updated_at_source")),
+        )
+        flt_since = await T.ok(
+            "okf_search", query="flt50", bundle="alpha", updated_since="2026-12-01"
+        )
+        check(
+            {r["path"] for r in flt_since["results"]}
+            == {"filters50/flt-draft.md", "filters50/flt-stable.md", "filters50/flt-plain.md"},
+            "search updated_since keeps recent docs only",
+            str(sorted(r["path"] for r in flt_since["results"])),
+        )
+        flt_window = await T.ok(
+            "okf_search",
+            query="flt50",
+            bundle="alpha",
+            updated_since="2026-11-15",
+            updated_before="2026-11-20",
+        )
+        check(
+            {r["path"] for r in flt_window["results"]}
+            == {"filters50/flt-unknown.md", "filters50/flt-legacy.md"},
+            "search updated_since+updated_before window inclusive",
+            str(sorted(r["path"] for r in flt_window["results"])),
+        )
+        # Remove the out-of-band docs again so later audits/counts stay tidy.
+        fleg.unlink()
+        funk.unlink()
 
         # ---------------- manual index bundle
         man = root / "manual"

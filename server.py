@@ -346,6 +346,10 @@ def okf_search(
     limit: int = 15,
     offset: int = 0,
     fuzzy: bool = True,
+    status: Optional[str] = None,
+    current: bool = False,
+    updated_since: Optional[str] = None,
+    updated_before: Optional[str] = None,
 ) -> CallToolResult:
     """
     Search OKF documents across title, tags, description, path, and body.
@@ -358,9 +362,23 @@ def okf_search(
     clearly lower weights and always rank below exact matches (see 'match').
     Pass fuzzy=False for exact-substring-only matching.
 
+    Lifecycle/recency filters (all opt-in; without them results are unchanged):
+    'status' matches the EFFECTIVE status (absent status = 'stable' per OKF
+    §5.4; comma-separated list allowed, e.g. 'draft,stable'; values draft /
+    stable / deprecated / archived; unknown stored values are not stable and
+    never match; archived documents only match status='archived' with
+    include_archived=True). 'current=True' keeps only current knowledge
+    (effective stable; excludes draft, deprecated, unknown values and
+    archived). 'updated_since' / 'updated_before' are inclusive ISO-8601 date
+    or datetime bounds (UTC; a date-only value means 00:00:00Z of that day)
+    compared against each document's effective updated_at (frontmatter first,
+    mtime fallback, see 'updated_at_source').
+
     Results include 'score', 'match' ('exact'|'fuzzy'), 'count', 'total',
-    'offset', 'limit', 'has_more' and 'next_offset'. 'limit' is clamped to
-    1..50; page through more hits with offset=next_offset while has_more=True.
+    'offset', 'limit', 'has_more' and 'next_offset'. Each hit carries 'status'
+    (raw stored value, null when absent) and 'superseded_by' (raw, null when
+    absent). 'limit' is clamped to 1..50; page through more hits with
+    offset=next_offset while has_more=True.
     """
     try:
         agent, cfg = _get_ctx()
@@ -375,6 +393,10 @@ def okf_search(
                 tags=tags,
                 include_archived=include_archived,
                 fuzzy=fuzzy,
+                status=status,
+                current=current,
+                updated_since=updated_since,
+                updated_before=updated_before,
             )
         else:
             all_hits = []
@@ -388,6 +410,10 @@ def okf_search(
                         tags=tags,
                         include_archived=include_archived,
                         fuzzy=fuzzy,
+                        status=status,
+                        current=current,
+                        updated_since=updated_since,
+                        updated_before=updated_before,
                     )
                 )
             all_hits.sort(

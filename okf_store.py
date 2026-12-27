@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote, unquote
 
 import yaml
@@ -53,6 +53,9 @@ ARCHIVED_FROM_STATUS_KEY = "archived_from_status"
 # OKF v0.3 §5.4 lifecycle values accepted from tool input (never "archived").
 LIFECYCLE_STATUS_VALUES = ("draft", "stable", "deprecated")
 DEFAULT_STATUS = "stable"
+# Values accepted by okf_search(status=...): the lifecycle values plus
+# "archived" (which only matches archived documents, never with current=true) (#50).
+SEARCH_STATUS_FILTER_VALUES = ("draft", "stable", "deprecated", "archived")
 SERVER_OWNED_FRONTMATTER_KEYS = frozenset(ARCHIVE_MARKER_FIELDS) | frozenset(
     {
         "generated",
@@ -526,6 +529,68 @@ def _parse_log_bound(value: Any, *, end_of_day: bool, name: str) -> datetime:
 def _log_ts_sort_key(ts: Optional[str]) -> datetime:
     parsed = _parse_iso_dt(ts)
     return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _raw_status_value(frontmatter: Dict[str, Any]) -> Optional[str]:
+    """Raw stored ``status`` value as-is (``None`` when absent or blank) (#50).
+
+    Never normalized: an unknown value such as ``"Reference"`` is returned
+    verbatim so clients can display it (OKF v0.3 §11.2).
+    """
+    raw = frontmatter.get("status")
+    if raw is None:
+        return None
+    text = raw.strip() if isinstance(raw, str) else str(raw).strip()
+    return text or None
+
+
+def _effective_status(frontmatter: Dict[str, Any], rel_path: str) -> str:
+    """Effective lifecycle status of a stored document (OKF v0.3 §5.4, #50).
+
+    * archived documents (under ``_archive/`` or carrying ``status: archived``)
+      are ``archived``;
+    * an absent or blank ``status`` key means ``stable``;
+    * any other stored value is returned as stored, so an unknown value is
+      never treated as ``stable`` (§5.4 / §11.2).
+    """
+    if _is_archived_path(rel_path):
+        return "archived"
+    raw = _raw_status_value(frontmatter)
+    return raw if raw is not None else DEFAULT_STATUS
+
+
+def _parse_search_status_filter(value: Any) -> Optional[Set[str]]:
+    """Parse ``okf_search(status=...)`` into a set of effective status values.
+
+    ``None`` / blank means no filter. A comma-separated list is a union
+    (``"draft,stable"``); only ``draft``, ``stable``, ``deprecated`` and
+    ``archived`` are accepted — anything else is a validation error so a typo
+    fails loudly instead of silently matching nothing.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise OKFError(
+            "Invalid status filter: expected a comma-separated list of "
+            "'draft', 'stable', 'deprecated', 'archived'."
+        )
+    text = value.strip()
+    if not text:
+        return None
+    wanted: Set[str] = set()
+    for part in text.split(","):
+        token = part.strip().lower()
+        if not token:
+            raise OKFError(
+                f"Invalid status filter {value!r}: empty entry in the comma-separated list."
+            )
+        if token not in SEARCH_STATUS_FILTER_VALUES:
+            raise OKFError(
+                f"Invalid status filter {value!r}: expected one of 'draft', 'stable', "
+                "'deprecated', 'archived' (comma-separated)."
+            )
+        wanted.add(token)
+    return wanted
 
 
 def _split_log_reason(text: str) -> Tuple[str, Optional[str]]:
@@ -2643,6 +2708,10 @@ class OKFStore:
         tags: Optional[Sequence[str]] = None,
         include_archived: bool = False,
         fuzzy: bool = True,
+        status: Optional[str] = None,
+        current: bool = False,
+        updated_since: Optional[str] = None,
+        updated_before: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return every ranked hit for ``query`` (no limit/offset slicing).
 
@@ -2662,12 +2731,45 @@ class OKFStore:
         is sticky: a token contributes either its exact or its fuzzy score, never
         both, so exact-only documents keep exactly their old scores and always
         rank above documents that needed a fuzzy hit (see the ``match`` field).
+
+        Lifecycle and recency filters (#50), all opt-in so the default result
+        set is unchanged:
+
+        * ``status`` — comma-separated effective statuses (``draft`` /
+          ``stable`` / ``deprecated`` / ``archived``). Effective status per OKF
+          v0.3 §5.4: an absent or blank ``status`` key means ``stable``; an
+          unknown stored value is *not* ``stable``; archived documents (under
+          ``_archive/`` or ``status: archived``) are ``archived`` and only
+          match ``status="archived"`` with ``include_archived=True``. Invalid
+          filter values raise ``OKFError``.
+        * ``current=True`` — "current knowledge": only effective ``stable``
+          documents (absent or explicit ``stable``); excludes ``draft``,
+          ``deprecated``, unknown status values and archived documents. It
+          never substitutes a ``superseded_by`` replacement.
+        * ``updated_since`` / ``updated_before`` — inclusive ISO-8601 bounds
+          compared against the effective ``updated_at`` above (frontmatter
+          first, mtime fallback). A date-only value resolves to 00:00:00Z of
+          that day; both bounds are inclusive.
+
+        Every hit also carries ``status`` (the raw stored value, ``None`` when
+        absent, §11.2) and ``superseded_by`` (raw when present, else ``None``).
         """
         norm_scope = normalize_rel_path(scope, allow_empty=True)
         q = (query or "").strip().lower()
         q_tokens = [tok for tok in q.split() if tok]
         wanted_type = normalize_type(doc_type) if doc_type else None
         wanted_tags = {t.lower() for t in normalize_tags(tags)}
+        wanted_status = _parse_search_status_filter(status)
+        since_dt = (
+            _parse_log_bound(updated_since, end_of_day=False, name="updated_since")
+            if updated_since
+            else None
+        )
+        before_dt = (
+            _parse_log_bound(updated_before, end_of_day=False, name="updated_before")
+            if updated_before
+            else None
+        )
 
         hits: List[Dict[str, Any]] = []
         for rel, full in self._iter_docs(include_archived=include_archived):
@@ -2689,6 +2791,22 @@ class OKFStore:
             if wanted_type and dtype.lower() != wanted_type:
                 continue
             if wanted_tags and not wanted_tags.issubset(doc_tags_lower):
+                continue
+            raw_status = _raw_status_value(fm)
+            eff_status = _effective_status(fm, rel)
+            if wanted_status is not None and eff_status not in wanted_status:
+                continue
+            # An archived-status document is only reachable with include_archived
+            # when a status filter is in use (live copies with status: archived are
+            # an out-of-band anomaly flagged by okf_audit). Without filters the
+            # default result set is unchanged.
+            if (
+                wanted_status is not None
+                and eff_status == "archived"
+                and not include_archived
+            ):
+                continue
+            if current and eff_status != DEFAULT_STATUS:
                 continue
 
             score = 0
@@ -2739,6 +2857,21 @@ class OKFStore:
                 if not updated_at:
                     continue
                 updated_at_source = "mtime"
+            # Recency bounds (#50) compare against the same effective updated_at
+            # that the hit returns (frontmatter first, mtime fallback), inclusive.
+            if since_dt is not None or before_dt is not None:
+                ts_dt = _parse_iso_dt(updated_at)
+                if ts_dt is None:
+                    continue
+                ts_dt = ts_dt.astimezone(timezone.utc)
+                if since_dt is not None and ts_dt < since_dt:
+                    continue
+                if before_dt is not None and ts_dt > before_dt:
+                    continue
+            superseded_raw = fm.get("superseded_by")
+            superseded_by: Optional[str] = None
+            if superseded_raw is not None:
+                superseded_by = str(superseded_raw).strip() or None
             hits.append(
                 {
                     "bundle": self.bundle.name,
@@ -2750,6 +2883,8 @@ class OKFStore:
                     "updated_at": updated_at,
                     "updated_at_source": updated_at_source,
                     "archived": _is_archived_path(rel),
+                    "status": raw_status,
+                    "superseded_by": superseded_by,
                     "snippet": snippet,
                     "score": score,
                     "match": "fuzzy" if used_fuzzy else "exact",
@@ -2770,12 +2905,18 @@ class OKFStore:
         limit: int = 15,
         offset: int = 0,
         fuzzy: bool = True,
+        status: Optional[str] = None,
+        current: bool = False,
+        updated_since: Optional[str] = None,
+        updated_before: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Search documents and return one page of ranked hits.
 
         ``limit`` is clamped to 1..50 (unchanged) and ``offset`` skips that many
         top-ranked hits so results past 50 can be reached. See ``search_all`` for
-        the matching rules (``fuzzy`` toggles prefix/edit-distance matching).
+        the matching rules (``fuzzy`` toggles prefix/edit-distance matching) and
+        the lifecycle/recency filters (``status``, ``current``,
+        ``updated_since``, ``updated_before``).
         """
         hits = self.search_all(
             query,
@@ -2784,6 +2925,10 @@ class OKFStore:
             tags=tags,
             include_archived=include_archived,
             fuzzy=fuzzy,
+            status=status,
+            current=current,
+            updated_since=updated_since,
+            updated_before=updated_before,
         )
         start = max(0, int(offset))
         clamped_limit = max(1, min(int(limit), SEARCH_LIMIT_MAX))
@@ -2800,8 +2945,16 @@ class OKFStore:
         limit: int = 15,
         offset: int = 0,
         fuzzy: bool = True,
+        status: Optional[str] = None,
+        current: bool = False,
+        updated_since: Optional[str] = None,
+        updated_before: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Like ``search`` but returns a page dict with pagination metadata."""
+        """Like ``search`` but returns a page dict with pagination metadata.
+
+        Filters are applied before pagination, so ``total`` / ``has_more``
+        reflect the filtered result set.
+        """
         hits = self.search_all(
             query,
             scope=scope,
@@ -2809,6 +2962,10 @@ class OKFStore:
             tags=tags,
             include_archived=include_archived,
             fuzzy=fuzzy,
+            status=status,
+            current=current,
+            updated_since=updated_since,
+            updated_before=updated_before,
         )
         return paginate_search_hits(hits, limit=limit, offset=offset)
 

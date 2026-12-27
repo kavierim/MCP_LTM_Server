@@ -5007,6 +5007,323 @@ class TestLifecycleProvenance(unittest.TestCase):
         self.assertEqual(post, [])
 
 
+class TestSearchLifecycleFilters(unittest.TestCase):
+    """Issue #50: okf_search status/current + updated_since/updated_before filters."""
+
+    def setUp(self) -> None:
+        import calendar
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.bundle_cfg = BundleConfig(name="srch", path=self.base / "b", description="Search")
+        reset_bundle_stats_cache()
+        self.store = OKFStore(self.bundle_cfg)
+        self.root = self.bundle_cfg.path
+
+        # Raw documents written out-of-band keep absent/unknown status values,
+        # timezone offsets and legacy (timestamp-less) frontmatter realistic.
+        self._raw_doc(
+            "notes/stable-explicit.md",
+            "type: note\ntitle: Stable Explicit\ntags: [ops]\nstatus: stable\n"
+            "updated_at: '2026-11-01T10:00:00Z'\n",
+            "Kumiankka explicit stable note.\n",
+        )
+        self._raw_doc(
+            "notes/no-status.md",
+            "type: note\ntitle: No Status\ntags: [ops]\n"
+            "updated_at: '2026-11-10T10:00:00Z'\n",
+            "Kumiankka note without a status key.\n",
+        )
+        self._raw_doc(
+            "notes/draft-old.md",
+            "type: note\ntitle: Draft Old\ntags: [ops]\nstatus: draft\n"
+            "updated_at: '2026-10-01T08:00:00Z'\n",
+            "Kumiankka draft note.\n",
+        )
+        self._raw_doc(
+            "notes/deprecated-superseded.md",
+            "type: decision\ntitle: Deprecated Superseded\ntags: [ops]\nstatus: deprecated\n"
+            "superseded_by: notes/stable-explicit.md\n"
+            "updated_at: '2026-12-01T12:00:00+02:00'\n",
+            "Kumiankka deprecated note.\n",
+        )
+        # Unknown stored status value (§11.2): never stable, never current.
+        self._raw_doc(
+            "notes/unknown-status.md",
+            "type: note\ntitle: Unknown Status\ntags: [ops]\nstatus: Reference\n"
+            "updated_at: '2026-11-15T00:00:00Z'\n",
+            "Kumiankka note with an unknown status.\n",
+        )
+        self._raw_doc(
+            "guides/boundary-midnight.md",
+            "type: guide\ntitle: Boundary Midnight\ntags: [ops]\nstatus: stable\n"
+            "updated_at: '2026-11-10T00:00:00Z'\n",
+            "Kumiankka boundary note at midnight.\n",
+        )
+        legacy = self._raw_doc(
+            "legacy/legacy-mtime.md",
+            "type: note\ntitle: Legacy No Timestamps\ntags: [ops]\n",
+            "Kumiankka legacy body without timestamps.\n",
+        )
+        # 2026-11-20T00:00:00Z becomes the effective updated_at via mtime fallback.
+        epoch = calendar.timegm((2026, 11, 20, 0, 0, 0, 0, 0, 0))
+        os.utime(legacy, (epoch, epoch))
+
+        # Archived document: status becomes archived and lives under _archive/.
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-05T10:00:00Z"):
+            self.store.write(
+                "agent-a",
+                title="Archivable Draft",
+                content="Kumiankka archivable draft.\n",
+                scope="notes",
+                slug="archivable",
+                tags=["ops"],
+                status="draft",
+            )
+            self.store.delete(
+                "agent-a", rel_path="notes/archivable.md", mode="archive", reason="done"
+            )
+
+        self.live_paths = {
+            "notes/stable-explicit.md",
+            "notes/no-status.md",
+            "notes/draft-old.md",
+            "notes/deprecated-superseded.md",
+            "notes/unknown-status.md",
+            "guides/boundary-midnight.md",
+            "legacy/legacy-mtime.md",
+        }
+        self.archived_path = "_archive/notes/archivable.md"
+        self.stable_paths = {
+            "notes/stable-explicit.md",
+            "notes/no-status.md",
+            "guides/boundary-midnight.md",
+            "legacy/legacy-mtime.md",
+        }
+
+    def tearDown(self) -> None:
+        reset_bundle_stats_cache()
+        self._tmp.cleanup()
+
+    def _raw_doc(self, rel: str, frontmatter: str, body: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\n{frontmatter}---\n\n{body}", encoding="utf-8")
+        return path
+
+    def _hits(self, query: str = "kumiankka", **kwargs) -> dict:
+        return {h["path"]: h for h in self.store.search(query, **kwargs)}
+
+    def test_status_filter_matches_effective_status(self) -> None:
+        all_hits = self._hits()
+        # Without a filter the result set is unchanged (all non-archived docs).
+        self.assertEqual(set(all_hits), self.live_paths)
+
+        stable = self._hits(status="stable")
+        self.assertEqual(set(stable), self.stable_paths)
+        # Explicit stable and an absent status key both count as stable.
+        self.assertEqual(stable["notes/stable-explicit.md"]["status"], "stable")
+        self.assertIsNone(stable["notes/no-status.md"]["status"])
+        # Unknown stored status values are NOT stable; raw value stays visible.
+        self.assertNotIn("notes/unknown-status.md", stable)
+        self.assertEqual(all_hits["notes/unknown-status.md"]["status"], "Reference")
+        self.assertNotIn("notes/draft-old.md", stable)
+        self.assertNotIn("notes/deprecated-superseded.md", stable)
+
+        draft = self._hits(status="draft")
+        self.assertEqual(set(draft), {"notes/draft-old.md"})
+        self.assertEqual(draft["notes/draft-old.md"]["status"], "draft")
+
+        deprecated = self._hits(status="deprecated")
+        self.assertEqual(set(deprecated), {"notes/deprecated-superseded.md"})
+        self.assertEqual(deprecated["notes/deprecated-superseded.md"]["status"], "deprecated")
+        # Raw superseded_by is exposed so clients can follow the replacement.
+        self.assertEqual(
+            deprecated["notes/deprecated-superseded.md"]["superseded_by"],
+            "notes/stable-explicit.md",
+        )
+        self.assertIsNone(all_hits["notes/stable-explicit.md"]["superseded_by"])
+
+        # Comma-separated list is a union; case and surrounding spaces are tolerated.
+        self.assertEqual(set(self._hits(status="draft,stable")), self.stable_paths | {"notes/draft-old.md"})
+        self.assertEqual(
+            set(self._hits(status=" Draft , stable ")), self.stable_paths | {"notes/draft-old.md"}
+        )
+        # Blank status means no filter at all.
+        self.assertEqual(set(self._hits(status="")), self.live_paths)
+        self.assertEqual(set(self._hits(status="   ")), self.live_paths)
+
+        # Existing hit fields are untouched (additive change).
+        hit = all_hits["notes/stable-explicit.md"]
+        for key in (
+            "bundle",
+            "path",
+            "type",
+            "title",
+            "description",
+            "tags",
+            "updated_at",
+            "updated_at_source",
+            "archived",
+            "snippet",
+            "score",
+            "match",
+            "status",
+            "superseded_by",
+        ):
+            self.assertIn(key, hit)
+
+    def test_status_filter_validation_errors(self) -> None:
+        for bad in ("bogus", "stable,bogus", "stable,,draft", ",", "archivedd", "current"):
+            with self.assertRaises(OKFError):
+                self.store.search("kumiankka", status=bad)
+        with self.assertRaises(OKFError):
+            self.store.search("kumiankka", status=42)  # type: ignore[arg-type]
+
+    def test_current_filter_excludes_non_current(self) -> None:
+        cur = self._hits(current=True)
+        self.assertEqual(set(cur), self.stable_paths)
+        # deprecated (even with superseded_by) is excluded and never swapped for
+        # the replacement document.
+        self.assertNotIn("notes/deprecated-superseded.md", cur)
+        self.assertIn("notes/stable-explicit.md", cur)
+        # draft, unknown status and archived are never current.
+        self.assertNotIn("notes/draft-old.md", cur)
+        self.assertNotIn("notes/unknown-status.md", cur)
+        with_archived = self._hits(current=True, include_archived=True)
+        self.assertEqual(set(with_archived), self.stable_paths)
+        self.assertNotIn(self.archived_path, with_archived)
+
+        # current combines with status as an intersection.
+        self.assertEqual(self._hits(current=True, status="draft"), {})
+        self.assertEqual(self._hits(current=True, status="draft,deprecated"), {})
+        self.assertEqual(set(self._hits(current=True, status="stable")), self.stable_paths)
+
+    def test_archived_status_filter_requires_include_archived(self) -> None:
+        # Default behaviour: archived docs stay hidden (unchanged).
+        self.assertNotIn(self.archived_path, self._hits())
+        # status="archived" never matches live docs and needs include_archived.
+        self.assertEqual(self._hits(status="archived"), {})
+        archived = self._hits(status="archived", include_archived=True)
+        self.assertEqual(set(archived), {self.archived_path})
+        self.assertEqual(archived[self.archived_path]["status"], "archived")
+        self.assertTrue(archived[self.archived_path]["archived"])
+        # include_archived alone still returns every document (unchanged).
+        self.assertEqual(set(self._hits(include_archived=True)), self.live_paths | {self.archived_path})
+
+        # A live document carrying status: archived (out-of-band anomaly) is
+        # archived by effective status: hidden with include_archived=false from
+        # status filters, listed with include_archived=true, never current.
+        self._raw_doc(
+            "notes/live-archived-status.md",
+            "type: note\ntitle: Live Archived Status\ntags: [ops]\nstatus: archived\n"
+            "updated_at: '2026-12-06T10:00:00Z'\n",
+            "Kumiankka live doc with an archived status.\n",
+        )
+        self.assertEqual(self._hits(status="archived"), {})
+        live_archived = self._hits(status="archived", include_archived=True)
+        self.assertEqual(
+            set(live_archived), {self.archived_path, "notes/live-archived-status.md"}
+        )
+        self.assertEqual(live_archived["notes/live-archived-status.md"]["status"], "archived")
+        self.assertNotIn("notes/live-archived-status.md", self._hits(status="stable"))
+        self.assertNotIn("notes/live-archived-status.md", self._hits(current=True, include_archived=True))
+
+    def test_date_filters_inclusive_bounds_and_mtime_fallback(self) -> None:
+        # Date-only bound = 00:00:00Z of that day, inclusive on both ends.
+        since = self._hits(updated_since="2026-11-10")
+        self.assertIn("guides/boundary-midnight.md", since)  # exactly 2026-11-10T00:00:00Z
+        self.assertIn("notes/no-status.md", since)  # 2026-11-10T10:00:00Z
+        self.assertIn("notes/unknown-status.md", since)  # 2026-11-15T00:00:00Z
+        self.assertIn("legacy/legacy-mtime.md", since)  # mtime fallback 2026-11-20T00:00:00Z
+        self.assertEqual(since["legacy/legacy-mtime.md"]["updated_at_source"], "mtime")
+        self.assertIn("notes/deprecated-superseded.md", since)  # 2026-12-01T10:00:00Z
+        self.assertNotIn("notes/stable-explicit.md", since)  # 2026-11-01T10:00:00Z
+        self.assertNotIn("notes/draft-old.md", since)  # 2026-10-01T08:00:00Z
+
+        before = self._hits(updated_before="2026-11-10")
+        self.assertIn("guides/boundary-midnight.md", before)  # inclusive upper bound
+        self.assertIn("notes/stable-explicit.md", before)
+        self.assertIn("notes/draft-old.md", before)
+        self.assertNotIn("notes/no-status.md", before)  # 10:00Z is past the 00:00Z bound
+        self.assertNotIn("legacy/legacy-mtime.md", before)
+
+        # The mtime-fallback document is comparable via its effective updated_at.
+        self.assertEqual(
+            set(self._hits(updated_since="2026-11-20", updated_before="2026-11-20")),
+            {"legacy/legacy-mtime.md"},
+        )
+        # Datetime bounds are instants in UTC: 12:00+02:00 == 10:00Z.
+        dep = self._hits(
+            updated_since="2026-12-01T10:00:00Z",
+            updated_before="2026-12-01T12:00:00+02:00",
+        )
+        self.assertEqual(set(dep), {"notes/deprecated-superseded.md"})
+        self.assertEqual(
+            dep["notes/deprecated-superseded.md"]["updated_at"], "2026-12-01T12:00:00+02:00"
+        )
+        # Reversed bounds simply match nothing (no error).
+        self.assertEqual(
+            self._hits(updated_since="2026-12-01", updated_before="2026-11-01"), {}
+        )
+
+    def test_date_filter_validation_errors(self) -> None:
+        for kwargs in (
+            {"updated_since": "eilen"},
+            {"updated_before": "2026-13-01"},
+            {"updated_since": "2026-11-10T25:00:00Z"},
+            {"updated_before": "not a date"},
+        ):
+            with self.assertRaises(OKFError):
+                self.store.search("kumiankka", **kwargs)
+
+    def test_filters_combine_with_existing_filters_and_paging(self) -> None:
+        combo = self._hits(
+            current=True,
+            doc_type="note",
+            scope="notes",
+            tags=["ops"],
+            updated_since="2026-11-01",
+            updated_before="2026-11-30",
+            fuzzy=False,
+        )
+        self.assertEqual(set(combo), {"notes/stable-explicit.md", "notes/no-status.md"})
+        # A deprecated doc filtered by doc_type still obeys current=True.
+        self.assertEqual(
+            set(self._hits(doc_type="decision", status="deprecated")),
+            {"notes/deprecated-superseded.md"},
+        )
+
+        # Paging metadata reflects the filtered set: 4 stable + 1 draft.
+        page1 = self.store.search_page("kumiankka", status="draft,stable", limit=2)
+        self.assertEqual(page1["total"], 5)
+        self.assertEqual(page1["count"], 2)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["next_offset"], 2)
+        page2 = self.store.search_page(
+            "kumiankka", status="draft,stable", limit=2, offset=page1["next_offset"]
+        )
+        page3 = self.store.search_page(
+            "kumiankka", status="draft,stable", limit=2, offset=page2["next_offset"]
+        )
+        self.assertEqual(page3["count"], 1)
+        self.assertFalse(page3["has_more"])
+        self.assertIsNone(page3["next_offset"])
+        seen = [h["path"] for p in (page1, page2, page3) for h in p["results"]]
+        self.assertEqual(len(seen), 5)
+        self.assertEqual(set(seen), self.stable_paths | {"notes/draft-old.md"})
+        self.assertTrue(all(h["status"] != "archived" for p in (page1, page2, page3) for h in p["results"]))
+
+        windowed = self.store.search_page(
+            "kumiankka", updated_since="2026-11-15", updated_before="2026-11-30", limit=1
+        )
+        self.assertEqual(windowed["total"], 2)  # unknown-status + legacy mtime doc
+        self.assertEqual(windowed["count"], 1)
+        self.assertTrue(windowed["has_more"])
+        self.assertEqual(windowed["next_offset"], 1)
+        self.assertEqual(len(self.store.search_all("kumiankka", status="draft,stable")), 5)
+
+
 class TestServerACLIntegration(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -5758,6 +6075,112 @@ agents:
                 )
                 self.assertEqual(clamped["limit"], 50)
                 self.assertEqual(clamped["total"], 4)
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+    def test_okf_search_status_and_date_filters_over_mcp(self) -> None:
+        import importlib
+
+        proj = self.base / "b_proj"
+        (proj / "life").mkdir(parents=True, exist_ok=True)
+        (proj / "life" / "draft-note.md").write_text(
+            "---\ntype: note\ntitle: Draft Note\ntags: [ops]\nstatus: draft\n"
+            "updated_at: '2026-10-01T08:00:00Z'\n---\n\nKumiankka draft.\n",
+            encoding="utf-8",
+        )
+        (proj / "life" / "stable-note.md").write_text(
+            "---\ntype: note\ntitle: Stable Note\ntags: [ops]\nstatus: stable\n"
+            "updated_at: '2026-11-05T10:00:00Z'\n---\n\nKumiankka stable.\n",
+            encoding="utf-8",
+        )
+        (proj / "life" / "no-status-note.md").write_text(
+            "---\ntype: note\ntitle: No Status Note\ntags: [ops]\n"
+            "updated_at: '2026-11-20T10:00:00Z'\n---\n\nKumiankka no status.\n",
+            encoding="utf-8",
+        )
+        (proj / "life" / "unknown-note.md").write_text(
+            "---\ntype: note\ntitle: Unknown Note\ntags: [ops]\nstatus: Reference\n"
+            "updated_at: '2026-11-25T10:00:00Z'\n---\n\nKumiankka unknown status.\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                stable = self._tool_payload(
+                    server.okf_search(query="kumiankka", bundle="proj", status="stable")
+                )
+                by_path = {r["path"]: r for r in stable["results"]}
+                self.assertEqual(stable["total"], 2)
+                self.assertEqual(set(by_path), {"life/stable-note.md", "life/no-status-note.md"})
+                self.assertEqual(by_path["life/stable-note.md"]["status"], "stable")
+                self.assertIsNone(by_path["life/no-status-note.md"]["status"])
+                self.assertIsNone(by_path["life/stable-note.md"]["superseded_by"])
+
+                current = self._tool_payload(
+                    server.okf_search(query="kumiankka", bundle="proj", current=True)
+                )
+                self.assertEqual(
+                    {r["path"] for r in current["results"]},
+                    {"life/stable-note.md", "life/no-status-note.md"},
+                )
+
+                draft = self._tool_payload(
+                    server.okf_search(query="kumiankka", bundle="proj", status="draft")
+                )
+                self.assertEqual([r["path"] for r in draft["results"]], ["life/draft-note.md"])
+
+                windowed = self._tool_payload(
+                    server.okf_search(
+                        query="kumiankka",
+                        bundle="proj",
+                        status="draft,stable",
+                        updated_since="2026-11-01",
+                    )
+                )
+                self.assertEqual(
+                    {r["path"] for r in windowed["results"]},
+                    {"life/stable-note.md", "life/no-status-note.md"},
+                )
+
+                before = self._tool_payload(
+                    server.okf_search(
+                        query="kumiankka", bundle="proj", updated_before="2026-10-01T09:00:00Z"
+                    )
+                )
+                self.assertEqual([r["path"] for r in before["results"]], ["life/draft-note.md"])
+
+                # Multi-bundle path (bundle omitted) applies the same filters.
+                multi = self._tool_payload(
+                    server.okf_search(query="kumiankka", status="draft,stable")
+                )
+                self.assertEqual(
+                    {r["path"] for r in multi["results"]},
+                    {"life/draft-note.md", "life/stable-note.md", "life/no-status-note.md"},
+                )
+
+                # Invalid filter values surface as validation errors.
+                bad = server.okf_search(query="kumiankka", bundle="proj", status="bogus")
+                self.assertTrue(bad.is_error)
+                self.assertEqual(self._tool_payload(bad)["error"]["code"], "validation")
+                bad_date = server.okf_search(
+                    query="kumiankka", bundle="proj", updated_since="eilen"
+                )
+                self.assertTrue(bad_date.is_error)
+                self.assertEqual(self._tool_payload(bad_date)["error"]["code"], "validation")
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
