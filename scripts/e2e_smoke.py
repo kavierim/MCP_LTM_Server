@@ -135,8 +135,42 @@ async def http_checks() -> None:
         check(
             j.get("status") == "online"
             and j.get("transport") == "streamable-http"
+            and j.get("storage") == "okf"
             and j.get("okf_version") == "0.3",
             "HTTP /health payload",
+            str(j),
+        )
+        check(
+            isinstance(j.get("server_version"), str) and bool(j["server_version"]),
+            "HTTP /health server_version",
+            str(j),
+        )
+        started_at = j.get("started_at")
+        check(
+            isinstance(started_at, str)
+            and len(started_at) == 20
+            and started_at.endswith("Z")
+            and "T" in started_at,
+            "HTTP /health started_at ISO 8601 UTC",
+            str(j),
+        )
+        check(
+            isinstance(j.get("schema_hash"), str)
+            and j["schema_hash"].startswith("sha256:")
+            and len(j["schema_hash"]) == 23,
+            "HTTP /health schema_hash",
+            str(j),
+        )
+        check(
+            isinstance(j.get("contract_hash"), str)
+            and j["contract_hash"].startswith("sha256:")
+            and len(j["contract_hash"]) == 23,
+            "HTTP /health contract_hash",
+            str(j),
+        )
+        check(
+            str(BUNDLE_ROOT) not in str(j),
+            "HTTP /health leaks no filesystem paths",
             str(j),
         )
         r = await c.post(URL, json={})
@@ -214,6 +248,31 @@ async def battery() -> None:
         check(
             any(x["default"] for x in b["bundles"] if x["name"] == "alpha"),
             "okf_bundles default flag on alpha",
+        )
+        stats_fields = {
+            "document_count",
+            "archived_count",
+            "last_updated",
+            "log_truncated",
+        }
+        for entry in b["bundles"]:
+            check(
+                stats_fields <= set(entry),
+                f"okf_bundles stats fields for {entry.get('name')}",
+                str(entry),
+            )
+            check(
+                isinstance(entry.get("document_count"), int)
+                and isinstance(entry.get("archived_count"), int)
+                and isinstance(entry.get("log_truncated"), bool),
+                f"okf_bundles stats types for {entry.get('name')}",
+                str(entry),
+            )
+        alpha_entry = next(x for x in b["bundles"] if x["name"] == "alpha")
+        check(
+            alpha_entry["document_count"] == 0 and alpha_entry["archived_count"] == 0,
+            "okf_bundles fresh alpha stats are zero",
+            str(alpha_entry),
         )
 
         # ---------------- basic write/read

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import okf_store
 from config import BundleConfig, ConfigError, load_config
 from okf_store import (
     ARCHIVE_MARKER_FIELDS,
@@ -28,9 +31,11 @@ from okf_store import (
     OKFStore,
     RESERVED_NAMES,
     SERVER_OWNED_FRONTMATTER_KEYS,
+    bundle_generation,
     document_etag,
     normalize_rel_path,
     parse_document,
+    reset_bundle_stats_cache,
     rewrite_markdown_links,
     slugify,
 )
@@ -193,6 +198,38 @@ agents:
         )
         with self.assertRaises(ConfigError):
             load_config(cfg_path2)
+
+    @staticmethod
+    def _normalize_dep(raw: str) -> str:
+        """Lowercase name + cleaned specifier, extras/comments/whitespace stripped."""
+        line = raw.split("#", 1)[0].strip().lower()
+        line = re.sub(r"\[[^\]]*\]", "", line)
+        return re.sub(r"\s+", "", line)
+
+    def test_pyproject_requires_python_and_uv_mode(self) -> None:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        project = pyproject["project"]
+        self.assertEqual(project["name"], "okf-mcp-server")
+        self.assertTrue(str(project["version"]).strip())
+        self.assertEqual(project["requires-python"], ">=3.11")
+        self.assertIs(pyproject["tool"]["uv"]["package"], False)
+
+    def test_pyproject_dependencies_match_requirements_txt(self) -> None:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        pyproject_deps = {
+            self._normalize_dep(dep) for dep in pyproject["project"]["dependencies"]
+        }
+        req_lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        req_deps = {
+            self._normalize_dep(line)
+            for line in req_lines
+            if line.split("#", 1)[0].strip()
+        }
+        self.assertEqual(
+            pyproject_deps,
+            req_deps,
+            "requirements.txt drifted from pyproject.toml [project].dependencies",
+        )
 
 
 class TestOKFStore(unittest.TestCase):
@@ -3232,6 +3269,197 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(inside["source_dir"], "staging")
         self.assertEqual([e["path"] for e in inside["created"]], ["imported/Staged.md"])
 
+class TestBundleStats(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.bundle_cfg = BundleConfig(
+            name="stats", path=self.base / "b", description="Stats bundle"
+        )
+        reset_bundle_stats_cache()
+        self.store = OKFStore(self.bundle_cfg, max_file_bytes=512 * 1024)
+
+    def tearDown(self) -> None:
+        reset_bundle_stats_cache()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _newest_log_ts(store: OKFStore) -> str:
+        entries = store.read_log(limit=100)
+        return entries[0].split()[1]
+
+    def test_empty_bundle_stats(self) -> None:
+        self.assertEqual(
+            self.store.bundle_stats(),
+            {
+                "document_count": 0,
+                "archived_count": 0,
+                "last_updated": None,
+                "log_truncated": False,
+            },
+        )
+        self.assertEqual(bundle_generation(self.bundle_cfg), 0)
+
+    def test_stats_match_audit_and_update_on_write_archive_restore(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", slug="alpha")
+        self.store.write(
+            "agent-a", title="Beta", content="Two.", scope="notes", slug="beta"
+        )
+        stats = self.store.bundle_stats()
+        audit = self.store.audit()
+        self.assertEqual(stats["document_count"], 2)
+        self.assertEqual(stats["document_count"], audit["document_count"])
+        self.assertEqual(stats["archived_count"], 0)
+        self.assertFalse(stats["log_truncated"])
+        self.assertEqual(stats["last_updated"], self._newest_log_ts(self.store))
+        # Audit's document_count comes from the same memo: warm memo -> no new walk.
+        self.assertEqual(self.store.bundle_stats(), stats)
+
+        gen_before = bundle_generation(self.bundle_cfg)
+        self.store.delete("agent-a", rel_path="alpha.md")
+        self.assertGreater(bundle_generation(self.bundle_cfg), gen_before)
+        archived = self.store.bundle_stats()
+        self.assertEqual(archived["document_count"], 1)
+        self.assertEqual(archived["archived_count"], 1)
+        self.assertEqual(archived["document_count"], self.store.audit()["document_count"])
+        self.assertEqual(archived["last_updated"], self._newest_log_ts(self.store))
+
+        self.store.restore("agent-a", path="_archive/alpha.md")
+        restored = self.store.bundle_stats()
+        self.assertEqual(restored["document_count"], 2)
+        self.assertEqual(restored["archived_count"], 0)
+
+        self.store.update("agent-a", rel_path="alpha.md", content="Updated.")
+        self.store.move("agent-a", from_path="alpha.md", to_path="moved/alpha.md")
+        moved = self.store.bundle_stats()
+        self.assertEqual(moved["document_count"], 2)
+        self.assertEqual(moved["last_updated"], self._newest_log_ts(self.store))
+
+    def test_memo_hit_avoids_rehashing_and_mtime_only_change_is_not_a_content_change(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", slug="alpha")
+        first = self.store.bundle_stats()
+        # Second call with unchanged tree/generation is served from the memo
+        # without reading any document content.
+        with mock.patch.object(
+            okf_store, "content_fingerprint", side_effect=AssertionError("memo should be used")
+        ):
+            self.assertEqual(self.store.bundle_stats(), first)
+
+        # Out-of-band mtime change (git checkout / copy) is caught by the gate,
+        # but identical (size, content_sha256) fingerprints prove nothing changed.
+        doc = self.base / "b" / "alpha.md"
+        st = doc.stat()
+        os.utime(doc, (st.st_atime + 100, st.st_mtime + 100))
+        with mock.patch.object(
+            okf_store, "content_fingerprint", wraps=okf_store.content_fingerprint
+        ) as fp:
+            self.assertEqual(self.store.bundle_stats(), first)
+        self.assertGreaterEqual(fp.call_count, 2)
+
+        # Out-of-band new document (same generation, gate miss) recomputes counts.
+        (self.base / "b" / "manual.md").write_text(
+            "---\ntype: note\ntitle: Manual\n---\n\nBody.\n", encoding="utf-8"
+        )
+        self.assertEqual(self.store.bundle_stats()["document_count"], 2)
+        # Out-of-band delete is reflected too.
+        (self.base / "b" / "manual.md").unlink()
+        self.assertEqual(self.store.bundle_stats()["document_count"], 1)
+
+    def test_archived_count_matches_archive_rules(self) -> None:
+        archive = self.base / "b" / "_archive"
+        archive.mkdir(parents=True)
+        (archive / "a.md").write_text("---\ntype: note\ntitle: A\n---\n\nx\n")
+        (archive / "b.txt").write_text("not markdown")
+        (archive / ".hidden.md").write_text("hidden")
+        hidden_dir = archive / ".obsidian"
+        hidden_dir.mkdir()
+        (hidden_dir / "c.md").write_text("hidden dir")
+        self.assertEqual(self.store.bundle_stats()["archived_count"], 1)
+        self.assertEqual(len(self.store._iter_archived_docs()), 1)
+
+    def test_last_updated_comes_from_log_not_file_mtime(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", slug="alpha")
+        (self.base / "b" / "log.md").write_text(
+            "# Change Log\n\n## 2020-01-02\n\n"
+            "- 2020-01-02T03:04:05Z [agent-a] WRITE alpha.md — Alpha\n",
+            encoding="utf-8",
+        )
+        doc = self.base / "b" / "alpha.md"
+        os.utime(doc, (2000000000, 2000000000))
+        stats = self.store.bundle_stats()
+        self.assertEqual(stats["last_updated"], "2020-01-02T03:04:05Z")
+        self.assertFalse(stats["log_truncated"])
+
+    def test_log_truncated_is_reported_instead_of_guessing(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", slug="alpha")
+        with mock.patch.object(okf_store, "BUNDLE_STATS_LOG_MAX_BYTES", 80):
+            reset_bundle_stats_cache(self.bundle_cfg)
+            stats = self.store.bundle_stats()
+        self.assertTrue(stats["log_truncated"])
+        # Truncated before reaching the entry: no timestamp is guessed.
+        self.assertIsNone(stats["last_updated"])
+        self.assertEqual(stats["document_count"], 1)
+
+    def test_bundle_stats_shared_with_audit_after_manual_log_heading_only(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", slug="alpha")
+        (self.base / "b" / "log.md").write_text(
+            "# Change Log\n\n## 2024-05-06\n\n* legacy entry without timestamp\n",
+            encoding="utf-8",
+        )
+        stats = self.store.bundle_stats()
+        self.assertEqual(stats["last_updated"], "2024-05-06T00:00:00Z")
+        self.assertEqual(stats["document_count"], self.store.audit()["document_count"])
+
+    def test_stats_invalidate_after_import_and_revert(self) -> None:
+        src = self.base / "src"
+        (src / "nested").mkdir(parents=True)
+        (src / "one.md").write_text("# One\n\nBody one.\n", encoding="utf-8")
+        (src / "nested" / "two.md").write_text("# Two\n\nBody two.\n", encoding="utf-8")
+        self.assertEqual(self.store.bundle_stats()["document_count"], 0)
+
+        gen_before = bundle_generation(self.bundle_cfg)
+        dry = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(src),
+            scope="in",
+            dry_run=True,
+            import_id="stats-batch",
+            allowed_roots=[self.base],
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(bundle_generation(self.bundle_cfg), gen_before)
+        self.assertEqual(self.store.bundle_stats()["document_count"], 0)
+
+        result = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(src),
+            scope="in",
+            dry_run=False,
+            import_id="stats-batch",
+            allowed_roots=[self.base],
+        )
+        self.assertEqual(len(result["created"]), 2)
+        self.assertGreater(bundle_generation(self.bundle_cfg), gen_before)
+        stats = self.store.bundle_stats()
+        self.assertEqual(stats["document_count"], 2)
+        self.assertEqual(stats["document_count"], self.store.audit()["document_count"])
+        self.assertEqual(stats["last_updated"], self._newest_log_ts(self.store))
+
+        gen_after_import = bundle_generation(self.bundle_cfg)
+        reverted = self.store.revert_import(
+            "agent-a", import_id="stats-batch", dry_run=False
+        )
+        self.assertEqual(len(reverted["archived"]), 2)
+        self.assertGreater(bundle_generation(self.bundle_cfg), gen_after_import)
+        after_revert = self.store.bundle_stats()
+        self.assertEqual(after_revert["document_count"], 0)
+        self.assertEqual(after_revert["archived_count"], 2)
+        self.assertEqual(
+            after_revert["document_count"], self.store.audit()["document_count"]
+        )
+        self.assertEqual(after_revert["last_updated"], self._newest_log_ts(self.store))
+
+
 class TestServerACLIntegration(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -4348,6 +4576,376 @@ agents:
                         self.base / "b_proj" / "_archive" / "imported" / "note.md"
                     ).is_file()
                 )
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+    def test_streamable_http_health_hashes_match_wire_tools_list(self) -> None:
+        import importlib
+        from fastapi.testclient import TestClient
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+            with TestClient(server.app) as client:
+                health = client.get("/health")
+                self.assertEqual(health.status_code, 200)
+                payload = health.json()
+                self.assertEqual(
+                    set(payload),
+                    {
+                        "status",
+                        "transport",
+                        "storage",
+                        "okf_version",
+                        "server_version",
+                        "started_at",
+                        "schema_hash",
+                        "contract_hash",
+                    },
+                )
+                self.assertEqual(payload["status"], "online")
+                self.assertEqual(payload["transport"], "streamable-http")
+                self.assertEqual(payload["storage"], "okf")
+                self.assertEqual(payload["okf_version"], "0.3")
+                self.assertEqual(payload["server_version"], server.__version__)
+                self.assertRegex(
+                    payload["started_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+                )
+                self.assertRegex(payload["schema_hash"], r"^sha256:[0-9a-f]{16}$")
+                self.assertRegex(payload["contract_hash"], r"^sha256:[0-9a-f]{16}$")
+                # Unauthenticated /health leaks no filesystem paths or bundle names.
+                blob = json.dumps(payload)
+                self.assertNotIn(str(self.base), blob)
+                for name in ("standards", "proj", "personal"):
+                    self.assertNotIn(name, blob)
+                # git detail is opt-in (HEALTH_DETAIL=full), never in the default payload.
+                self.assertNotIn("git_sha", payload)
+                self.assertNotIn("git_branch", payload)
+                self.assertNotIn("build_date", payload)
+
+                # Client-side check: hash the tools/list result exactly as /health does.
+                headers = {
+                    "Authorization": "Bearer tok-a",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                }
+                init_resp = client.post(
+                    "/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "okf-test", "version": "0.1"},
+                        },
+                    },
+                )
+                self.assertEqual(init_resp.status_code, 200, init_resp.text)
+                init_payload = self._parse_mcp_response(init_resp)
+                self.assertEqual(
+                    init_payload["result"]["serverInfo"]["version"], server.__version__
+                )
+                session_headers = {
+                    **headers,
+                    "Mcp-Session-Id": init_resp.headers["mcp-session-id"],
+                    "Mcp-Protocol-Version": init_payload["result"]["protocolVersion"],
+                }
+                client.post(
+                    "/mcp",
+                    headers=session_headers,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                )
+                list_resp = client.post(
+                    "/mcp",
+                    headers=session_headers,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                )
+                tools = self._parse_mcp_response(list_resp)["result"]["tools"]
+                projected = sorted(
+                    (
+                        {
+                            "name": tool["name"],
+                            "description": tool.get("description", ""),
+                            "inputSchema": tool.get("inputSchema", {}),
+                        }
+                        for tool in tools
+                    ),
+                    key=lambda item: item["name"],
+                )
+                blob_bytes = json.dumps(
+                    projected, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+                self.assertEqual(
+                    payload["schema_hash"],
+                    "sha256:" + hashlib.sha256(blob_bytes).hexdigest()[:16],
+                )
+                contract = sorted(
+                    (
+                        {"name": item["name"], "inputSchema": item["inputSchema"]}
+                        for item in projected
+                    ),
+                    key=lambda item: item["name"],
+                )
+                contract_bytes = json.dumps(
+                    contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+                self.assertEqual(
+                    payload["contract_hash"],
+                    "sha256:" + hashlib.sha256(contract_bytes).hexdigest()[:16],
+                )
+                # Pinned vectors for the 12-tool server (2026-12-27, #41).
+                # contract_hash depends only on name+inputSchema and is
+                # environment-independent; descriptions (and therefore
+                # schema_hash) are dedented at compile time on Python >= 3.13,
+                # so the schema_hash vector is pinned for that case only.
+                if len(tools) == 12:
+                    self.assertEqual(payload["contract_hash"], "sha256:e2c7eba053673e5d")
+                    if sys.version_info >= (3, 13):
+                        self.assertEqual(
+                            payload["schema_hash"], "sha256:d87dd79a6e7d76d6"
+                        )
+
+    def test_server_version_and_schema_hash_projection(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+        # server_version is read from pyproject.toml (single source of truth).
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(server.__version__, pyproject["project"]["version"])
+
+        tmp_pyproject = self.base / "proj" / "pyproject.toml"
+        tmp_pyproject.parent.mkdir(parents=True)
+        tmp_pyproject.write_text(
+            '[project]\nname = "okf-mcp-server"\nversion = "9.9.9"\n', encoding="utf-8"
+        )
+        self.assertEqual(server.read_project_version(tmp_pyproject), "9.9.9")
+        with mock.patch.object(
+            server.importlib_metadata,
+            "version",
+            side_effect=server.importlib_metadata.PackageNotFoundError("missing"),
+        ):
+            self.assertEqual(
+                server.read_project_version(self.base / "missing.toml"), "unknown"
+            )
+            self.assertEqual(server.read_project_version(tmp_pyproject), "9.9.9")
+
+        # Fixed projection on a fixture tool list: pinned canonical hashes.
+        class _Tool:
+            def __init__(self, name, description, parameters, **extra):
+                self.name = name
+                self.description = description
+                self.parameters = parameters
+                for key, value in extra.items():
+                    setattr(self, key, value)
+
+        class _Manager:
+            def __init__(self, tools):
+                self._tools = tools
+
+            def list_tools(self):
+                return list(self._tools)
+
+        class _Server:
+            def __init__(self, tools):
+                self._tool_manager = _Manager(tools)
+
+        fixture = [
+            _Tool(
+                "zeta_tool",
+                "Second tool (Finnish: ääkköset).",
+                {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "limit": {"type": "integer", "default": 5},
+                    },
+                },
+                title="should be stripped",
+                annotations={"readOnlyHint": True},
+            ),
+            _Tool("alpha_tool", "First tool.", {"type": "object", "properties": {}}),
+        ]
+        schema_hash, contract_hash = server.tools_schema_hashes(_Server(fixture))
+        self.assertEqual(schema_hash, "sha256:216bd3820681820a")
+        self.assertEqual(contract_hash, "sha256:33c6069439acd656")
+        # Order-independent; extra per-tool fields stripped by the fixed projection.
+        self.assertEqual(
+            server.tools_schema_hashes(_Server(list(reversed(fixture)))),
+            (schema_hash, contract_hash),
+        )
+        # A description edit moves schema_hash but not contract_hash.
+        edited = [
+            _Tool(
+                "alpha_tool",
+                "First tool (reworded).",
+                {"type": "object", "properties": {}},
+            ),
+            _Tool(
+                "zeta_tool",
+                "Second tool (Finnish: ääkköset).",
+                {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "limit": {"type": "integer", "default": 5},
+                    },
+                },
+            ),
+        ]
+        edited_schema, edited_contract = server.tools_schema_hashes(_Server(edited))
+        self.assertNotEqual(edited_schema, schema_hash)
+        self.assertEqual(edited_contract, contract_hash)
+        # A schema change moves both hashes.
+        schema_changed = [
+            _Tool(
+                "alpha_tool",
+                "First tool.",
+                {"type": "object", "properties": {"new": {"type": "string"}}},
+            ),
+            _Tool(
+                "zeta_tool",
+                "Second tool (Finnish: ääkköset).",
+                {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "limit": {"type": "integer", "default": 5},
+                    },
+                },
+            ),
+        ]
+        changed_schema, changed_contract = server.tools_schema_hashes(
+            _Server(schema_changed)
+        )
+        self.assertNotEqual(changed_schema, schema_hash)
+        self.assertNotEqual(changed_contract, contract_hash)
+
+        # HEALTH_DETAIL=full adds git sha/branch/build date to the payload.
+        detail = server.build_health_payload(
+            detail=True,
+            build_details={
+                "git_sha": "abc1234",
+                "git_branch": "main",
+                "build_date": "2026-12-27T12:00:00+00:00",
+            },
+        )
+        self.assertEqual(detail["git_sha"], "abc1234")
+        self.assertEqual(detail["git_branch"], "main")
+        self.assertEqual(detail["build_date"], "2026-12-27T12:00:00+00:00")
+        self.assertNotIn("git_sha", server.build_health_payload(detail=False))
+        # Hashes are computed once at startup and reused by /health.
+        self.assertEqual(
+            server.build_health_payload()["schema_hash"], server.TOOLS_SCHEMA_HASH
+        )
+        self.assertEqual(
+            server.build_health_payload()["contract_hash"], server.TOOLS_CONTRACT_HASH
+        )
+
+    def test_okf_bundles_reports_acl_scoped_stats(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+            reset_bundle_stats_cache()
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                bundles = self._tool_payload(server.okf_bundles())["bundles"]
+                by_name = {b["name"]: b for b in bundles}
+                # ACL: only granted bundles appear, with no existence leak for others.
+                self.assertEqual(set(by_name), {"proj", "standards"})
+                for entry in bundles:
+                    self.assertEqual(
+                        set(entry),
+                        {
+                            "name",
+                            "access",
+                            "default",
+                            "description",
+                            "document_count",
+                            "archived_count",
+                            "last_updated",
+                            "log_truncated",
+                        },
+                    )
+                std = by_name["standards"]
+                std_audit = self._tool_payload(server.okf_audit(bundle="standards"))
+                self.assertEqual(std["document_count"], 1)
+                self.assertEqual(std["document_count"], std_audit["document_count"])
+                self.assertEqual(std["archived_count"], 0)
+                self.assertIsNone(std["last_updated"])
+                self.assertFalse(std["log_truncated"])
+
+                written = self._tool_payload(
+                    server.okf_write(bundle="proj", title="Proj One", content="Body.")
+                )
+                proj = next(
+                    b
+                    for b in self._tool_payload(server.okf_bundles())["bundles"]
+                    if b["name"] == "proj"
+                )
+                self.assertEqual(proj["document_count"], 1)
+                self.assertEqual(
+                    proj["last_updated"],
+                    self._tool_payload(server.okf_log(bundle="proj"))["entries"][0].split()[1],
+                )
+                audit_proj = self._tool_payload(server.okf_audit(bundle="proj"))
+                self.assertEqual(proj["document_count"], audit_proj["document_count"])
+
+                self._tool_payload(server.okf_delete(bundle="proj", path=written["path"]))
+                proj_after = next(
+                    b
+                    for b in self._tool_payload(server.okf_bundles())["bundles"]
+                    if b["name"] == "proj"
+                )
+                audit_after = self._tool_payload(server.okf_audit(bundle="proj"))
+                self.assertEqual(proj_after["document_count"], audit_after["document_count"])
+                self.assertEqual(proj_after["archived_count"], 1)
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-b")
+            try:
+                names = [
+                    b["name"] for b in self._tool_payload(server.okf_bundles())["bundles"]
+                ]
+                self.assertEqual(names, ["personal", "standards"])
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
