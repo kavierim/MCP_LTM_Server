@@ -17,9 +17,11 @@ from mcp.types import CallToolResult, TextContent
 from config import AgentProfile, BundleConfig, ConfigError, ConfigManager, ServerConfig
 from okf_store import (
     OKF_VERSION,
+    READ_MANY_MAX_BYTES,
     RECOMMENDED_TYPES,
     OKFConflictError,
     OKFError,
+    OKFImportConflictError,
     OKFNotFoundError,
     OKFSecurityError,
     OKFStaleVersionError,
@@ -123,6 +125,9 @@ def _error_code(exc: OKFError) -> str:
         # Optimistic-concurrency precondition (expected_etag / expected_updated_at)
         # no longer matches the stored document: the caller must re-read and retry.
         return "stale_version"
+    if isinstance(exc, OKFImportConflictError):
+        # Whole-batch import rejection (destination conflict, duplicate target).
+        return "conflict"
     if isinstance(exc, OKFConflictError):
         # A move whose destination is already occupied is a state conflict;
         # duplicate writes are reported as 'exists'.
@@ -136,7 +141,11 @@ def _error_code(exc: OKFError) -> str:
 
 def _error_result(exc: OKFError) -> CallToolResult:
     """Return a tool error as an MCP isError result with a structured payload."""
-    payload = {"error": {"code": _error_code(exc), "message": str(exc)}}
+    error: dict = {"code": _error_code(exc), "message": str(exc)}
+    details = getattr(exc, "details", None)
+    if details:
+        error["details"] = details
+    payload = {"error": error}
     return CallToolResult(
         content=[TextContent(type="text", text=_json(payload))],
         structured_content=payload,
@@ -216,15 +225,27 @@ def okf_bundles() -> CallToolResult:
 
 
 @mcp.tool()
-def okf_browse(bundle: Optional[str] = None, scope: str = "") -> CallToolResult:
+def okf_browse(
+    bundle: Optional[str] = None,
+    scope: str = "",
+    include_body: bool = False,
+    max_bytes: int = READ_MANY_MAX_BYTES,
+) -> CallToolResult:
     """
     Read a bundle's index.md (root or subdirectory scope) and list folders/documents.
     'unindexed_documents' lists documents in the scope that are not linked from its index.md.
     Use this first to understand the structure of an OKF bundle before searching or writing.
+
+    With include_body=True each 'documents' entry also carries 'body' and 'etag' (same
+    values as okf_read), so one call yields the whole working set; the response then adds
+    a top-level 'truncated' flag. Serialized document entries are capped at max_bytes
+    (default and hard cap 1048576 = 1 MiB; values are clamped to 1..1048576): an entry
+    whose body does not fit keeps its metadata but carries 'body': null. With
+    include_body=False (default) the output is unchanged.
     """
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
-        return _ok_result(store.browse(scope))
+        return _ok_result(store.browse(scope, include_body=include_body, max_bytes=max_bytes))
     except OKFError as exc:
         return _error_result(exc)
 
@@ -311,6 +332,36 @@ def okf_read(bundle: str, path: str) -> CallToolResult:
     try:
         _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
         return _ok_result(store.read(path))
+    except OKFError as exc:
+        return _error_result(exc)
+
+
+@mcp.tool()
+def okf_read_many(
+    paths: List[str],
+    bundle: Optional[str] = None,
+    max_bytes: int = READ_MANY_MAX_BYTES,
+) -> CallToolResult:
+    """
+    Batch-read several OKF documents from one bundle in a single call (same ACL as okf_read,
+    read-only, no side effects). Instead of one round-trip per document, pass up to 50
+    paths (bundle-relative, e.g. from okf_browse) and get them all back at once.
+
+    Each entry of 'items' has the exact shape of an okf_read result ('bundle', 'path',
+    'title', 'frontmatter', 'frontmatter_error', 'body', 'links', 'etag', 'updated_at'),
+    in request order; duplicate paths are read once. A missing, denied, reserved or
+    unreadable path does not fail the call: it yields an entry in 'errors'
+    ({path, code, message} with code 'not_found' | 'access_denied' | 'validation').
+
+    Limits: at most 50 paths per call (extras are reported in 'errors' with code
+    'limit_exceeded') and at most max_bytes (default and hard cap 1048576 = 1 MiB,
+    clamped to 1..1048576) of JSON-serialized items; an item that does not fit is
+    skipped with error code 'truncated'. Any cap hit sets 'truncated': true. The
+    response also reports 'limits' ({max_paths, max_bytes}) and 'count'.
+    """
+    try:
+        _agent, _bcfg, store = _resolve_bundle(bundle, require_write=False)
+        return _ok_result(store.read_many(paths, max_bytes=max_bytes))
     except OKFError as exc:
         return _error_result(exc)
 
@@ -520,8 +571,8 @@ def okf_restore(
     'path' must point at a document under '_archive/'. By default the file returns to its original
     path (the archive path without the '_archive/' prefix); pass 'to_path' to restore it elsewhere.
     If the destination already exists the call fails with error code 'conflict' and writes nothing,
-    unless overwrite=True. Archive frontmatter markers ('status', 'archived_at', 'archived_reason')
-    are removed, 'created_at' is kept and 'updated_at' is bumped.
+    unless overwrite=True. Archive frontmatter markers ('status', 'archived_at', 'archived_reason',
+    'replaced_by') are removed, 'created_at' is kept and 'updated_at' is bumped.
     Live documents still linking at the archived path are reported in 'incoming_links'; by default
     (rewrite_incoming=True) those links are rewritten back to the restored live path and listed in
     'rewritten_back' / 'incoming_files_updated' (set rewrite_incoming=False to only report them).
@@ -548,12 +599,51 @@ def okf_restore(
 
 
 @mcp.tool()
-def okf_log(bundle: Optional[str] = None, limit: int = 20) -> CallToolResult:
-    """Read the most recent entries from a bundle's log.md."""
+def okf_log(
+    bundle: Optional[str] = None,
+    limit: int = 20,
+    offset: int = 0,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    since_seq: Optional[int] = None,
+    path_prefix: Optional[str] = None,
+    action: Optional[str] = None,
+) -> CallToolResult:
+    """
+    Read entries from a bundle's log.md, newest first.
+
+    Returns the legacy raw 'entries' list plus structured 'items':
+    {seq, ts, agent, action, path, from_path, to_path, reason, raw}. 'seq' is a
+    per-bundle monotonically increasing counter written on each new log line
+    ('[seq=N]'); use it as a stable cursor for polling via 'since_seq' (returns
+    entries with seq > since_seq) even when timestamps collide within a second.
+
+    Filters: 'since' / 'until' (inclusive ISO-8601 date or datetime compared against
+    the entry timestamp, falling back to its date heading; date-only 'until' covers
+    the whole day), 'path_prefix' (matches path, from_path or to_path — so both sides
+    of a MOVE/RESTORE match), and 'action' (case-insensitive: WRITE, OVERWRITE,
+    UPDATE, MOVE, ARCHIVE, DELETE, RESTORE, REINDEX).
+
+    Paging: 'offset' + 'limit' (clamped 1..100). The response carries 'total',
+    'count', 'offset', 'limit', 'has_more' and 'next_offset'. 'has_more' only means
+    another page exists — it never implies lost data. 'log_truncated' and
+    'resync_required' stay false for normal paging; they turn true only when an
+    explicit 'since_seq' cursor is below the retained log window (history was
+    trimmed) or the log has no parseable seqs, in which case the caller should
+    reload without 'since_seq'.
+    """
     try:
         _agent, bcfg, store = _resolve_bundle(bundle, require_write=False)
-        entries = store.read_log(limit=limit)
-        return _ok_result({"bundle": bcfg.name, "count": len(entries), "entries": entries})
+        page = store.read_log_page(
+            limit=limit,
+            offset=offset,
+            since=since,
+            until=until,
+            since_seq=since_seq,
+            path_prefix=path_prefix,
+            action=action,
+        )
+        return _ok_result({"bundle": bcfg.name, **page})
     except OKFError as exc:
         return _error_result(exc)
 
@@ -609,6 +699,96 @@ def okf_reindex(
                 prune_empty=prune_empty,
             )
         )
+    except OKFError as exc:
+        return _error_result(exc)
+
+
+@mcp.tool()
+def okf_import(
+    source_dir: str = "",
+    bundle: Optional[str] = None,
+    scope: str = "",
+    doc_type: str = "note",
+    overwrite: bool = False,
+    dry_run: bool = True,
+    import_id: Optional[str] = None,
+) -> CallToolResult:
+    """
+    Bulk-import a plain Markdown folder (e.g. an Obsidian vault or docs/ tree) into
+    an OKF bundle as valid documents (requires 'rw' access).
+
+    'source_dir' is relative to the bundle root ('' = the bundle root itself); an
+    absolute path must resolve inside the bundle root or one of the directories
+    listed in server.import_roots. The folder structure is mirrored under 'scope'.
+
+    Per Markdown file: 'title' from the first H1 (fallback: filename), 'type' from
+    'doc_type' (default note) unless already set, 'description' from the first
+    paragraph, 'created_at'/'updated_at' from the file's mtime (UTC ISO-8601).
+    Ordinary frontmatter keys (tags, aliases, custom fields) are preserved;
+    server-owned keys (status, archived_at, archived_reason, replaced_by,
+    generated, created_at, updated_at, import_id) and identity/ACL/lifecycle-like
+    keys are stripped. Hidden folders (.obsidian, .git), _archive/, symlinks,
+    reserved names (index.md, log.md), and non-Markdown files are never imported.
+
+    Files are planned in deterministic path order and hashed ('content_hash').
+    Any destination conflict (existing path, duplicate target, blocked path)
+    rejects the whole batch with error code 'conflict' and writes nothing unless
+    overwrite=True; the error details carry the same response shape as the dry
+    run ('would_create' / 'would_overwrite' / 'would_skip' / 'conflicts').
+
+    Dry run is the default: it returns the same response shape as a real run and
+    writes nothing. A real run writes the documents, stores a reversible batch
+    manifest under _archive/imports/<import_id>.json (returned as
+    'manifest_path'; undo with okf_import_revert), refreshes the auto-index blocks
+    for every touched scope (and parent scopes), and appends IMPORT entries to
+    log.md. Pass 'import_id' to name the batch (1-64 letters, digits, '_' or '-');
+    otherwise one is generated.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        _agent, cfg = _get_ctx()
+        result = store.import_markdown_folder(
+            agent.name,
+            source_dir=source_dir,
+            scope=scope,
+            doc_type=doc_type,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            import_id=import_id,
+            allowed_roots=cfg.import_roots,
+        )
+        return _ok_result(result)
+    except OKFError as exc:
+        return _error_result(exc)
+
+
+@mcp.tool()
+def okf_import_revert(
+    import_id: str,
+    bundle: Optional[str] = None,
+    dry_run: bool = True,
+) -> CallToolResult:
+    """
+    Revert a previous okf_import batch (requires 'rw' access).
+
+    Documents created by the batch are archived to _archive/<path> with archive
+    markers (recoverable with okf_restore); documents overwritten by the batch
+    are restored from their pre-import backups. Files modified or removed since
+    the import are skipped ('modified_since_import' / 'missing') instead of
+    being clobbered. Auto-index blocks are refreshed and a REVERT_IMPORT entry is
+    appended to log.md. A batch can be reverted only once.
+
+    Dry run is the default and reports 'would_restore' / 'would_archive' /
+    'would_skip' without writing; pass dry_run=False to apply.
+    """
+    try:
+        agent, _bcfg, store = _resolve_bundle(bundle, require_write=True)
+        result = store.revert_import(
+            agent.name,
+            import_id=import_id,
+            dry_run=dry_run,
+        )
+        return _ok_result(result)
     except OKFError as exc:
         return _error_result(exc)
 

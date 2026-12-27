@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -15,14 +16,18 @@ if str(ROOT) not in sys.path:
 
 from config import BundleConfig, ConfigError, load_config
 from okf_store import (
+    ARCHIVE_MARKER_FIELDS,
     AUTO_END,
     AUTO_START,
     OKFConflictError,
     OKFError,
+    OKFImportConflictError,
     OKFNotFoundError,
     OKFSecurityError,
     OKFStaleVersionError,
     OKFStore,
+    RESERVED_NAMES,
+    SERVER_OWNED_FRONTMATTER_KEYS,
     document_etag,
     normalize_rel_path,
     parse_document,
@@ -79,6 +84,49 @@ agents:
         self.assertEqual(auth.name, "agent-a")
         self.assertFalse(auth.can_write("standards"))
         self.assertTrue(auth.can_write("proj"))
+
+    def test_import_roots_config(self) -> None:
+        cfg_path = self._write_cfg(
+            """
+server:
+  import_roots:
+    - "./vault"
+    - "./other-src"
+bundles:
+  b1:
+    path: "./b1"
+agents: {}
+"""
+        )
+        cfg = load_config(cfg_path)
+        self.assertEqual(cfg.import_roots, (self.base / "vault", self.base / "other-src"))
+
+        bad_path = self._write_cfg(
+            """
+server:
+  import_roots: "./vault"
+bundles:
+  b1:
+    path: "./b1"
+agents: {}
+"""
+        )
+        with self.assertRaises(ConfigError):
+            load_config(bad_path)
+
+        bad_entry = self._write_cfg(
+            """
+server:
+  import_roots:
+    - ""
+bundles:
+  b1:
+    path: "./b1"
+agents: {}
+"""
+        )
+        with self.assertRaises(ConfigError):
+            load_config(bad_entry)
 
     def test_rejects_overlapping_bundles(self) -> None:
         cfg_path = self._write_cfg(
@@ -266,8 +314,8 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(
             self.store.read_log(limit=5),
             [
-                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note",
-                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note",
+                "- 2026-12-26T11:30:00Z [agent-b] WRITE global/second-note.md — Second Note [seq=2]",
+                "- 2026-12-26T10:00:00Z [agent-a] WRITE global/first-note.md — First Note [seq=1]",
             ],
         )
 
@@ -281,8 +329,8 @@ class TestOKFStore(unittest.TestCase):
         self.assertLess(log_txt.index("## 2026-12-25"), log_txt.index("- 2026-12-25T09:00:00Z [agent-a] WRITE"))
         self.assertLess(log_txt.index("## 2026-12-26"), log_txt.index("- 2026-12-26T09:00:00Z [agent-a] WRITE"))
         entries = self.store.read_log(limit=10)
-        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note")
-        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note")
+        self.assertEqual(entries[0], "- 2026-12-26T09:00:00Z [agent-a] WRITE global/new-note.md — New Note [seq=2]")
+        self.assertEqual(entries[1], "- 2026-12-25T09:00:00Z [agent-a] WRITE global/old-note.md — Old Note [seq=1]")
 
     def test_log_append_on_legacy_flat_log_adds_today_heading(self) -> None:
         self._write_log("- 2026-12-24T08:00:00Z [agent-a] WRITE global/legacy.md\n")
@@ -316,6 +364,271 @@ class TestOKFStore(unittest.TestCase):
                 "stale_documents",
             }.issubset(report.keys())
         )
+
+    def test_log_items_structured_seq_and_actions(self) -> None:
+        self.store.write("agent-a", title="Alpha", content="One.", scope="notes")
+        self.store.write("agent-b", title="Beta", content="Two.", scope="notes")
+        self.store.update("agent-a", rel_path="notes/alpha.md", content="More.", mode="append")
+        self.store.move("agent-b", from_path="notes/beta.md", to_path="archive-zone/beta-renamed.md")
+        self.store.delete(
+            "agent-a", rel_path="notes/alpha.md", mode="archive", reason="Superseded"
+        )
+        self.store.restore("agent-b", path="_archive/notes/alpha.md")
+
+        page = self.store.read_log_page(limit=20)
+        items = page["items"]
+        self.assertEqual([i["seq"] for i in items], [6, 5, 4, 3, 2, 1])
+        self.assertEqual(page["entries"], [i["raw"] for i in items])
+        self.assertEqual(page["total"], 6)
+        self.assertEqual(page["count"], 6)
+        self.assertFalse(page["has_more"])
+        self.assertIsNone(page["next_offset"])
+        self.assertFalse(page["log_truncated"])
+        self.assertFalse(page["resync_required"])
+        for item in items:
+            self.assertIsNotNone(item["ts"])
+            self.assertTrue(item["raw"].endswith(f"[seq={item['seq']}]"))
+            self.assertEqual(
+                set(item.keys()),
+                {"seq", "ts", "agent", "action", "path", "from_path", "to_path", "reason", "raw"},
+            )
+
+        by_action = {i["action"]: i for i in items}
+        self.assertEqual(by_action["WRITE"]["path"], "notes/alpha.md")
+        self.assertEqual(by_action["WRITE"]["agent"], "agent-a")
+        self.assertEqual(by_action["UPDATE"]["path"], "notes/alpha.md")
+        self.assertEqual(by_action["MOVE"]["from_path"], "notes/beta.md")
+        self.assertEqual(by_action["MOVE"]["to_path"], "archive-zone/beta-renamed.md")
+        self.assertEqual(by_action["MOVE"]["path"], "archive-zone/beta-renamed.md")
+        self.assertEqual(by_action["ARCHIVE"]["path"], "notes/alpha.md")
+        self.assertEqual(by_action["ARCHIVE"]["to_path"], "_archive/notes/alpha.md")
+        self.assertEqual(by_action["ARCHIVE"]["reason"], "Superseded")
+        restore_item = by_action["RESTORE"]
+        self.assertEqual(restore_item["agent"], "agent-b")
+        self.assertEqual(restore_item["from_path"], "_archive/notes/alpha.md")
+        self.assertEqual(restore_item["to_path"], "notes/alpha.md")
+        self.assertEqual(restore_item["path"], "notes/alpha.md")
+
+        # RESTORE is a first-class action value and path_prefix matches both sides.
+        restores = self.store.read_log_page(limit=20, action="RESTORE")
+        self.assertEqual([i["seq"] for i in restores["items"]], [6])
+        by_archive_path = self.store.read_log_page(limit=20, path_prefix="_archive/notes/alpha.md")
+        self.assertEqual([i["action"] for i in by_archive_path["items"]], ["RESTORE", "ARCHIVE"])
+
+    def test_log_filters_time_path_action_and_since_seq(self) -> None:
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T10:00:00Z"):
+            self.store.write("agent-a", title="Same Second One", content="A.", scope="proj")
+            self.store.write("agent-b", title="Same Second Two", content="B.", scope="proj")
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T11:00:00Z"):
+            self.store.update(
+                "agent-a", rel_path="proj/same-second-one.md", content="A2.", mode="replace"
+            )
+            self.store.move(
+                "agent-b",
+                from_path="proj/same-second-two.md",
+                to_path="other/moved-two.md",
+            )
+
+        # Duplicate-second entries stay distinct by seq and are both returned.
+        same_second = self.store.read_log_page(
+            limit=20, since="2026-12-26T10:00:00Z", until="2026-12-26T10:00:00Z"
+        )
+        self.assertEqual([i["seq"] for i in same_second["items"]], [2, 1])
+        self.assertEqual({i["ts"] for i in same_second["items"]}, {"2026-12-26T10:00:00Z"})
+
+        # Cursor: since_seq returns only entries after the cursor (no drops/dups).
+        after_one = self.store.read_log_page(limit=20, since_seq=1)
+        self.assertEqual([i["seq"] for i in after_one["items"]], [4, 3, 2])
+        after_three = self.store.read_log_page(limit=20, since_seq=3)
+        self.assertEqual([i["seq"] for i in after_three["items"]], [4])
+
+        # Time range filters are inclusive; date-only until covers the whole day.
+        since_page = self.store.read_log_page(limit=20, since="2026-12-26T10:30:00Z")
+        self.assertEqual([i["seq"] for i in since_page["items"]], [4, 3])
+        until_day = self.store.read_log_page(limit=20, until="2026-12-26")
+        self.assertEqual(until_day["total"], 4)
+        early = self.store.read_log_page(limit=20, until="2026-12-25")
+        self.assertEqual(early["items"], [])
+        self.assertEqual(early["entries"], [])
+        self.assertEqual(early["total"], 0)
+
+        # path_prefix matches both sides of a move and directory prefixes.
+        moved_old = self.store.read_log_page(limit=20, path_prefix="proj/same-second-two.md")
+        self.assertEqual([i["seq"] for i in moved_old["items"]], [4, 2])
+        moved_new = self.store.read_log_page(limit=20, path_prefix="other/")
+        self.assertEqual([i["seq"] for i in moved_new["items"]], [4])
+        directory = self.store.read_log_page(limit=20, path_prefix="proj")
+        self.assertEqual([i["seq"] for i in directory["items"]], [4, 3, 2, 1])
+
+        # action filter is case-insensitive.
+        updates = self.store.read_log_page(limit=20, action="update")
+        self.assertEqual([i["action"] for i in updates["items"]], ["UPDATE"])
+        self.assertEqual(updates["items"][0]["path"], "proj/same-second-one.md")
+        moves = self.store.read_log_page(limit=20, action="MOVE")
+        self.assertEqual([i["seq"] for i in moves["items"]], [4])
+        restores = self.store.read_log_page(limit=20, action="RESTORE")
+        self.assertEqual(restores["items"], [])
+
+        with self.assertRaises(OKFError):
+            self.store.read_log_page(since="not-a-date")
+        with self.assertRaises(OKFError):
+            self.store.read_log_page(since_seq="abc")  # type: ignore[arg-type]
+
+    def test_log_paging_and_truncation_flags(self) -> None:
+        for idx in range(5):
+            with mock.patch("okf_store._utc_now_iso", return_value=f"2026-12-26T10:00:0{idx}Z"):
+                self.store.write(
+                    "agent-a", title=f"Page Note {idx}", content=f"Body {idx}.", scope="p"
+                )
+        page1 = self.store.read_log_page(limit=2, offset=0)
+        self.assertEqual([i["seq"] for i in page1["items"]], [5, 4])
+        self.assertEqual(page1["total"], 5)
+        self.assertEqual(page1["count"], 2)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["next_offset"], 2)
+        # More pages exist, but nothing was lost: log_truncated stays False.
+        self.assertFalse(page1["log_truncated"])
+        self.assertFalse(page1["resync_required"])
+
+        page2 = self.store.read_log_page(limit=2, offset=2)
+        self.assertEqual([i["seq"] for i in page2["items"]], [3, 2])
+        self.assertTrue(page2["has_more"])
+        self.assertEqual(page2["next_offset"], 4)
+
+        page3 = self.store.read_log_page(limit=2, offset=4)
+        self.assertEqual([i["seq"] for i in page3["items"]], [1])
+        self.assertFalse(page3["has_more"])
+        self.assertIsNone(page3["next_offset"])
+        self.assertFalse(page3["log_truncated"])
+        self.assertFalse(page3["resync_required"])
+
+        beyond = self.store.read_log_page(limit=2, offset=99)
+        self.assertEqual(beyond["items"], [])
+        self.assertEqual(beyond["count"], 0)
+        self.assertFalse(beyond["has_more"])
+        self.assertFalse(beyond["log_truncated"])
+        self.assertFalse(beyond["resync_required"])
+
+        # Paging applies after filters, and limit is clamped to 100.
+        filtered = self.store.read_log_page(limit=1, offset=1, action="WRITE")
+        self.assertEqual([i["seq"] for i in filtered["items"]], [4])
+        self.assertEqual(filtered["total"], 5)
+        clamps = self.store.read_log_page(limit=1000)
+        self.assertEqual(clamps["limit"], 100)
+        self.assertEqual(clamps["total"], 5)
+
+    def test_log_truncation_flags_only_for_trimmed_history_cursor(self) -> None:
+        for idx in range(5):
+            with mock.patch("okf_store._utc_now_iso", return_value=f"2026-12-26T10:00:0{idx}Z"):
+                self.store.write(
+                    "agent-a", title=f"Trim Note {idx}", content=f"Body {idx}.", scope="trim"
+                )
+        full = self.store.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in full["items"]], [5, 4, 3, 2, 1])
+        self.assertFalse(full["log_truncated"])
+        self.assertFalse(full["resync_required"])
+        # Untrimmed log: any cursor is servable, even at/below 0.
+        inside = self.store.read_log_page(limit=10, since_seq=0)
+        self.assertFalse(inside["log_truncated"])
+        self.assertFalse(inside["resync_required"])
+
+        # Simulate trimmed history: retain only seq 3..5 in log.md.
+        kept = []
+        for line in (self.root / "log.md").read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                match = re.search(r"\[seq=(\d+)\]", stripped)
+                if match and int(match.group(1)) >= 3:
+                    kept.append(stripped)
+        self.assertEqual(len(kept), 3)
+        self._write_log("## 2026-12-26\n" + "\n".join(kept) + "\n")
+
+        trimmed = self.store.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in trimmed["items"]], [5, 4, 3])
+        # Without an explicit since_seq a trimmed log is not truncated for the caller.
+        self.assertFalse(trimmed["log_truncated"])
+        self.assertFalse(trimmed["resync_required"])
+
+        # Cursor below the retained window -> truncated + resync_required.
+        lost = self.store.read_log_page(limit=10, since_seq=0)
+        self.assertEqual([i["seq"] for i in lost["items"]], [5, 4, 3])
+        self.assertTrue(lost["log_truncated"])
+        self.assertTrue(lost["resync_required"])
+        lost_one = self.store.read_log_page(limit=10, since_seq=1)
+        self.assertTrue(lost_one["log_truncated"])
+        self.assertTrue(lost_one["resync_required"])
+
+        # Cursor at min_retained_seq - 1 can be served completely.
+        exact = self.store.read_log_page(limit=10, since_seq=2)
+        self.assertEqual([i["seq"] for i in exact["items"]], [5, 4, 3])
+        self.assertFalse(exact["log_truncated"])
+        self.assertFalse(exact["resync_required"])
+
+    def test_log_empty_bundle_and_legacy_headings(self) -> None:
+        empty = self.store.read_log_page(limit=10)
+        self.assertEqual(empty["entries"], [])
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["total"], 0)
+        self.assertEqual(empty["count"], 0)
+        self.assertFalse(empty["has_more"])
+        self.assertIsNone(empty["next_offset"])
+        self.assertFalse(empty["log_truncated"])
+        self.assertFalse(empty["resync_required"])
+
+        self._write_log(
+            "## 2026-12-24\n"
+            "- first heading-only entry\n"
+            "- second heading-only entry\n"
+        )
+        page = self.store.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in page["items"]], [2, 1])
+        self.assertEqual([i["ts"] for i in page["items"]], ["2026-12-24", "2026-12-24"])
+        self.assertIsNone(page["items"][0]["action"])
+        self.assertIsNone(page["items"][0]["agent"])
+        self.assertIsNone(page["items"][0]["path"])
+        by_date = self.store.read_log_page(limit=10, since="2026-12-24", until="2026-12-24")
+        self.assertEqual(len(by_date["items"]), 2)
+        self.assertEqual(self.store.read_log_page(limit=10, since="2026-12-25")["items"], [])
+        self.assertEqual(self.store.read_log_page(limit=10, action="WRITE")["items"], [])
+
+        # Appends continue legacy numbering and seq persists across store restarts.
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:00:00Z"):
+            self.store.write("agent-a", title="Fresh Note", content="Fresh.", scope="global")
+        restarted = OKFStore(BundleConfig(name="test", path=self.root, description="Test bundle"))
+        with mock.patch("okf_store._utc_now_iso", return_value="2026-12-26T09:05:00Z"):
+            restarted.write("agent-b", title="After Restart", content="More.", scope="global")
+        page = restarted.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in page["items"]], [4, 3, 2, 1])
+        self.assertEqual(page["items"][0]["action"], "WRITE")
+        self.assertEqual(page["items"][0]["agent"], "agent-b")
+        self.assertEqual(page["items"][1]["agent"], "agent-a")
+
+    def test_log_seq_unique_under_concurrent_writes(self) -> None:
+        import threading
+
+        errors = []
+
+        def writer(n: int) -> None:
+            try:
+                self.store.write(
+                    f"agent-{n}",
+                    title=f"Concurrent {n}",
+                    content=f"Body {n}.",
+                    scope="conc",
+                )
+            except Exception as exc:  # pragma: no cover - failure diagnostics
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            self.fail(f"concurrent writes failed: {errors!r}")
+        page = self.store.read_log_page(limit=100)
+        self.assertEqual(page["total"], 8)
+        self.assertEqual(sorted(i["seq"] for i in page["items"]), list(range(1, 9)))
 
     def test_update_preserves_unknown_keys_and_appends_before_related(self) -> None:
         self.store.write("agent-a", title="Base Note", content="Target.", scope="global")
@@ -651,10 +964,27 @@ class TestOKFStore(unittest.TestCase):
         log_txt = (self.root / "log.md").read_text(encoding="utf-8")
         self.assertIn(f"## {restore_ts[:10]}", log_txt)
         expected_entry = (
-            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md"
+            f"- {restore_ts} [agent-b] RESTORE _archive/notes/target.md -> notes/target.md [seq=4]"
         )
         self.assertIn(expected_entry, log_txt)
         self.assertEqual(self.store.read_log(limit=1), [expected_entry])
+
+    def test_restore_clears_all_archive_markers_from_shared_constant(self) -> None:
+        self.store.write("agent-a", title="New", content="New.", scope="g")
+        self.store.write("agent-a", title="Old", content="Old.", scope="o")
+        self.store.delete(
+            "agent-a",
+            rel_path="o/old.md",
+            mode="archive",
+            reason="Merge",
+            replace_links_with="g/new.md",
+        )
+        archived = self.store.read("_archive/o/old.md")["frontmatter"]
+        self.assertTrue(set(ARCHIVE_MARKER_FIELDS).issubset(archived))
+        self.store.restore("agent-a", path="_archive/o/old.md")
+        fm = self.store.read("o/old.md")["frontmatter"]
+        for key in ARCHIVE_MARKER_FIELDS:
+            self.assertNotIn(key, fm)
 
     def test_restore_conflict_leaves_both_files_untouched_and_overwrite_replaces(self) -> None:
         self.store.write("agent-a", title="Target", content="Original body.", scope="notes")
@@ -1336,6 +1666,135 @@ class TestOKFStore(unittest.TestCase):
         legacy = self.store.read("legacy-version.md")
         self.assertEqual(legacy["updated_at"], "2023-11-14T22:13:20Z")
         self.assertRegex(legacy["etag"], r"^sha256:[0-9a-f]{16}$")
+
+    # --- Batch reads (issue #35) ---
+
+    def test_read_many_batch_matches_individual_reads_and_reports_errors(self) -> None:
+        self.store.write("agent-a", title="Alpha Doc", content="Alpha body.", scope="notes", slug="alpha")
+        self.store.write("agent-a", title="Beta Doc", content="Beta body.", scope="notes", slug="beta")
+        log_before = (self.root / "log.md").read_text(encoding="utf-8")
+        index_before = (self.root / "index.md").read_text(encoding="utf-8")
+
+        paths = [
+            "notes/beta.md",
+            "notes/missing.md",
+            "notes/alpha.md",
+            "../../escape.md",
+            "notes/alpha.md",  # duplicate: read once
+        ]
+        result = self.store.read_many(paths)
+
+        self.assertEqual(result["bundle"], "test")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual([item["path"] for item in result["items"]], ["notes/beta.md", "notes/alpha.md"])
+        # Same payload shape and values as individual okf_read calls.
+        self.assertEqual(result["items"][0], self.store.read("notes/beta.md"))
+        self.assertEqual(result["items"][1], self.store.read("notes/alpha.md"))
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["limits"], {"max_paths": 50, "max_bytes": 1024 * 1024})
+        self.assertEqual(
+            [(err["path"], err["code"]) for err in result["errors"]],
+            [("notes/missing.md", "not_found"), ("../../escape.md", "access_denied")],
+        )
+        for err in result["errors"]:
+            self.assertTrue(err["message"])
+
+        # Read-only and side-effect free: log.md and index.md untouched.
+        self.assertEqual((self.root / "log.md").read_text(encoding="utf-8"), log_before)
+        self.assertEqual((self.root / "index.md").read_text(encoding="utf-8"), index_before)
+        # Empty request is valid and empty.
+        empty = self.store.read_many([])
+        self.assertEqual(empty["count"], 0)
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["errors"], [])
+        self.assertFalse(empty["truncated"])
+
+    def test_read_many_caps_paths_bytes_and_is_deterministic(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        for i in range(55):
+            (self.root / f"doc-{i:02d}.md").write_text(
+                f"---\ntype: note\ntitle: Doc {i:02d}\ndescription: d\n---\n\nBody {i:02d}.\n",
+                encoding="utf-8",
+            )
+        paths = [f"doc-{i:02d}.md" for i in range(55)]
+
+        capped = self.store.read_many(paths)
+        self.assertTrue(capped["truncated"])
+        self.assertEqual(capped["count"], 50)
+        self.assertEqual([item["path"] for item in capped["items"]], paths[:50])
+        self.assertEqual([err["path"] for err in capped["errors"]], paths[50:])
+        self.assertTrue(all(err["code"] == "limit_exceeded" for err in capped["errors"]))
+        # Deterministic: the same request yields the identical subset.
+        self.assertEqual(capped, self.store.read_many(paths))
+
+        # Byte cap: whole items only, deterministic, skipped items reported.
+        one = self.store.read_many(["doc-00.md"])
+        item_bytes = len(json.dumps(one["items"][0], ensure_ascii=False).encode("utf-8"))
+        budget = item_bytes * 2 + 10
+        byte_capped = self.store.read_many(paths[:4], max_bytes=budget)
+        self.assertTrue(byte_capped["truncated"])
+        self.assertEqual(byte_capped["count"], 2)
+        self.assertEqual([item["path"] for item in byte_capped["items"]], ["doc-00.md", "doc-01.md"])
+        self.assertEqual([err["code"] for err in byte_capped["errors"]], ["truncated", "truncated"])
+        self.assertEqual(byte_capped["limits"]["max_bytes"], budget)
+        self.assertEqual(byte_capped, self.store.read_many(paths[:4], max_bytes=budget))
+
+        # max_bytes and max_paths are clamped to their hard caps.
+        clamped = self.store.read_many(["doc-00.md"], max_paths=999, max_bytes=10**9)
+        self.assertEqual(clamped["limits"], {"max_paths": 50, "max_bytes": 1024 * 1024})
+        self.assertEqual(clamped["count"], 1)
+        self.assertFalse(clamped["truncated"])
+
+    def test_browse_include_body_and_default_response_unchanged(self) -> None:
+        self.store.write("agent-a", title="Root One", content="First body.", slug="root-one")
+        self.store.write("agent-a", title="Root Two", content="Second body.", slug="root-two")
+        self.store.write("agent-a", title="Nested", content="Nested body.", scope="sub", slug="nested")
+
+        default_view = self.store.browse("")
+        self.assertEqual(default_view, self.store.browse("", include_body=False))
+        self.assertEqual(
+            set(default_view.keys()),
+            {
+                "bundle",
+                "scope",
+                "exists",
+                "has_index",
+                "index",
+                "folders",
+                "documents",
+                "unindexed_documents",
+            },
+        )
+        self.assertEqual([doc["path"] for doc in default_view["documents"]], ["root-one.md", "root-two.md"])
+        for doc in default_view["documents"]:
+            self.assertEqual(set(doc.keys()), {"path", "type", "title", "description"})
+
+        with_bodies = self.store.browse("", include_body=True)
+        self.assertFalse(with_bodies["truncated"])
+        self.assertEqual(
+            {k: v for k, v in with_bodies.items() if k not in ("documents", "truncated")},
+            {k: v for k, v in default_view.items() if k != "documents"},
+        )
+        docs = {doc["path"]: doc for doc in with_bodies["documents"]}
+        for rel in ("root-one.md", "root-two.md"):
+            full = self.store.read(rel)
+            self.assertEqual(docs[rel]["body"], full["body"])
+            self.assertEqual(docs[rel]["etag"], full["etag"])
+            self.assertEqual(docs[rel]["title"], full["title"])
+            self.assertEqual(docs[rel]["type"], full["frontmatter"]["type"])
+            self.assertEqual(docs[rel]["description"], str(full["frontmatter"].get("description", "")))
+
+        # Byte cap: metadata and etag stay, body becomes null, truncated is set.
+        tiny = self.store.browse("", include_body=True, max_bytes=1)
+        self.assertTrue(tiny["truncated"])
+        self.assertEqual([doc["path"] for doc in tiny["documents"]], ["root-one.md", "root-two.md"])
+        self.assertTrue(all(doc["body"] is None for doc in tiny["documents"]))
+        self.assertTrue(all(doc["etag"] for doc in tiny["documents"]))
+        self.assertEqual(tiny, self.store.browse("", include_body=True, max_bytes=1))
+        # A subdirectory scope works the same way.
+        scope_view = self.store.browse("sub", include_body=True)
+        self.assertEqual(len(scope_view["documents"]), 1)
+        self.assertIn("Nested body.", scope_view["documents"][0]["body"])
 
     def test_update_honours_expected_etag_and_updated_at(self) -> None:
         self.store.write("agent-a", title="Concurrent Update", content="Body v1.", scope="oc")
@@ -2125,6 +2584,653 @@ class TestOKFStore(unittest.TestCase):
             self.store.delete("agent-a", rel_path="keep.md", mode="bogus", dry_run=True)
         self.assertTrue((self.root / "keep.md").is_file())
 
+    def _seed_import_source(self, src: Path) -> Path:
+        (src / "Sub Folder").mkdir(parents=True)
+        (src / ".obsidian").mkdir()
+        (src / ".git").mkdir()
+        (src / "Note One.md").write_text(
+            "# Source One\n\nSource body.\n", encoding="utf-8"
+        )
+        (src / "Sub Folder" / "Deep Note.md").write_text(
+            "---\ntags: [alpha, beta]\ntype: Reference\ncustom_key: keep me\n---\n\n"
+            "Body paragraph for the deep note.\n\n## Details\n\nMore text.\n",
+            encoding="utf-8",
+        )
+        (src / "no-heading.md").write_text(
+            "Just a paragraph without a heading.\n", encoding="utf-8"
+        )
+        old = src / "2024-01-02_Old.md"
+        old.write_text("# Old Note\n\nOld body.\n", encoding="utf-8")
+        old_ts = 1704164645.0  # 2024-01-02T03:04:05Z
+        os.utime(old, (old_ts, old_ts))
+        (src / ".obsidian" / "hidden.md").write_text("# Hidden\n", encoding="utf-8")
+        (src / ".git" / "head.md").write_text("# Git\n", encoding="utf-8")
+        (src / "image.png").write_bytes(b"\x89PNG\r\n")
+        (src / "index.md").write_text(
+            "# Manual index that must not be imported\n", encoding="utf-8"
+        )
+        (src / "log.md").write_text("# Manual log that must not be imported\n", encoding="utf-8")
+        (src / "_archive").mkdir()
+        (src / "_archive" / "old.md").write_text("# Archived note\n", encoding="utf-8")
+        (src / "bad.md").write_text(
+            "---\ntitle: [unclosed\n---\n\nBroken.\n", encoding="utf-8"
+        )
+        return src
+
+    def _seed_existing_import_target(self) -> Path:
+        existing = self.root / "imported" / "Note One.md"
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_text(
+            "---\ntype: note\ntitle: Existing Title\ndescription: Keep me.\n"
+            'created_at: "2020-01-01T00:00:00Z"\nupdated_at: "2020-01-01T00:00:00Z"\n---\n\n'
+            "# Existing body\n",
+            encoding="utf-8",
+        )
+        return existing
+
+    def test_import_markdown_folder_dry_run_then_clean_audit(self) -> None:
+        vault = Path(self._tmp.name) / "vault"
+        self._seed_import_source(vault)
+
+        plan = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imported",
+            doc_type="howto",
+            dry_run=True,
+            import_id="batch-clean",
+            allowed_roots=[vault],
+        )
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(plan["import_id"], "batch-clean")
+        self.assertEqual(plan["source_dir"], str(vault.resolve()))
+        self.assertEqual(plan["conflicts"], [])
+        self.assertEqual(
+            [e["path"] for e in plan["would_create"]],
+            [
+                "imported/2024-01-02_Old.md",
+                "imported/no-heading.md",
+                "imported/Note One.md",
+                "imported/Sub Folder/Deep Note.md",
+            ],
+        )
+        skip_reasons = {e["path"]: e["reason"] for e in plan["would_skip"]}
+        self.assertEqual(skip_reasons["imported/index.md"], "reserved_name")
+        self.assertEqual(skip_reasons["imported/log.md"], "reserved_name")
+        self.assertTrue(skip_reasons["imported/bad.md"].startswith("invalid_frontmatter"))
+        self.assertNotIn("imported/.obsidian/hidden.md", skip_reasons)
+        self.assertNotIn("imported/.git/head.md", skip_reasons)
+        self.assertNotIn("imported/image.png", skip_reasons)
+        self.assertNotIn("imported/_archive/old.md", skip_reasons)
+        self.assertRegex(plan["content_hash"], r"^[0-9a-f]{64}$")
+        # Dry run is deterministic: same input -> same order and content hash.
+        plan2 = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imported",
+            doc_type="howto",
+            dry_run=True,
+            import_id="batch-clean",
+            allowed_roots=[vault],
+        )
+        self.assertEqual(plan2["content_hash"], plan["content_hash"])
+        self.assertEqual(
+            [e["path"] for e in plan2["would_create"]],
+            [e["path"] for e in plan["would_create"]],
+        )
+        # Dry run writes nothing at all
+        self.assertFalse((self.root / "imported" / "no-heading.md").exists())
+        self.assertFalse((self.root / "imported" / "index.md").exists())
+        self.assertFalse((self.root / "log.md").exists())
+        self.assertFalse((self.root / "_archive" / "imports" / "batch-clean.json").exists())
+        self.assertEqual(plan["created"], [])
+        self.assertEqual(plan["overwritten"], [])
+        self.assertEqual(plan["skipped"], [])
+        self.assertIsNone(plan["manifest_path"])
+        self.assertFalse(plan["index_updated"])
+        self.assertEqual(plan["log_entries"], 0)
+
+        res = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imported",
+            doc_type="howto",
+            dry_run=False,
+            import_id="batch-clean",
+            allowed_roots=[vault],
+        )
+        # Dry run and real run return the same response shape.
+        self.assertEqual(set(res.keys()), set(plan.keys()))
+        self.assertFalse(res["dry_run"])
+        self.assertEqual(res["content_hash"], plan["content_hash"])
+        self.assertEqual(
+            [e["path"] for e in res["created"]],
+            [e["path"] for e in plan["would_create"]],
+        )
+        self.assertEqual(res["overwritten"], [])
+        self.assertEqual(res["conflicts"], [])
+        skip_reasons = {e["path"]: e["reason"] for e in res["skipped"]}
+        self.assertEqual(skip_reasons["imported/index.md"], "reserved_name")
+        self.assertEqual(skip_reasons["imported/log.md"], "reserved_name")
+        self.assertTrue(skip_reasons["imported/bad.md"].startswith("invalid_frontmatter"))
+        self.assertTrue(res["index_updated"])
+        self.assertEqual(res["log_entries"], 4)
+        self.assertEqual(res["manifest_path"], "_archive/imports/batch-clean.json")
+        self.assertTrue((self.root / "_archive" / "imports" / "batch-clean.json").is_file())
+
+        deep = self.store.read("imported/Sub Folder/Deep Note.md")
+        fm = deep["frontmatter"]
+        self.assertEqual(fm["title"], "Deep Note")  # no H1 -> filename fallback
+        self.assertEqual(fm["type"], "reference")  # existing type preserved/normalized
+        self.assertEqual(fm["tags"], ["alpha", "beta"])
+        self.assertEqual(fm["custom_key"], "keep me")
+        self.assertEqual(fm["description"], "Body paragraph for the deep note.")
+        self.assertEqual(fm["import_id"], "batch-clean")
+        self.assertRegex(fm["created_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(fm["updated_at"], fm["created_at"])
+
+        plain = self.store.read("imported/no-heading.md")
+        self.assertEqual(plain["frontmatter"]["title"], "no heading")
+        self.assertEqual(plain["frontmatter"]["type"], "howto")
+        self.assertEqual(
+            plain["frontmatter"]["description"], "Just a paragraph without a heading."
+        )
+
+        old = self.store.read("imported/2024-01-02_Old.md")
+        self.assertEqual(old["frontmatter"]["title"], "Old Note")
+        self.assertEqual(old["frontmatter"]["type"], "howto")
+        self.assertEqual(old["frontmatter"]["created_at"], "2024-01-02T03:04:05Z")
+        self.assertEqual(old["frontmatter"]["updated_at"], "2024-01-02T03:04:05Z")
+
+        audit = self.store.audit()
+        self.assertEqual(audit["unindexed_documents"], [])
+        self.assertEqual(audit["index_stale"], [])
+        self.assertEqual(audit["index_missing_markers"], [])
+        self.assertEqual(audit["frontmatter_issues"], [])
+        self.assertEqual(self.store.browse("imported")["unindexed_documents"], [])
+        self.assertEqual(
+            self.store.browse("imported/Sub Folder")["unindexed_documents"], []
+        )
+
+        hits = self.store.search("deep note")
+        self.assertIn("imported/Sub Folder/Deep Note.md", [h["path"] for h in hits])
+        hits = self.store.search("paragraph without heading")
+        self.assertIn("imported/no-heading.md", [h["path"] for h in hits])
+
+        log_entries = self.store.read_log(limit=10)
+        self.assertEqual(len(log_entries), 4)
+        self.assertTrue(
+            any("[agent-a] IMPORT imported/no-heading.md" in e for e in log_entries)
+        )
+
+    def test_import_whole_batch_conflict_rejected_in_dry_run_and_real_run(self) -> None:
+        vault = Path(self._tmp.name) / "vault"
+        self._seed_import_source(vault)
+        existing = self._seed_existing_import_target()
+        before_existing = existing.read_text(encoding="utf-8")
+        before_tree = self._tree_snapshot()
+
+        for dry_run in (True, False):
+            with self.assertRaises(OKFImportConflictError) as ctx:
+                self.store.import_markdown_folder(
+                    "agent-a",
+                    source_dir=str(vault),
+                    scope="imported",
+                    dry_run=dry_run,
+                    import_id="batch-conflict",
+                    allowed_roots=[vault],
+                )
+            details = ctx.exception.details
+            self.assertTrue(details["rejected"])
+            self.assertEqual(details["dry_run"], dry_run)
+            self.assertEqual(
+                [e["path"] for e in details["would_create"]],
+                [
+                    "imported/2024-01-02_Old.md",
+                    "imported/no-heading.md",
+                    "imported/Sub Folder/Deep Note.md",
+                ],
+            )
+            reasons = {e["path"]: e["reason"] for e in details["would_skip"]}
+            self.assertEqual(reasons["imported/index.md"], "reserved_name")
+            self.assertTrue(reasons["imported/bad.md"].startswith("invalid_frontmatter"))
+            self.assertEqual(
+                details["conflicts"],
+                [
+                    {
+                        "source": "Note One.md",
+                        "path": "imported/Note One.md",
+                        "reason": "exists",
+                    }
+                ],
+            )
+            self.assertEqual(details["created"], [])
+            self.assertEqual(details["overwritten"], [])
+            self.assertIsNone(details["manifest_path"])
+            self.assertFalse(details["index_updated"])
+            # Whole-batch rejection wrote nothing at all.
+            self.assertEqual(self._tree_snapshot(), before_tree)
+            self.assertEqual(existing.read_text(encoding="utf-8"), before_existing)
+            self.assertFalse((self.root / "imported" / "no-heading.md").exists())
+            self.assertFalse((self.root / "log.md").exists())
+            self.assertFalse((self.root / "_archive").exists())
+
+        # overwrite=True is the explicit opt-in
+        plan = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imported",
+            overwrite=True,
+            dry_run=True,
+            import_id="batch-ow",
+            allowed_roots=[vault],
+        )
+        self.assertEqual(plan["conflicts"], [])
+        self.assertEqual(len(plan["would_create"]), 3)
+        self.assertEqual(len(plan["would_overwrite"]), 1)
+        self.assertEqual(
+            [e["path"] for e in plan["would_overwrite"]], ["imported/Note One.md"]
+        )
+
+        res = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imported",
+            overwrite=True,
+            dry_run=False,
+            import_id="batch-ow",
+            allowed_roots=[vault],
+        )
+        self.assertEqual(len(res["created"]), 3)
+        self.assertEqual([e["path"] for e in res["overwritten"]], ["imported/Note One.md"])
+        self.assertEqual(res["content_hash"], plan["content_hash"])
+        self.assertEqual(res["log_entries"], 4)
+        self.assertTrue(
+            (
+                self.root
+                / "_archive"
+                / "imports"
+                / "batch-ow"
+                / "imported"
+                / "Note One.md"
+            ).is_file()
+        )
+        doc = self.store.read("imported/Note One.md")
+        self.assertEqual(doc["frontmatter"]["title"], "Source One")
+        # Existing created_at preserved, updated_at bumped to the import time
+        self.assertEqual(doc["frontmatter"]["created_at"], "2020-01-01T00:00:00Z")
+        self.assertNotEqual(doc["frontmatter"]["updated_at"], "2020-01-01T00:00:00Z")
+        self.assertRegex(
+            doc["frontmatter"]["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        )
+        self.assertEqual(doc["frontmatter"]["import_id"], "batch-ow")
+        self.assertIn("Source body.", doc["body"])
+
+    def test_import_shared_constants_and_sanitizes_untrusted_frontmatter(self) -> None:
+        # Single shared lists for server-owned keys and reserved names.
+        self.assertEqual(RESERVED_NAMES, {"index.md", "log.md", "_archive"})
+        self.assertTrue(
+            {
+                "status",
+                "archived_at",
+                "archived_reason",
+                "replaced_by",
+                "generated",
+                "created_at",
+                "updated_at",
+                "import_id",
+            }.issubset(SERVER_OWNED_FRONTMATTER_KEYS)
+        )
+        self.assertEqual(
+            set(ARCHIVE_MARKER_FIELDS),
+            {"status", "archived_at", "archived_reason", "replaced_by"},
+        )
+
+        vault = Path(self._tmp.name) / "vault"
+        vault.mkdir()
+        tainted = vault / "tainted.md"
+        tainted.write_text(
+            "---\n"
+            "title: Tainted\n"
+            "type: note\n"
+            "tags: [keep]\n"
+            "aliases: [Alias]\n"
+            "custom_key: keep me\n"
+            "status: archived\n"
+            "archived_at: '1999-01-01T00:00:00Z'\n"
+            "archived_reason: forged\n"
+            "replaced_by: other.md\n"
+            "generated: forged\n"
+            "created_at: '1999-01-01T00:00:00Z'\n"
+            "updated_at: '1999-01-01T00:00:00Z'\n"
+            "import_id: forged\n"
+            "owner: attacker\n"
+            "owner_id: x\n"
+            "acl: read\n"
+            "agent_id: evil\n"
+            "x-acl: write\n"
+            "superseded_by: x.md\n"
+            "---\n\n# Tainted\n\nBody text.\n",
+            encoding="utf-8",
+        )
+        os.utime(tainted, (1704164645.0, 1704164645.0))
+        (vault / "index.md").write_text("# Manual index\n", encoding="utf-8")
+        (vault / "log.md").write_text("# Manual log\n", encoding="utf-8")
+
+        plan = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imp",
+            dry_run=True,
+            import_id="batch-strip",
+            allowed_roots=[vault],
+        )
+        self.assertEqual([e["path"] for e in plan["would_create"]], ["imp/tainted.md"])
+        entry = plan["would_create"][0]
+        self.assertEqual(
+            set(entry["stripped_keys"]),
+            {
+                "status",
+                "archived_at",
+                "archived_reason",
+                "replaced_by",
+                "generated",
+                "created_at",
+                "updated_at",
+                "import_id",
+                "owner",
+                "owner_id",
+                "acl",
+                "agent_id",
+                "x-acl",
+                "superseded_by",
+            },
+        )
+        reasons = {e["path"]: e["reason"] for e in plan["would_skip"]}
+        self.assertEqual(reasons["imp/index.md"], "reserved_name")
+        self.assertEqual(reasons["imp/log.md"], "reserved_name")
+
+        self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault),
+            scope="imp",
+            dry_run=False,
+            import_id="batch-strip",
+            allowed_roots=[vault],
+        )
+        fm = self.store.read("imp/tainted.md")["frontmatter"]
+        self.assertEqual(fm["title"], "Tainted")
+        self.assertEqual(fm["type"], "note")
+        self.assertEqual(fm["tags"], ["keep"])
+        self.assertEqual(fm["aliases"], ["Alias"])
+        self.assertEqual(fm["custom_key"], "keep me")
+        self.assertEqual(fm["description"], "Body text.")
+        self.assertEqual(fm["created_at"], "2024-01-02T03:04:05Z")
+        self.assertEqual(fm["updated_at"], "2024-01-02T03:04:05Z")
+        self.assertEqual(fm["import_id"], "batch-strip")
+        for forbidden in (
+            "status",
+            "archived_at",
+            "archived_reason",
+            "replaced_by",
+            "generated",
+            "owner",
+            "owner_id",
+            "acl",
+            "agent_id",
+            "x-acl",
+            "superseded_by",
+        ):
+            self.assertNotIn(forbidden, fm)
+        # Reserved source names were never imported; only auto-index/log were written.
+        index_text = (self.root / "imp" / "index.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- okf:auto-index:start -->", index_text)
+        self.assertNotIn("Manual index", index_text)
+        log_text = (self.root / "log.md").read_text(encoding="utf-8")
+        self.assertNotIn("Manual log", log_text)
+
+    def test_import_overwrite_preserves_created_at_and_reverts_cleanly(self) -> None:
+        created_src = Path(self._tmp.name) / "created_src"
+        (created_src / "nested").mkdir(parents=True)
+        (created_src / "fresh.md").write_text("# Fresh\n\nFresh body.\n", encoding="utf-8")
+        (created_src / "nested" / "deep.md").write_text("# Deep\n\nDeep body.\n", encoding="utf-8")
+
+        res1 = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(created_src),
+            scope="imp",
+            dry_run=False,
+            import_id="batch-create",
+            allowed_roots=[created_src],
+        )
+        self.assertEqual(len(res1["created"]), 2)
+
+        ow_src = Path(self._tmp.name) / "ow_src"
+        ow_src.mkdir()
+        (ow_src / "legacy.md").write_text("# New Legacy\n\nNew body.\n", encoding="utf-8")
+        existing = self.root / "imp2" / "legacy.md"
+        existing.parent.mkdir(parents=True)
+        existing.write_text(
+            "---\ntype: note\ntitle: Old Legacy\ndescription: Old.\n"
+            'created_at: "2020-01-01T00:00:00Z"\nupdated_at: "2020-01-01T00:00:00Z"\n---\n\n'
+            "# Old Legacy\n\nOld body.\n",
+            encoding="utf-8",
+        )
+        original_text = existing.read_text(encoding="utf-8")
+        res2 = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(ow_src),
+            scope="imp2",
+            overwrite=True,
+            dry_run=False,
+            import_id="batch-overwrite",
+            allowed_roots=[ow_src],
+        )
+        self.assertEqual(len(res2["overwritten"]), 1)
+        self.assertEqual(
+            self.store.read("imp2/legacy.md")["frontmatter"]["title"], "New Legacy"
+        )
+
+        # Dry-run revert reports the plan and changes nothing.
+        before = self._tree_snapshot()
+        plan = self.store.revert_import("agent-a", import_id="batch-create")
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(
+            sorted(e["path"] for e in plan["would_archive"]),
+            ["imp/fresh.md", "imp/nested/deep.md"],
+        )
+        self.assertEqual(self._tree_snapshot(), before)
+
+        reverted = self.store.revert_import(
+            "agent-a", import_id="batch-create", dry_run=False
+        )
+        self.assertEqual(
+            sorted(e["path"] for e in reverted["archived"]),
+            ["imp/fresh.md", "imp/nested/deep.md"],
+        )
+        self.assertFalse((self.root / "imp" / "fresh.md").exists())
+        self.assertFalse((self.root / "imp" / "nested" / "deep.md").exists())
+        archived_copy = self.store.read("_archive/imp/fresh.md")
+        self.assertEqual(archived_copy["frontmatter"]["status"], "archived")
+        self.assertIn(
+            "import batch-create reverted", archived_copy["frontmatter"]["archived_reason"]
+        )
+        # Revert is okf_restore-style: the archived copy can be restored live again.
+        self.store.restore("agent-a", path="_archive/imp/fresh.md")
+        self.assertTrue((self.root / "imp" / "fresh.md").is_file())
+        audit = self.store.audit()
+        self.assertEqual(audit["unindexed_documents"], [])
+        self.assertEqual(audit["index_stale"], [])
+
+        # A batch cannot be reverted twice.
+        with self.assertRaises(OKFError) as ctx:
+            self.store.revert_import("agent-a", import_id="batch-create", dry_run=False)
+        self.assertIn("already reverted", str(ctx.exception))
+
+        # Overwritten batch: original content comes back from the backup.
+        reverted2 = self.store.revert_import(
+            "agent-a", import_id="batch-overwrite", dry_run=False
+        )
+        self.assertEqual([e["path"] for e in reverted2["restored"]], ["imp2/legacy.md"])
+        self.assertEqual(existing.read_text(encoding="utf-8"), original_text)
+        self.assertFalse(
+            (
+                self.root
+                / "_archive"
+                / "imports"
+                / "batch-overwrite"
+                / "imp2"
+                / "legacy.md"
+            ).exists()
+        )
+        self.assertIn("REVERT_IMPORT", "\n".join(self.store.read_log(limit=10)))
+
+    def test_import_revert_skips_modified_files_and_rejects_duplicate_targets(self) -> None:
+        src = Path(self._tmp.name) / "src"
+        src.mkdir()
+        (src / "mod.md").write_text("# Mod\n\nOriginal body.\n", encoding="utf-8")
+        (src / "keep.md").write_text("# Keep\n\nKeep body.\n", encoding="utf-8")
+        res = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(src),
+            scope="imp",
+            dry_run=False,
+            import_id="batch-mod",
+            allowed_roots=[src],
+        )
+        self.assertEqual(len(res["created"]), 2)
+        self.store.update("agent-a", rel_path="imp/mod.md", content="Edited after import.")
+        reverted = self.store.revert_import("agent-a", import_id="batch-mod", dry_run=False)
+        self.assertEqual([e["path"] for e in reverted["archived"]], ["imp/keep.md"])
+        self.assertEqual(
+            reverted["skipped"],
+            [{"path": "imp/mod.md", "action": "created", "reason": "modified_since_import"}],
+        )
+        self.assertTrue((self.root / "imp" / "mod.md").is_file())
+        self.assertIn("Edited after import.", self.store.read("imp/mod.md")["body"])
+
+        for bad_id in ("../evil", "", "bad id!", "a/b"):
+            with self.assertRaises(OKFError):
+                self.store.revert_import("agent-a", import_id=bad_id)
+        with self.assertRaises(OKFNotFoundError):
+            self.store.revert_import("agent-a", import_id="missing-batch")
+
+        # Duplicate target (case-insensitive) rejects the whole batch.
+        dup = Path(self._tmp.name) / "dup"
+        dup.mkdir()
+        (dup / "Note.md").write_text("# Note A\n", encoding="utf-8")
+        (dup / "note.md").write_text("# Note B\n", encoding="utf-8")
+        for overwrite in (False, True):
+            with self.assertRaises(OKFImportConflictError) as ctx:
+                self.store.import_markdown_folder(
+                    "agent-a",
+                    source_dir=str(dup),
+                    scope="dup",
+                    overwrite=overwrite,
+                    dry_run=True,
+                    allowed_roots=[dup],
+                )
+            self.assertEqual(
+                ctx.exception.details["conflicts"][0]["reason"], "duplicate_target"
+            )
+
+        # Invalid explicit import_id is a validation error surfaced in dry run too.
+        for bad_id in ("../evil", "", "bad id!"):
+            with self.assertRaises(OKFError) as ctx:
+                self.store.import_markdown_folder(
+                    "agent-a", source_dir=str(src), dry_run=True, import_id=bad_id
+                )
+            self.assertNotIsInstance(ctx.exception, OKFImportConflictError)
+
+        # A non-reverted manifest id cannot be reused for a new batch.
+        self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(src),
+            scope="imp3",
+            dry_run=False,
+            import_id="batch-live",
+            allowed_roots=[src],
+        )
+        with self.assertRaises(OKFImportConflictError) as ctx:
+            self.store.import_markdown_folder(
+                "agent-a",
+                source_dir=str(src),
+                scope="imp4",
+                dry_run=True,
+                import_id="batch-live",
+                allowed_roots=[src],
+            )
+        self.assertEqual(
+            ctx.exception.details["conflicts"],
+            [
+                {
+                    "source": str(src.resolve()),
+                    "path": "_archive/imports/batch-live.json",
+                    "reason": "import_id_exists",
+                }
+            ],
+        )
+
+    def test_import_source_security_and_allowed_roots(self) -> None:
+        vault = Path(self._tmp.name) / "vault"
+        (vault / "notes").mkdir(parents=True)
+        (vault / "notes" / "note.md").write_text("# Note\n\nBody.\n", encoding="utf-8")
+        secret = Path(self._tmp.name) / "secret.md"
+        secret.write_text("# Secret\n\nMust not be imported.\n", encoding="utf-8")
+        os.symlink(secret, vault / "notes" / "link.md")
+        # A symlink to a file inside the source is skipped too (no implicity copies).
+        os.symlink(vault / "notes" / "note.md", vault / "notes" / "alias.md")
+
+        # Outside the bundle root and not in allowed_roots -> security error
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder("agent-a", source_dir=str(vault))
+        # Explicitly allowed root works; symlinks are ignored
+        res = self.store.import_markdown_folder(
+            "agent-a",
+            source_dir=str(vault / "notes"),
+            scope="imported",
+            dry_run=False,
+            allowed_roots=[vault],
+        )
+        self.assertEqual([e["path"] for e in res["created"]], ["imported/note.md"])
+        self.assertFalse((self.root / "imported" / "link.md").exists())
+        self.assertFalse((self.root / "imported" / "alias.md").exists())
+
+        # Traversal, reserved source/target, and missing source are rejected
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder("agent-a", source_dir="../vault")
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder("agent-a", source_dir="_archive")
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder(
+                "agent-a", source_dir=str(self.root / "_archive"), dry_run=True
+            )
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder("agent-a", source_dir="index.md")
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder(
+                "agent-a", source_dir=str(vault), scope="_archive", allowed_roots=[vault]
+            )
+        with self.assertRaises(OKFSecurityError):
+            self.store.import_markdown_folder(
+                "agent-a", source_dir=str(vault), scope="log.md", allowed_roots=[vault]
+            )
+        with self.assertRaises(OKFNotFoundError):
+            self.store.import_markdown_folder("agent-a", source_dir="missing")
+        with self.assertRaises(OKFNotFoundError):
+            self.store.import_markdown_folder(
+                "agent-a", source_dir=str(vault / "nope"), allowed_roots=[vault]
+            )
+
+        # A source folder inside the bundle root needs no allowed_roots entry
+        staging = self.root / "staging"
+        staging.mkdir(parents=True)
+        (staging / "Staged.md").write_text("# Staged\n\nStaged body.\n", encoding="utf-8")
+        inside = self.store.import_markdown_folder(
+            "agent-a", source_dir="staging", scope="imported", dry_run=False
+        )
+        self.assertEqual(inside["source_dir"], "staging")
+        self.assertEqual([e["path"] for e in inside["created"]], ["imported/Staged.md"])
 
 class TestServerACLIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -2133,6 +3239,9 @@ class TestServerACLIntegration(unittest.TestCase):
         self.cfg_path = self.base / "config.yaml"
         self.cfg_path.write_text(
             """
+server:
+  import_roots:
+    - "./import_src"
 bundles:
   standards:
     path: "./b_standards"
@@ -2343,7 +3452,34 @@ agents:
                 ok = server.okf_log(bundle="proj")
                 self.assertFalse(ok.is_error)
                 self.assertIsNone(ok.structured_content)
-                self.assertIn("entries", self._tool_payload(ok))
+                ok_payload = self._tool_payload(ok)
+                self.assertIn("entries", ok_payload)
+                self.assertIn("items", ok_payload)
+                self.assertEqual(ok_payload["entries"], [i["raw"] for i in ok_payload["items"]])
+                self.assertGreaterEqual(ok_payload["total"], 1)
+                self.assertIn("has_more", ok_payload)
+                self.assertIn("log_truncated", ok_payload)
+
+                filtered = server.okf_log(
+                    bundle="proj", action="write", path_prefix="moves/move-source.md"
+                )
+                self.assertFalse(filtered.is_error)
+                filtered_payload = self._tool_payload(filtered)
+                self.assertTrue(filtered_payload["items"])
+                self.assertTrue(all(i["action"] == "WRITE" for i in filtered_payload["items"]))
+                self.assertTrue(
+                    all(i["path"] == "moves/move-source.md" for i in filtered_payload["items"])
+                )
+
+                paged = server.okf_log(bundle="proj", limit=1, offset=0)
+                paged_payload = self._tool_payload(paged)
+                self.assertEqual(paged_payload["count"], 1)
+                self.assertEqual(paged_payload["limit"], 1)
+                self.assertEqual(paged_payload["offset"], 0)
+
+                bad = server.okf_log(bundle="proj", since="yesterday")
+                self.assertTrue(bad.is_error)
+                self.assertEqual(self._tool_payload(bad)["error"]["code"], "validation")
             finally:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
@@ -2702,6 +3838,7 @@ agents:
             import server
 
             importlib.reload(server)
+
             agent_tok, cfg_tok = self._set_agent(server, "agent-a")
             proj = self.base / "b_proj"
 
@@ -2805,6 +3942,77 @@ agents:
                 server._agent_ctx.reset(agent_tok)
                 server._config_ctx.reset(cfg_tok)
 
+    def test_okf_read_many_and_browse_include_body_over_mcp(self) -> None:
+        import importlib
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                w1 = self._tool_payload(server.okf_write(title="Proj One", content="One body."))
+                w2 = self._tool_payload(server.okf_write(title="Proj Two", content="Two body."))
+                paths = [w2["path"], "nope.md", w1["path"]]
+
+                many = server.okf_read_many(bundle="proj", paths=paths)
+                self.assertFalse(many.is_error)
+                payload = self._tool_payload(many)
+                self.assertEqual(payload["count"], 2)
+                self.assertEqual([item["path"] for item in payload["items"]], [w2["path"], w1["path"]])
+                self.assertEqual(
+                    payload["items"][0],
+                    self._tool_payload(server.okf_read(bundle="proj", path=w2["path"])),
+                )
+                self.assertEqual(
+                    payload["items"][1],
+                    self._tool_payload(server.okf_read(bundle="proj", path=w1["path"])),
+                )
+                self.assertEqual(
+                    [(err["path"], err["code"]) for err in payload["errors"]],
+                    [("nope.md", "not_found")],
+                )
+                self.assertFalse(payload["truncated"])
+
+                # ro bundles are readable; ungranted bundles are a top-level error.
+                ro = server.okf_read_many(bundle="standards", paths=["coding.md"])
+                self.assertFalse(ro.is_error)
+                self.assertEqual(self._tool_payload(ro)["count"], 1)
+                denied = server.okf_read_many(bundle="personal", paths=["x.md"])
+                self.assertTrue(denied.is_error)
+                self.assertEqual(self._tool_payload(denied)["error"]["code"], "not_found")
+
+                # Read-only tool: no log.md entry, bundle files unchanged.
+                log_before = (self.base / "b_proj" / "log.md").read_text(encoding="utf-8")
+                server.okf_read_many(bundle="proj", paths=[w1["path"]])
+                self.assertEqual((self.base / "b_proj" / "log.md").read_text(encoding="utf-8"), log_before)
+
+                # okf_browse without include_body is unchanged; include_body adds body+etag.
+                plain = self._tool_payload(server.okf_browse(bundle="proj"))
+                explicit = self._tool_payload(server.okf_browse(bundle="proj", include_body=False))
+                self.assertEqual(plain, explicit)
+                self.assertNotIn("truncated", plain)
+                self.assertTrue(all("body" not in doc for doc in plain["documents"]))
+                with_bodies = self._tool_payload(server.okf_browse(bundle="proj", include_body=True))
+                self.assertFalse(with_bodies["truncated"])
+                by_path = {doc["path"]: doc for doc in with_bodies["documents"]}
+                full_w1 = self._tool_payload(server.okf_read(bundle="proj", path=w1["path"]))
+                self.assertEqual(by_path[w1["path"]]["body"], full_w1["body"])
+                self.assertEqual(by_path[w1["path"]]["etag"], full_w1["etag"])
+                self.assertEqual(by_path[w1["path"]]["etag"], w1["etag"])
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
+
     def test_streamable_http_initialize_and_tools_list(self) -> None:
         import importlib
         from fastapi.testclient import TestClient
@@ -2893,7 +4101,7 @@ agents:
                 self.assertEqual(list_resp.status_code, 200, list_resp.text)
                 tools = self._parse_mcp_response(list_resp)["result"]["tools"]
                 names = {tool["name"] for tool in tools}
-                self.assertEqual(len(names), 12)
+                self.assertEqual(len(names), 15)
                 self.assertEqual(
                     names,
                     {
@@ -2901,6 +4109,7 @@ agents:
                         "okf_browse",
                         "okf_search",
                         "okf_read",
+                        "okf_read_many",
                         "okf_write",
                         "okf_update",
                         "okf_move",
@@ -2909,6 +4118,8 @@ agents:
                         "okf_log",
                         "okf_audit",
                         "okf_reindex",
+                        "okf_import",
+                        "okf_import_revert",
                     },
                 )
 
@@ -2925,6 +4136,14 @@ agents:
                     self.assertIs(props["dry_run"].get("default"), False)
                     self.assertNotIn("dry_run", tools_by_name["okf_restore"]["inputSchema"]["properties"])
                 self.assertIn("etag", tools_by_name["okf_read"]["description"])
+                # Batch-read parameters are exposed in the tool schemas.
+                read_many_schema = tools_by_name["okf_read_many"]["inputSchema"]
+                self.assertIn("paths", read_many_schema["properties"])
+                self.assertIn("max_bytes", read_many_schema["properties"])
+                self.assertIn("paths", read_many_schema.get("required", []))
+                browse_props = tools_by_name["okf_browse"]["inputSchema"]["properties"]
+                self.assertIn("include_body", browse_props)
+                self.assertIn("max_bytes", browse_props)
 
                 # Tool calls carry the per-message agent context (ACL per token)
                 session_b = open_session("tok-b")
@@ -2973,6 +4192,165 @@ agents:
                 self.assertEqual(
                     denied_result["structuredContent"]["error"]["code"], "access_denied"
                 )
+
+    def test_okf_import_tool_acl_dry_run_and_clean_bundle(self) -> None:
+        import importlib
+
+        src = self.base / "import_src" / "vault"
+        (src / "nested").mkdir(parents=True)
+        (src / "note.md").write_text(
+            "# Imported Note\n\nHello bulk import.\n", encoding="utf-8"
+        )
+        (src / "nested" / "deep.md").write_text("Deep body text.\n", encoding="utf-8")
+        outside = self.base / "outside" / "note.md"
+        outside.parent.mkdir(parents=True)
+        outside.write_text("# Outside\n\nNope.\n", encoding="utf-8")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_CONFIG_PATH": str(self.cfg_path),
+                "TEST_TOK_A": "tok-a",
+                "TEST_TOK_B": "tok-b",
+            },
+            clear=False,
+        ):
+            import server
+
+            importlib.reload(server)
+
+            agent_tok, cfg_tok = self._set_agent(server, "agent-a")
+            try:
+                # ro bundle is denied
+                denied = server.okf_import(
+                    source_dir=str(src), bundle="standards", dry_run=False
+                )
+                self.assertTrue(denied.is_error)
+                self.assertEqual(
+                    self._tool_payload(denied)["error"]["code"], "access_denied"
+                )
+
+                # Source outside bundle root and outside import_roots is denied
+                blocked = server.okf_import(
+                    source_dir=str(self.base / "outside"), bundle="proj"
+                )
+                self.assertTrue(blocked.is_error)
+                self.assertEqual(
+                    self._tool_payload(blocked)["error"]["code"], "access_denied"
+                )
+
+                # Dry run is the default and writes nothing
+                plan_payload = self._tool_payload(
+                    server.okf_import(
+                        source_dir=str(src),
+                        bundle="proj",
+                        scope="imported",
+                        import_id="tool-batch",
+                    )
+                )
+                self.assertTrue(plan_payload["dry_run"])
+                self.assertEqual(
+                    sorted(e["path"] for e in plan_payload["would_create"]),
+                    ["imported/nested/deep.md", "imported/note.md"],
+                )
+                self.assertFalse(
+                    (self.base / "b_proj" / "imported" / "note.md").exists()
+                )
+
+                real_payload = self._tool_payload(
+                    server.okf_import(
+                        source_dir=str(src),
+                        bundle="proj",
+                        scope="imported",
+                        dry_run=False,
+                        import_id="tool-batch",
+                    )
+                )
+                self.assertEqual(set(real_payload.keys()), set(plan_payload.keys()))
+                self.assertEqual(real_payload["content_hash"], plan_payload["content_hash"])
+                self.assertEqual(len(real_payload["created"]), 2)
+                self.assertTrue(real_payload["index_updated"])
+                self.assertEqual(real_payload["log_entries"], 2)
+                self.assertEqual(real_payload["import_id"], "tool-batch")
+                self.assertEqual(
+                    real_payload["manifest_path"], "_archive/imports/tool-batch.json"
+                )
+
+                # Re-importing without overwrite rejects the whole batch (dry run too).
+                conflict = server.okf_import(
+                    source_dir=str(src), bundle="proj", scope="imported"
+                )
+                self.assertTrue(conflict.is_error)
+                conflict_payload = self._tool_payload(conflict)
+                self.assertEqual(conflict_payload["error"]["code"], "conflict")
+                details = conflict_payload["error"]["details"]
+                self.assertTrue(details["rejected"])
+                self.assertTrue(details["dry_run"])
+                self.assertEqual(
+                    sorted(c["path"] for c in details["conflicts"]),
+                    ["imported/nested/deep.md", "imported/note.md"],
+                )
+
+                browse = self._tool_payload(
+                    server.okf_browse(bundle="proj", scope="imported")
+                )
+                self.assertEqual(browse["unindexed_documents"], [])
+                self.assertEqual([d["path"] for d in browse["documents"]], ["imported/note.md"])
+                self.assertEqual(browse["folders"], ["nested"])
+                nested = self._tool_payload(
+                    server.okf_browse(bundle="proj", scope="imported/nested")
+                )
+                self.assertEqual(nested["unindexed_documents"], [])
+                self.assertEqual(
+                    [d["path"] for d in nested["documents"]],
+                    ["imported/nested/deep.md"],
+                )
+
+                hits = self._tool_payload(server.okf_search(query="bulk import", bundle="proj"))
+                self.assertIn("imported/note.md", [h["path"] for h in hits["results"]])
+
+                audit = self._tool_payload(server.okf_audit(bundle="proj"))
+                self.assertEqual(audit["unindexed_documents"], [])
+                self.assertEqual(audit["index_stale"], [])
+                self.assertEqual(audit["index_missing_markers"], [])
+                self.assertEqual(audit["frontmatter_issues"], [])
+
+                # Revert is an rw tool too, and defaults to a dry run.
+                revert_denied = server.okf_import_revert(
+                    import_id="tool-batch", bundle="standards"
+                )
+                self.assertTrue(revert_denied.is_error)
+                self.assertEqual(
+                    self._tool_payload(revert_denied)["error"]["code"], "access_denied"
+                )
+                revert_plan = self._tool_payload(
+                    server.okf_import_revert(import_id="tool-batch", bundle="proj")
+                )
+                self.assertTrue(revert_plan["dry_run"])
+                self.assertEqual(
+                    sorted(e["path"] for e in revert_plan["would_archive"]),
+                    ["imported/nested/deep.md", "imported/note.md"],
+                )
+                self.assertTrue(
+                    (self.base / "b_proj" / "imported" / "note.md").is_file()
+                )
+                reverted = self._tool_payload(
+                    server.okf_import_revert(
+                        import_id="tool-batch", bundle="proj", dry_run=False
+                    )
+                )
+                self.assertEqual(len(reverted["archived"]), 2)
+                self.assertFalse(
+                    (self.base / "b_proj" / "imported" / "note.md").exists()
+                )
+                self.assertTrue(
+                    (
+                        self.base / "b_proj" / "_archive" / "imported" / "note.md"
+                    ).is_file()
+                )
+            finally:
+                server._agent_ctx.reset(agent_tok)
+                server._config_ctx.reset(cfg_tok)
 
 
 if __name__ == "__main__":

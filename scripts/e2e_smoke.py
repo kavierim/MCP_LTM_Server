@@ -163,11 +163,11 @@ async def battery() -> None:
         tools = await T.session.list_tools()
         names = {t.name for t in tools.tools}
         expected = {
-            "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_write",
-            "okf_update", "okf_move", "okf_delete", "okf_restore", "okf_log",
-            "okf_audit", "okf_reindex",
+            "okf_bundles", "okf_browse", "okf_search", "okf_read", "okf_read_many",
+            "okf_write", "okf_update", "okf_move", "okf_delete", "okf_restore",
+            "okf_log", "okf_audit", "okf_reindex", "okf_import", "okf_import_revert",
         }
-        check(names == expected, "tools/list == 12 okf tools", str(sorted(names)))
+        check(names == expected, "tools/list == 15 okf tools", str(sorted(names)))
         upd = next(t for t in tools.tools if t.name == "okf_update")
         props = upd.input_schema.get("properties", {})
         check(
@@ -187,6 +187,19 @@ async def battery() -> None:
             "offset" in s.input_schema.get("properties", {})
             and "fuzzy" in s.input_schema.get("properties", {}),
             "okf_search schema has offset+fuzzy",
+        )
+        rm_tool = next((t for t in tools.tools if t.name == "okf_read_many"), None)
+        check(
+            rm_tool is not None
+            and "paths" in rm_tool.input_schema.get("properties", {})
+            and "max_bytes" in rm_tool.input_schema.get("properties", {}),
+            "okf_read_many schema has paths+max_bytes",
+        )
+        br_tool = next(t for t in tools.tools if t.name == "okf_browse")
+        check(
+            "include_body" in br_tool.input_schema.get("properties", {})
+            and "max_bytes" in br_tool.input_schema.get("properties", {}),
+            "okf_browse schema has include_body+max_bytes",
         )
 
         b = await T.ok("okf_bundles")
@@ -240,6 +253,29 @@ async def battery() -> None:
         check(
             bool(fm.get("created_at")) and bool(fm.get("updated_at")),
             "write sets created_at/updated_at",
+        )
+
+        # ---------------- batch read: okf_read_many + okf_browse(include_body=True)
+        rm = await T.ok("okf_read_many", bundle="alpha", paths=["first-doc.md", "missing-doc.md"])
+        check(
+            rm["count"] == 1
+            and rm["items"][0] == rd
+            and [(e["path"], e["code"]) for e in rm["errors"]] == [("missing-doc.md", "not_found")]
+            and rm["truncated"] is False,
+            "read_many returns items + per-path error without failing",
+            str(rm)[:300],
+        )
+        brm = await T.ok("okf_browse", bundle="alpha", include_body=True)
+        brm_doc = next(d for d in brm["documents"] if d["path"] == "first-doc.md")
+        bref = await T.ok("okf_browse", bundle="alpha")
+        check(
+            brm["truncated"] is False
+            and brm_doc["body"] == rd["body"]
+            and brm_doc["etag"] == rd["etag"]
+            and all("body" not in d and "etag" not in d for d in bref["documents"])
+            and "truncated" not in bref,
+            "browse include_body adds body+etag; default output unchanged",
+            str(brm_doc)[:200],
         )
 
         aroot = root / "alpha"
@@ -1082,6 +1118,79 @@ async def battery() -> None:
         lg1 = await T.ok("okf_log", bundle="alpha", limit=1)
         check(lg1["count"] == 1, "okf_log limit=1")
 
+        # structured items + seq + filters + paging
+        lg2 = await T.ok("okf_log", bundle="alpha", limit=2)
+        check(
+            len(lg2["items"]) == lg2["count"] == 2
+            and all("seq" in it and "raw" in it and "action" in it for it in lg2["items"])
+            and lg2["entries"] == [it["raw"] for it in lg2["items"]],
+            "okf_log returns structured items alongside entries",
+            str(lg2)[:200],
+        )
+        check(
+            lg2["log_truncated"] is False and lg2["resync_required"] is False,
+            "okf_log paging has_more leaves log_truncated False",
+            str(lg2)[:200],
+        )
+        if lg2["has_more"]:
+            lg2b = await T.ok("okf_log", bundle="alpha", limit=2, offset=lg2["next_offset"])
+            check(
+                lg2b["offset"] == 2
+                and {it["seq"] for it in lg2b["items"]}.isdisjoint(
+                    {it["seq"] for it in lg2["items"]}
+                ),
+                "okf_log offset paging returns a disjoint page",
+                str(lg2b)[:200],
+            )
+        lgw = await T.ok("okf_log", bundle="alpha", limit=50, action="WRITE")
+        check(
+            lgw["count"] > 0 and all(it["action"] == "WRITE" for it in lgw["items"]),
+            "okf_log action filter",
+            str(lgw)[:200],
+        )
+        newest_seq = max(it["seq"] for it in lgw["items"])
+        lgc = await T.ok("okf_log", bundle="alpha", limit=50, since_seq=newest_seq - 1)
+        check(
+            lgc["count"] >= 1 and all(it["seq"] > newest_seq - 1 for it in lgc["items"]),
+            "okf_log since_seq cursor filter",
+            str(lgc)[:200],
+        )
+        # log_truncated/resync_required only signal trimmed history behind since_seq.
+        alpha_log_path = aroot / "log.md"
+        alpha_log_before = alpha_log_path.read_text(encoding="utf-8")
+        alpha_log_path.write_text(
+            "## 2026-12-27\n"
+            "- 2026-12-27T10:00:00Z alpha WRITE trimmed/kept-a.md — Kept A [seq=5]\n"
+            "- 2026-12-27T10:00:01Z alpha WRITE trimmed/kept-b.md — Kept B [seq=6]\n",
+            encoding="utf-8",
+        )
+        try:
+            lgt = await T.ok("okf_log", bundle="alpha", limit=1)
+            check(
+                lgt["has_more"] is True
+                and lgt["log_truncated"] is False
+                and lgt["resync_required"] is False,
+                "okf_log trimmed log paging has_more -> log_truncated False",
+                str(lgt)[:200],
+            )
+            lgt_old = await T.ok("okf_log", bundle="alpha", limit=10, since_seq=0)
+            check(
+                lgt_old["log_truncated"] is True
+                and lgt_old["resync_required"] is True
+                and [it["seq"] for it in lgt_old["items"]] == [6, 5],
+                "okf_log since_seq below retained window -> truncated+resync",
+                str(lgt_old)[:200],
+            )
+            lgt_exact = await T.ok("okf_log", bundle="alpha", limit=10, since_seq=4)
+            check(
+                lgt_exact["log_truncated"] is False
+                and lgt_exact["resync_required"] is False,
+                "okf_log since_seq at retained boundary is complete",
+                str(lgt_exact)[:200],
+            )
+        finally:
+            alpha_log_path.write_text(alpha_log_before, encoding="utf-8")
+
         # ---------------- guest ACL
         bg = await G.ok("okf_bundles")
         check(
@@ -1104,6 +1213,16 @@ async def battery() -> None:
             check(e.get("code") == "access_denied", f"guest denied: {tool}", str(e))
         e = await G.err("okf_read", bundle="alpha", path="first-doc.md")
         check(e.get("code") == "not_found", "guest cannot read alpha", str(e))
+        e = await G.err("okf_read_many", bundle="alpha", paths=["first-doc.md"])
+        check(e.get("code") == "not_found", "guest cannot read_many alpha", str(e))
+        eg = await G.ok("okf_read_many", bundle="shared", paths=["shared-public.md", "absent.md"])
+        check(
+            eg["count"] == 1
+            and eg["items"][0]["path"] == "shared-public.md"
+            and [(x["path"], x["code"]) for x in eg["errors"]] == [("absent.md", "not_found")],
+            "guest read_many shared returns doc + error",
+            str(eg)[:200],
+        )
         sg = await G.ok("okf_search", query="shared", limit=50)
         check(
             all(r["bundle"] == "shared" for r in sg["results"]),
@@ -1142,6 +1261,78 @@ async def battery() -> None:
         except Exception as exc:
             check(False, "symbol-only title handled", str(exc))
 
+        # ---------------- bulk import + revert
+        src = str(root / "import-src")
+        plan_imp = await T.ok(
+            "okf_import",
+            source_dir=src,
+            bundle="alpha",
+            scope="imported",
+            import_id="smoke-import",
+        )
+        check(
+            plan_imp["dry_run"] is True
+            and sorted(e["path"] for e in plan_imp["would_create"])
+            == ["imported/Imported One.md", "imported/nested/Imported Two.md"],
+            "import dry-run plans nested files",
+            str(plan_imp.get("would_create")),
+        )
+        check(
+            not (aroot / "imported" / "Imported One.md").exists(),
+            "import dry-run writes nothing",
+        )
+        real_imp = await T.ok(
+            "okf_import",
+            source_dir=src,
+            bundle="alpha",
+            scope="imported",
+            dry_run=False,
+            import_id="smoke-import",
+        )
+        check(
+            len(real_imp["created"]) == 2
+            and real_imp["manifest_path"] == "_archive/imports/smoke-import.json"
+            and real_imp["content_hash"] == plan_imp["content_hash"],
+            "import real run creates files + manifest",
+            str(real_imp)[:200],
+        )
+        br_imp = await T.ok("okf_browse", bundle="alpha", scope="imported")
+        check(
+            br_imp["unindexed_documents"] == [],
+            "import refreshes auto-index",
+            str(br_imp.get("unindexed_documents")),
+        )
+        e_imp = await T.err(
+            "okf_import", source_dir=src, bundle="alpha", scope="imported"
+        )
+        check(
+            e_imp.get("code") == "conflict"
+            and e_imp.get("details", {}).get("rejected") is True
+            and sorted(c["path"] for c in e_imp.get("details", {}).get("conflicts", []))
+            == ["imported/Imported One.md", "imported/nested/Imported Two.md"],
+            "import conflict rejects whole batch in dry-run",
+            str(e_imp),
+        )
+        rev_plan = await T.ok("okf_import_revert", import_id="smoke-import", bundle="alpha")
+        check(
+            rev_plan["dry_run"] is True and len(rev_plan["would_archive"]) == 2,
+            "import revert dry-run plans both files",
+            str(rev_plan),
+        )
+        rev = await T.ok(
+            "okf_import_revert",
+            import_id="smoke-import",
+            bundle="alpha",
+            dry_run=False,
+        )
+        check(
+            len(rev["archived"]) == 2
+            and not (aroot / "imported" / "Imported One.md").exists()
+            and (aroot / "_archive" / "imported" / "Imported One.md").is_file(),
+            "import revert archives created files",
+            str(rev),
+        )
+
         # final audit on the main bundle stays clean
         au_final = await T.ok("okf_audit", bundle="alpha")
         check(
@@ -1163,6 +1354,8 @@ server:
   host: "127.0.0.1"
   port: {port}
   max_file_bytes: 20000
+  import_roots:
+    - "./import-src"
 
 bundles:
   alpha:
@@ -1208,6 +1401,14 @@ agents:
 def prepare_workspace(root: Path, port: int) -> Path:
     for name in BUNDLE_NAMES:
         (root / name).mkdir(parents=True, exist_ok=True)
+    import_src = root / "import-src"
+    (import_src / "nested").mkdir(parents=True, exist_ok=True)
+    (import_src / "Imported One.md").write_text(
+        "# Imported One\n\nBulk imported body.\n", encoding="utf-8"
+    )
+    (import_src / "nested" / "Imported Two.md").write_text(
+        "# Imported Two\n\nNested imported body.\n", encoding="utf-8"
+    )
     cfg_path = root / "config.yaml"
     cfg_path.write_text(CONFIG_TEMPLATE.format(port=port), encoding="utf-8")
     return cfg_path
