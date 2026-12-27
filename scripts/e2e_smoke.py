@@ -1035,6 +1035,39 @@ async def battery() -> None:
         lg1 = await T.ok("okf_log", bundle="alpha", limit=1)
         check(lg1["count"] == 1, "okf_log limit=1")
 
+        # structured items + seq + filters + paging
+        lg2 = await T.ok("okf_log", bundle="alpha", limit=2)
+        check(
+            len(lg2["items"]) == lg2["count"] == 2
+            and all("seq" in it and "raw" in it and "action" in it for it in lg2["items"])
+            and lg2["entries"] == [it["raw"] for it in lg2["items"]],
+            "okf_log returns structured items alongside entries",
+            str(lg2)[:200],
+        )
+        if lg2["has_more"]:
+            lg2b = await T.ok("okf_log", bundle="alpha", limit=2, offset=lg2["next_offset"])
+            check(
+                lg2b["offset"] == 2
+                and {it["seq"] for it in lg2b["items"]}.isdisjoint(
+                    {it["seq"] for it in lg2["items"]}
+                ),
+                "okf_log offset paging returns a disjoint page",
+                str(lg2b)[:200],
+            )
+        lgw = await T.ok("okf_log", bundle="alpha", limit=50, action="WRITE")
+        check(
+            lgw["count"] > 0 and all(it["action"] == "WRITE" for it in lgw["items"]),
+            "okf_log action filter",
+            str(lgw)[:200],
+        )
+        newest_seq = max(it["seq"] for it in lgw["items"])
+        lgc = await T.ok("okf_log", bundle="alpha", limit=50, since_seq=newest_seq - 1)
+        check(
+            lgc["count"] >= 1 and all(it["seq"] > newest_seq - 1 for it in lgc["items"]),
+            "okf_log since_seq cursor filter",
+            str(lgc)[:200],
+        )
+
         # ---------------- guest ACL
         bg = await G.ok("okf_bundles")
         check(

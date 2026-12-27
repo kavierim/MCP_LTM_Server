@@ -571,12 +571,47 @@ def okf_restore(
 
 
 @mcp.tool()
-def okf_log(bundle: Optional[str] = None, limit: int = 20) -> CallToolResult:
-    """Read the most recent entries from a bundle's log.md."""
+def okf_log(
+    bundle: Optional[str] = None,
+    limit: int = 20,
+    offset: int = 0,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    since_seq: Optional[int] = None,
+    path_prefix: Optional[str] = None,
+    action: Optional[str] = None,
+) -> CallToolResult:
+    """
+    Read entries from a bundle's log.md, newest first.
+
+    Returns the legacy raw 'entries' list plus structured 'items':
+    {seq, ts, agent, action, path, from_path, to_path, reason, raw}. 'seq' is a
+    per-bundle monotonically increasing counter written on each new log line
+    ('[seq=N]'); use it as a stable cursor for polling via 'since_seq' (returns
+    entries with seq > since_seq) even when timestamps collide within a second.
+
+    Filters: 'since' / 'until' (inclusive ISO-8601 date or datetime compared against
+    the entry timestamp, falling back to its date heading; date-only 'until' covers
+    the whole day), 'path_prefix' (matches path, from_path or to_path — so both sides
+    of a MOVE/RESTORE match), and 'action' (case-insensitive: WRITE, OVERWRITE,
+    UPDATE, MOVE, ARCHIVE, DELETE, RESTORE, REINDEX).
+
+    Paging: 'offset' + 'limit' (clamped 1..100). The response carries 'total',
+    'count', 'offset', 'limit', 'has_more', 'next_offset' and 'log_truncated'
+    (true when more matching entries exist beyond this page).
+    """
     try:
         _agent, bcfg, store = _resolve_bundle(bundle, require_write=False)
-        entries = store.read_log(limit=limit)
-        return _ok_result({"bundle": bcfg.name, "count": len(entries), "entries": entries})
+        page = store.read_log_page(
+            limit=limit,
+            offset=offset,
+            since=since,
+            until=until,
+            since_seq=since_seq,
+            path_prefix=path_prefix,
+            action=action,
+        )
+        return _ok_result({"bundle": bcfg.name, **page})
     except OKFError as exc:
         return _error_result(exc)
 
