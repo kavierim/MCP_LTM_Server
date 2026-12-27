@@ -4,7 +4,7 @@ A single-user, multi-bundle **Model Context Protocol (MCP)** memory server backe
 
 Every bundle is just a folder of Markdown files with YAML frontmatter, `index.md`, `log.md`, and **relative Markdown links**—immediately readable and editable in **Obsidian**, **VS Code / Cursor**, **Git**, or any other AI tool.
 
-**Quick links:** [First 5 minutes](#first-5-minutes-quickstart) · [Troubleshooting & error codes](#troubleshooting--error-codes) · [Deploying safely](#deploying-safely) · [OKF v0.3 quick reference](docs/quick-reference.md)
+**Quick links:** [First 5 minutes](#first-5-minutes-quickstart) · [Offline validation](#validating-a-bundle-offline) · [Troubleshooting & error codes](#troubleshooting--error-codes) · [Deploying safely](#deploying-safely) · [OKF v0.3 quick reference](docs/quick-reference.md)
 
 ## Key Features
 
@@ -267,6 +267,18 @@ Protocol-level end-to-end smoke test: boots an isolated `uvicorn server:app` on 
 ```bash
 .venv/bin/python scripts/e2e_smoke.py
 ```
+
+## Validating a bundle offline
+
+`scripts/validate_okf.py` is a standalone OKF v0.3 format linter (Python standard library + PyYAML, no server imports) for hand-edited or generated bundles. It checks that every frontmatter block is a YAML mapping, validates `generated`/`verified`/`stale_after`/`superseded_by` shapes and the §8/§9 rules for root `index.md`, subdirectory `index.md`, and `log.md`, and reports broken or escaping in-bundle links as warnings (links inside fenced code blocks and inline code are ignored). Documents under `_archive/` are skipped by default because archived notes carry `status: archived` and may omit `description`; pass `--archive` to include them.
+
+```bash
+.venv/bin/python scripts/validate_okf.py                 # validates ./vault
+.venv/bin/python scripts/validate_okf.py path/to/bundle  # explicit bundle root
+.venv/bin/python scripts/validate_okf.py path/to/bundle --archive
+```
+
+It prints `concepts`, `errors`, and `warnings` counts plus one line per finding, and exits `0` when there are no errors, `1` when any error is found, and `2` if the bundle root does not exist. Unlike `okf_audit` (server-side maintenance report: orphans, stale docs, index markers), this script is a pure format linter and runs without a running server.
 
 ## Troubleshooting & error codes
 
