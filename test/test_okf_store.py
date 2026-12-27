@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -336,6 +337,7 @@ class TestOKFStore(unittest.TestCase):
         self.assertFalse(page["has_more"])
         self.assertIsNone(page["next_offset"])
         self.assertFalse(page["log_truncated"])
+        self.assertFalse(page["resync_required"])
         for item in items:
             self.assertIsNotNone(item["ts"])
             self.assertTrue(item["raw"].endswith(f"[seq={item['seq']}]"))
@@ -437,7 +439,9 @@ class TestOKFStore(unittest.TestCase):
         self.assertEqual(page1["count"], 2)
         self.assertTrue(page1["has_more"])
         self.assertEqual(page1["next_offset"], 2)
-        self.assertTrue(page1["log_truncated"])
+        # More pages exist, but nothing was lost: log_truncated stays False.
+        self.assertFalse(page1["log_truncated"])
+        self.assertFalse(page1["resync_required"])
 
         page2 = self.store.read_log_page(limit=2, offset=2)
         self.assertEqual([i["seq"] for i in page2["items"]], [3, 2])
@@ -449,12 +453,14 @@ class TestOKFStore(unittest.TestCase):
         self.assertFalse(page3["has_more"])
         self.assertIsNone(page3["next_offset"])
         self.assertFalse(page3["log_truncated"])
+        self.assertFalse(page3["resync_required"])
 
         beyond = self.store.read_log_page(limit=2, offset=99)
         self.assertEqual(beyond["items"], [])
         self.assertEqual(beyond["count"], 0)
         self.assertFalse(beyond["has_more"])
         self.assertFalse(beyond["log_truncated"])
+        self.assertFalse(beyond["resync_required"])
 
         # Paging applies after filters, and limit is clamped to 100.
         filtered = self.store.read_log_page(limit=1, offset=1, action="WRITE")
@@ -463,6 +469,53 @@ class TestOKFStore(unittest.TestCase):
         clamps = self.store.read_log_page(limit=1000)
         self.assertEqual(clamps["limit"], 100)
         self.assertEqual(clamps["total"], 5)
+
+    def test_log_truncation_flags_only_for_trimmed_history_cursor(self) -> None:
+        for idx in range(5):
+            with mock.patch("okf_store._utc_now_iso", return_value=f"2026-12-26T10:00:0{idx}Z"):
+                self.store.write(
+                    "agent-a", title=f"Trim Note {idx}", content=f"Body {idx}.", scope="trim"
+                )
+        full = self.store.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in full["items"]], [5, 4, 3, 2, 1])
+        self.assertFalse(full["log_truncated"])
+        self.assertFalse(full["resync_required"])
+        # Untrimmed log: any cursor is servable, even at/below 0.
+        inside = self.store.read_log_page(limit=10, since_seq=0)
+        self.assertFalse(inside["log_truncated"])
+        self.assertFalse(inside["resync_required"])
+
+        # Simulate trimmed history: retain only seq 3..5 in log.md.
+        kept = []
+        for line in (self.root / "log.md").read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                match = re.search(r"\[seq=(\d+)\]", stripped)
+                if match and int(match.group(1)) >= 3:
+                    kept.append(stripped)
+        self.assertEqual(len(kept), 3)
+        self._write_log("## 2026-12-26\n" + "\n".join(kept) + "\n")
+
+        trimmed = self.store.read_log_page(limit=10)
+        self.assertEqual([i["seq"] for i in trimmed["items"]], [5, 4, 3])
+        # Without an explicit since_seq a trimmed log is not truncated for the caller.
+        self.assertFalse(trimmed["log_truncated"])
+        self.assertFalse(trimmed["resync_required"])
+
+        # Cursor below the retained window -> truncated + resync_required.
+        lost = self.store.read_log_page(limit=10, since_seq=0)
+        self.assertEqual([i["seq"] for i in lost["items"]], [5, 4, 3])
+        self.assertTrue(lost["log_truncated"])
+        self.assertTrue(lost["resync_required"])
+        lost_one = self.store.read_log_page(limit=10, since_seq=1)
+        self.assertTrue(lost_one["log_truncated"])
+        self.assertTrue(lost_one["resync_required"])
+
+        # Cursor at min_retained_seq - 1 can be served completely.
+        exact = self.store.read_log_page(limit=10, since_seq=2)
+        self.assertEqual([i["seq"] for i in exact["items"]], [5, 4, 3])
+        self.assertFalse(exact["log_truncated"])
+        self.assertFalse(exact["resync_required"])
 
     def test_log_empty_bundle_and_legacy_headings(self) -> None:
         empty = self.store.read_log_page(limit=10)
@@ -473,6 +526,7 @@ class TestOKFStore(unittest.TestCase):
         self.assertFalse(empty["has_more"])
         self.assertIsNone(empty["next_offset"])
         self.assertFalse(empty["log_truncated"])
+        self.assertFalse(empty["resync_required"])
 
         self._write_log(
             "## 2026-12-24\n"
